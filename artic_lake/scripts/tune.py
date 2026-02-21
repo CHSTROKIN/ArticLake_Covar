@@ -1,0 +1,189 @@
+"""Hyperparameter tuning script for ArticLake models using Optuna."""
+
+import argparse
+import logging
+import random
+import numpy as np
+import torch
+import optuna
+
+# Add parent directory to path
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).parent.parent))
+
+from src.data import MetalDataFetcher, DataProcessor, create_dataloaders
+from src.models import SimpleNN, TimeSeriesTransformer, GraphTransformer
+from src.training import Trainer
+from config.settings import DataFetcherConfig
+
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
+
+
+def set_seed(seed: int = 42):
+    """Set random seeds for reproducibility."""
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+
+
+def objective(trial: optuna.Trial, args, X_train, Y_train, X_test, Y_test, available_assets):
+    """Optuna objective function."""
+    # Device
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    
+    # Hyperparameter search space
+    lr = trial.suggest_float("lr", 1e-5, 1e-2, log=True)
+    batch_size = trial.suggest_categorical("batch_size", [16, 32, 64])
+    weight_decay = trial.suggest_float("weight_decay", 1e-6, 1e-2, log=True)
+    d_model = trial.suggest_categorical("d_model", [16, 32, 64, 128])
+    n_head = trial.suggest_categorical("n_head", [2, 4, 8])
+    num_layers = trial.suggest_int("num_layers", 1, 4)
+
+    # Create dataloaders
+    train_loader, test_loader = create_dataloaders(
+        X_train, Y_train, X_test, Y_test,
+        batch_size=batch_size
+    )
+
+    # Model
+    n_assets = len(available_assets)
+    
+    if args.model == "SimpleNN":
+        hidden_dim = trial.suggest_categorical("hidden_dim", [64, 128, 256])
+        encoder_dim = trial.suggest_categorical("encoder_dim", [32, 64, 128])
+        model = SimpleNN(
+            n_assets=n_assets,
+            window_size=args.window_size,
+            hidden_dim=hidden_dim,
+            encoder_dim=encoder_dim,
+            device=device
+        )
+    elif args.model == "TimeSeriesTransformer":
+        model = TimeSeriesTransformer(
+            n_assets=n_assets,
+            window_size=args.window_size,
+            d_model=d_model,
+            n_head=n_head,
+            num_layers=num_layers,
+            device=device
+        )
+    elif args.model == "GraphTransformer":
+        model = GraphTransformer(
+            n_metals=args.n_metals,
+            n_tenors=args.n_tenors,
+            window_size=args.window_size,
+            d_model=d_model,
+            n_head=n_head,
+            device=device
+        )
+    else:
+        raise ValueError(f"Unknown model: {args.model}")
+
+    # Training config
+    train_config = {
+        "epochs": args.epochs,
+        "batch_size": batch_size,
+        "learning_rate": lr,
+        "weight_decay": weight_decay,
+        "patience": 10,
+    }
+
+    # Trainer
+    trainer = Trainer(
+        model=model,
+        train_loader=train_loader,
+        test_loader=test_loader,
+        config=train_config,
+        use_wandb=args.wandb,
+        device=device,
+    )
+
+    # Train and return validation loss
+    results = trainer.train(epochs=args.epochs)
+    
+    return results["best_loss"]
+
+
+def main(args):
+    """Main hyperparameter tuning function."""
+    # Set seed
+    set_seed(args.seed)
+    
+    # Device
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    logger.info(f"Using device: {device}")
+    
+    # Data fetching
+    logger.info("Fetching data...")
+    fetcher_config = DataFetcherConfig(
+        interval=args.interval,
+        period=args.period,
+        output_dir=Path(args.output_dir)
+    )
+    fetcher = MetalDataFetcher(fetcher_config)
+    
+    try:
+        prices = fetcher.get_merged_prices()
+    except Exception as e:
+        logger.error(f"Failed to fetch data: {e}")
+        return
+        
+    # Select assets
+    available_assets = [col for col in args.assets if col in prices.columns]
+    if not available_assets:
+        logger.warning(f"None of the specified assets found. Using all available.")
+        available_assets = list(prices.columns)
+    
+    # Data processing
+    processor = DataProcessor(
+        window_size=args.window_size,
+        stride=args.stride
+    )
+    
+    filled_prices, raw_prices = processor.prepare_data(prices, available_assets)
+    X, Y = processor.create_samples(filled_prices, raw_prices, available_assets)
+    X_train, X_test, Y_train, Y_test = processor.split_data(X, Y, train_split=0.8)
+
+    study = optuna.create_study(direction="minimize")
+    study.optimize(lambda trial: objective(trial, args, X_train, Y_train, X_test, Y_test, available_assets), n_trials=args.n_trials)
+
+    logger.info("Hyperparameter tuning finished.")
+    logger.info(f"Best trial validation loss: {study.best_trial.value}")
+    logger.info("Best parameters found: ")
+    for key, value in study.best_trial.params.items():
+        logger.info(f"  {key}: {value}")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="Tune ArticLake correlation model")
+
+    # Data args
+    parser.add_argument("--interval", type=str, default="5m")
+    parser.add_argument("--period", type=str, default="1mo")
+    parser.add_argument("--output-dir", type=str, default="data_metals")
+    parser.add_argument("--assets", type=str, nargs="+",
+                        default=['Copper (Cu)', 'Aluminum (Al)', 'Gold'])
+
+    # Model args
+    parser.add_argument("--model", type=str, default="SimpleNN",
+                        choices=["SimpleNN", "TimeSeriesTransformer", "GraphTransformer"])
+    parser.add_argument("--n-metals", type=int, default=2)
+    parser.add_argument("--n-tenors", type=int, default=3)
+
+    # Tuning args
+    parser.add_argument("--n-trials", type=int, default=50)
+    parser.add_argument("--window-size", type=int, default=100)
+    parser.add_argument("--stride", type=int, default=10)
+    parser.add_argument("--epochs", type=int, default=50)
+    parser.add_argument("--seed", type=int, default=42)
+
+    # Options
+    parser.add_argument("--wandb", action="store_true", default=False,
+                        help="Disable wandb for tuning to avoid clutter.")
+
+    args = parser.parse_args()
+    main(args)
