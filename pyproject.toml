@@ -29,6 +29,7 @@ dependencies = [
     "yfinance>=0.2.0",
     "pydantic>=2.0.0",
     "wandb>=0.15.0",
+    "optuna>=3.0.0",
 ]
 
 [project.optional-dependencies]
