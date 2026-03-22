@@ -1,1 +1,8 @@
 .ipynb_checkpoints/
+dataset
+src/__pycache__
+src/data/__pycache__
+config/__pycache__
+src/training/__pycache__/
+src/models/__pycache__/
+config/__pycache__/
