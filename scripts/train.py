@@ -62,6 +62,9 @@ def main(args):
         return
     
     # Select assets
+    assert prices is not None 
+    assert prices.shape[0] > args.window_size 
+    logger.info(f'shape of the prices is {prices.shape}')
     available_assets = [col for col in args.assets if col in prices.columns]
     if not available_assets:
         logger.warning(f"None of the specified assets found. Using all available.")
@@ -109,9 +112,16 @@ def main(args):
         )
     elif args.model == "GraphTransformer":
         # For graph transformer, need to specify metals and tenors
+        n_metals = args.n_metals
+        n_tenors = args.n_tenors
+        if n_metals * n_tenors != n_assets:
+            logger.warning(f"args.n_metals ({n_metals}) * args.n_tenors ({n_tenors}) != n_assets ({n_assets}). Overriding to n_metals={n_assets}, n_tenors=1.")
+            n_metals = n_assets
+            n_tenors = 1
+            
         model = GraphTransformer(
-            n_metals=args.n_metals,
-            n_tenors=args.n_tenors,
+            n_metals=n_metals,
+            n_tenors=n_tenors,
             window_size=args.window_size,
             d_model=32,
             n_head=4,
@@ -179,6 +189,18 @@ def main(args):
             save_path=Path(args.output_dir) / "prediction_comparison.png"
         )
         
+        # Plot learned graph if GraphTransformer
+        if args.model == "GraphTransformer":
+            try:
+                plotter.plot_learned_graph(
+                    model.adj_mask[:n_assets, :n_assets],
+                    available_assets,
+                    save_path=Path(args.output_dir) / "learned_graph.png"
+                )
+                logger.info("Learned graph visualized.")
+            except Exception as e:
+                logger.error(f"Failed to visualize learned graph: {e}")
+                
         logger.info("Plots saved.")
     
     logger.info("Done!")
@@ -190,31 +212,31 @@ if __name__ == "__main__":
     # Data args
     parser.add_argument("--interval", type=str, default="5m")
     parser.add_argument("--period", type=str, default="1mo")
-    parser.add_argument("--output-dir", type=str, default="data_metals")
+    parser.add_argument("--output_dir", type=str, default="data_metals")
     parser.add_argument("--assets", type=str, nargs="+", 
                         default=['Copper (Cu)', 'Aluminum (Al)', 'Gold'])
     
     # Model args
     parser.add_argument("--model", type=str, default="SimpleNN",
                         choices=["SimpleNN", "Transformer", "GraphTransformer"])
-    parser.add_argument("--n-metals", type=int, default=2)
-    parser.add_argument("--n-tenors", type=int, default=3)
+    parser.add_argument("--n_metals", type=int, default=2)
+    parser.add_argument("--n_tenors", type=int, default=3)
     
     # Training args
-    parser.add_argument("--window-size", type=int, default=100)
+    parser.add_argument("--window_size", type=int, default=100)
     parser.add_argument("--stride", type=int, default=10)
-    parser.add_argument("--batch-size", type=int, default=32)
-    parser.add_argument("--epochs", type=int, default=50)
+    parser.add_argument("--batch_size", type=int, default=32)
+    parser.add_argument("--epochs", type=int, default=1000)
     parser.add_argument("--lr", type=float, default=1e-3)
-    parser.add_argument("--weight-decay", type=float, default=0.0)
+    parser.add_argument("--weight_decay", type=float, default=0.0)
     parser.add_argument("--patience", type=int, default=10)
     parser.add_argument("--seed", type=int, default=42)
     
     # Options
     parser.add_argument("--wandb", action="store_true", default=False)
-    parser.add_argument("--compare-baseline", action="store_true", default=True)
+    parser.add_argument("--compare_baseline", action="store_true", default=True)
     parser.add_argument("--plot", action="store_true", default=True)
-    parser.add_argument("--checkpoint-dir", type=str, default=None)
+    parser.add_argument("--checkpoint_dir", type=str, default=None)
     
     args = parser.parse_args()
     main(args)

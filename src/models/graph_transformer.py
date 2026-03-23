@@ -68,8 +68,8 @@ class GraphTransformer(BaseModel):
             batch_first=True
         )
         
-        # Build adjacency mask for graph attention
-        self.register_buffer('adj_mask', self._build_adjacency_mask())
+        # Build adjacency mask for graph attention and make it a trainable parameter
+        self.adj_mask = nn.Parameter(self._build_adjacency_mask())
         
         # Decoder: processes all node features concatenated
         self.decoder = CholeskyDecoder(self.n_assets, self.d_model * self.n_assets)
@@ -111,18 +111,18 @@ class GraphTransformer(BaseModel):
         Returns:
             Encoded representation (batch, n_assets * d_model)
         """
-        batch_size = x.shape[0]
+        b, t, n = x.shape
         
         # Encode each asset time series with LSTM
         # Reshape: (batch, window, n_assets) -> (batch * n_assets, window, 1)
-        x_reshaped = x.permute(0, 2, 1).reshape(batch_size * self.n_assets, self.window_size, 1)
+        x_reshaped = x.permute(0, 2, 1).reshape(b * n, t, 1)
         
         _, (h_n, _) = self.time_encoder(x_reshaped)
-        node_features = h_n.squeeze(0).reshape(batch_size, self.n_assets, self.d_model)
+        node_features = h_n.squeeze(0).reshape(b, n, self.d_model)
         
         # Add metal and tenor embeddings
-        metal_ids = torch.arange(self.n_assets, device=x.device) // self.n_tenors
-        tenor_ids = torch.arange(self.n_assets, device=x.device) % self.n_tenors
+        metal_ids = torch.arange(n, device=x.device) // self.n_tenors
+        tenor_ids = torch.arange(n, device=x.device) % self.n_tenors
         
         m_emb = self.metal_emb(metal_ids)
         t_emb = self.tenor_emb(tenor_ids)
@@ -132,11 +132,11 @@ class GraphTransformer(BaseModel):
         # Apply graph attention
         nodes_out, _ = self.graph_attention(
             node_features, node_features, node_features,
-            attn_mask=self.adj_mask
+            attn_mask=self.adj_mask[:n, :n] if n != self.n_assets else self.adj_mask
         )
         
         # Flatten for decoder
-        nodes_flat = nodes_out.reshape(batch_size, -1)
+        nodes_flat = nodes_out.reshape(b, -1)
         
         return nodes_flat
     

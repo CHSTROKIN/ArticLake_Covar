@@ -91,7 +91,7 @@ if __name__ == "__main__":
     
     parser.add_argument("--interval", type=str, default="5m")
     parser.add_argument("--period", type=str, default="1mo")
-    parser.add_argument("--output-dir", type=str, default="data_metals")
+    parser.add_argument("--output_dir", type=str, default="data_metals")
     parser.add_argument("--plot", action="store_true", default=True)
     
     args = parser.parse_args()

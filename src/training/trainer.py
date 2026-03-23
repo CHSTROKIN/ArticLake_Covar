@@ -14,7 +14,7 @@ try:
 except ImportError:
     WANDB_AVAILABLE = False
 
-from models.base import EWMABaseline
+from src.models.base import EWMABaseline
 
 logger = logging.getLogger(__name__)
 
@@ -126,9 +126,9 @@ class Trainer:
         
         return {"test_loss": total_loss / n_batches, "off_diag_rmse": off_diag_rmse}
     
-    def train(self, epochs: Optional[int] = None, early_stopping: bool = True) -> Dict[str, Any]:
+    def train(self, epochs: Optional[int] = None, early_stopping: bool = False) -> Dict[str, Any]:
         epochs = epochs or self.config.get("epochs", 50)
-        patience = self.config.get("patience", 10)
+        patience = self.config.get("patience", 1000)
         min_delta = self.config.get("min_delta", 1e-4)
         
         logger.info(f"Starting training for {epochs} epochs...")

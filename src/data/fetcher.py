@@ -6,6 +6,7 @@ import numpy as np
 from pathlib import Path
 from typing import Dict, Optional, Tuple
 import logging
+import os
 
 from config.settings import DataFetcherConfig
 
@@ -102,8 +103,8 @@ class MetalDataFetcher:
         Returns:
             DataFrame with merged close prices or None if not found
         """
-        filepath = self.config.output_dir / "all_metals_prices_merged.csv"
-        if filepath.exists():
+        filepath = os.path.join(self.config.output_dir, "all_metals_prices_merged.csv")
+        if os.path.exists(filepath):
             df = pd.read_csv(filepath, index_col=0, parse_dates=True)
             logger.info(f"Loaded merged prices: {len(df)} rows, {len(df.columns)} assets")
             return df

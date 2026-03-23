@@ -4,6 +4,7 @@ import matplotlib.pyplot as plt
 import seaborn as sns
 import numpy as np
 import pandas as pd
+import torch
 from typing import Optional, List, Tuple
 from pathlib import Path
 
@@ -273,6 +274,90 @@ class CorrelationPlotter:
         if save_path:
             plt.savefig(save_path, dpi=150, bbox_inches='tight')
         
+        return fig
+
+    def plot_learned_graph(
+        self,
+        adj_mask: torch.Tensor,
+        asset_names: List[str],
+        title: str = "Learned Graph Adjacency",
+        save_path: Optional[Path] = None
+    ) -> plt.Figure:
+        """Plot the learned graph adjacency mask using networkx and a heatmap.
+        
+        Args:
+            adj_mask: The learned adjacency mask tensor from the model
+            asset_names: List of asset names for node labels
+            title: Plot title
+            save_path: Path to save figure
+            
+        Returns:
+            Matplotlib figure
+        """
+        import networkx as nx
+        fig, axes = plt.subplots(1, 2, figsize=(16, 7))
+        
+        # Convert mask to probabilities/weights
+        # Avoid exploding values by capping
+        mask_np = adj_mask.detach().cpu().numpy()
+        weights = np.exp(mask_np - np.max(mask_np))
+        
+        # --- Left Subplot: Heatmap of Weights ---
+        sns.heatmap(
+            weights, 
+            annot=True, 
+            fmt=".3f", 
+            cmap="viridis", 
+            xticklabels=asset_names, 
+            yticklabels=asset_names, 
+            ax=axes[0]
+        )
+        axes[0].set_title("Edge Weights Heatmap", fontsize=12, fontweight='bold')
+        
+        # --- Right Subplot: Network Graph ---
+        ax_graph = axes[1]
+        G = nx.DiGraph() if not np.allclose(weights, weights.T) else nx.Graph()
+        
+        n_assets = len(asset_names)
+        for i in range(n_assets):
+            G.add_node(i, label=asset_names[i])
+            
+        for i in range(n_assets):
+            for j in range(n_assets):
+                if weights[i, j] > 0.05:  # Threshold to avoid dense weak edges
+                    G.add_edge(i, j, weight=weights[i, j])
+                    
+        # Draw graph
+        pos = nx.spring_layout(G, seed=42)
+        
+        # Edge widths based on weight
+        edges = G.edges()
+        if edges:
+            edge_weights = [G[u][v]['weight'] * 5 for u, v in edges]
+            nx.draw_networkx_edges(
+                G, pos, ax=ax_graph, edgelist=edges, 
+                width=edge_weights, alpha=0.6, edge_color='gray',
+                arrows=True, arrowsize=20
+            )
+            
+            # Print physical edge text weights
+            edge_labels = {(u, v): f"{G[u][v]['weight']:.2f}" for u, v in edges}
+            nx.draw_networkx_edge_labels(G, pos, edge_labels=edge_labels, ax=ax_graph, font_size=9)
+            
+        # Draw nodes and labels
+        nx.draw_networkx_nodes(G, pos, ax=ax_graph, node_color='skyblue', node_size=3000, alpha=0.9)
+        labels = nx.get_node_attributes(G, 'label')
+        nx.draw_networkx_labels(G, pos, labels=labels, ax=ax_graph, font_size=11, font_weight='bold')
+        
+        ax_graph.set_title("Network Graph Representation", fontsize=12, fontweight='bold')
+        ax_graph.axis('off')
+        
+        fig.suptitle(title, fontsize=16, fontweight='bold')
+        plt.tight_layout()
+        
+        if save_path:
+            plt.savefig(save_path, dpi=150, bbox_inches='tight')
+            
         return fig
 
 

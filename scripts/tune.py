@@ -164,19 +164,19 @@ if __name__ == "__main__":
     # Data args
     parser.add_argument("--interval", type=str, default="5m")
     parser.add_argument("--period", type=str, default="1mo")
-    parser.add_argument("--output-dir", type=str, default="data_metals")
+    parser.add_argument("--output_dir", type=str, default="data_metals")
     parser.add_argument("--assets", type=str, nargs="+",
                         default=['Copper (Cu)', 'Aluminum (Al)', 'Gold'])
 
     # Model args
     parser.add_argument("--model", type=str, default="SimpleNN",
                         choices=["SimpleNN", "TimeSeriesTransformer", "GraphTransformer"])
-    parser.add_argument("--n-metals", type=int, default=2)
-    parser.add_argument("--n-tenors", type=int, default=3)
+    parser.add_argument("--n_metals", type=int, default=2)
+    parser.add_argument("--n_tenors", type=int, default=3)
 
     # Tuning args
-    parser.add_argument("--n-trials", type=int, default=50)
-    parser.add_argument("--window-size", type=int, default=100)
+    parser.add_argument("--n_trials", type=int, default=50)
+    parser.add_argument("--window_size", type=int, default=100)
     parser.add_argument("--stride", type=int, default=10)
     parser.add_argument("--epochs", type=int, default=50)
     parser.add_argument("--seed", type=int, default=42)

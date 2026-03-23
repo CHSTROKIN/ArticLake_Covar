@@ -44,13 +44,13 @@ ArticLake is a deep learning framework designed to estimate and predict correlat
 ### 1. Data Fetching & Analysis
 Fetch high-frequency data and compute the initial Hayashi-Yoshida correlation matrix:
 ```bash
-python artic_lake/scripts/fetch_data.py --interval 5m --period 1mo --output-dir data_metals --plot
+python scripts/fetch_data.py --interval 5m --period 1mo --output_dir data_metals --plot
 ```
 
 ### 2. Training Models
 Train the Graph Transformer (or other models) on the fetched data:
 ```bash
-python artic_lake/scripts/train.py --model GraphTransformer --window_size 100 --batch_size 32
+python scripts/train.py --model GraphTransformer --window_size 100 --batch_size 32
 ```
 
 **Available Models**: `SimpleNN`, `TimeSeriesTransformer`, `GraphTransformer`.
