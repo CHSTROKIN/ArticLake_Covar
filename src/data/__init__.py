@@ -1,6 +1,7 @@
 """Data module for ArticLake project."""
 
 from .fetcher import MetalDataFetcher
+from .arrow_fetcher import ArrowDataFetcher
 from .processor import (
     HayashiYoshidaEstimator,
     DataProcessor,
@@ -10,6 +11,7 @@ from .dataset import CorrelationDataset, create_dataloaders
 
 __all__ = [
     "MetalDataFetcher",
+    "ArrowDataFetcher",
     "HayashiYoshidaEstimator", 
     "DataProcessor",
     "CorrelationMatrix",

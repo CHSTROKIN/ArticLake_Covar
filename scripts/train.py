@@ -11,7 +11,7 @@ import sys
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
-from src.data import MetalDataFetcher, DataProcessor, create_dataloaders
+from src.data import MetalDataFetcher, DataProcessor, create_dataloaders, ArrowDataFetcher
 from src.models import SimpleNN, TimeSeriesTransformer, GraphTransformer, EWMABaseline
 from src.training import Trainer, compare_with_baseline
 from src.visualization import CorrelationPlotter
@@ -48,12 +48,19 @@ def main(args):
     
     # Data fetching
     logger.info("Fetching data...")
-    fetcher_config = DataFetcherConfig(
-        interval=args.interval,
-        period=args.period,
-        output_dir=Path(args.output_dir)
-    )
-    fetcher = MetalDataFetcher(fetcher_config)
+    if args.dataset == "arrow":
+        fetcher = ArrowDataFetcher(
+            data_path=args.arrow_path,
+            bar_size=args.bar_size,
+            max_tenors=args.n_tenors
+        )
+    else:
+        fetcher_config = DataFetcherConfig(
+            interval=args.interval,
+            period=args.period,
+            output_dir=Path(args.output_dir)
+        )
+        fetcher = MetalDataFetcher(fetcher_config)
     
     try:
         prices = fetcher.get_merged_prices()
@@ -66,6 +73,13 @@ def main(args):
     assert prices.shape[0] > args.window_size 
     logger.info(f'shape of the prices is {prices.shape}')
     available_assets = [col for col in args.assets if col in prices.columns]
+    
+    if not available_assets:
+        # Check if columns are prefixed with the requested assets (like 'Copper (Cu)_CAD3M')
+        for asset in args.assets:
+            matched_cols = [c for c in prices.columns if c.startswith(f"{asset}_")]
+            available_assets.extend(matched_cols)
+            
     if not available_assets:
         logger.warning(f"None of the specified assets found. Using all available.")
         available_assets = list(prices.columns)
@@ -214,7 +228,10 @@ if __name__ == "__main__":
     parser.add_argument("--period", type=str, default="1mo")
     parser.add_argument("--output_dir", type=str, default="data_metals")
     parser.add_argument("--assets", type=str, nargs="+", 
-                        default=['Copper (Cu)', 'Aluminum (Al)', 'Gold'])
+                        default=['Copper (Cu)', 'Aluminum (Al)', 'Nickel (Ni)', 'Lead (Pb)', 'Zinc (Zn)'])
+    parser.add_argument("--dataset", type=str, default="arrow", choices=["yahoo", "arrow"])
+    parser.add_argument("--arrow_path", type=str, default="dataset/*.arrow")
+    parser.add_argument("--bar_size", type=str, default="1s")
     
     # Model args
     parser.add_argument("--model", type=str, default="SimpleNN",

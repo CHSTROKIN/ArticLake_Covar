@@ -166,7 +166,7 @@ if __name__ == "__main__":
     parser.add_argument("--period", type=str, default="1mo")
     parser.add_argument("--output_dir", type=str, default="data_metals")
     parser.add_argument("--assets", type=str, nargs="+",
-                        default=['Copper (Cu)', 'Aluminum (Al)', 'Gold'])
+                        default=['Copper (Cu)', 'Aluminum (Al)', 'Nickel (Ni)', 'Lead (Pb)', 'Zinc (Zn)'])
 
     # Model args
     parser.add_argument("--model", type=str, default="SimpleNN",
