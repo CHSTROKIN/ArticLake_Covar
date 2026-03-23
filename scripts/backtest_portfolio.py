@@ -35,9 +35,10 @@ def compute_portfolio_return(weights: np.ndarray, mean_returns: np.ndarray) -> f
 
 def get_min_variance_weights(cov_matrix: np.ndarray) -> np.ndarray:
     """Computes the weights for the Global Minimum Variance Portfolio."""
-    # Add a tiny ridge penalty for numerical stability in inversion
+    # Add a tiny ridge penalty scaled to the diagonal average for numerical stability
     n = cov_matrix.shape[0]
-    inv_cov = np.linalg.pinv(cov_matrix + np.eye(n) * 1e-6)
+    ridge_penalty = (np.trace(cov_matrix) / n) * 1e-4
+    inv_cov = np.linalg.pinv(cov_matrix + np.eye(n) * max(ridge_penalty, 1e-12))
     ones = np.ones(n)
     weights = inv_cov @ ones
     return weights / (ones.T @ inv_cov @ ones)
@@ -106,10 +107,10 @@ def main(args):
     
     # Tracking Backtest Metrics
     metrics = {
-        "ground_truth": {"vars": [], "rets": []},
-        "model": {"vars": [], "rets": []},
-        "ewma": {"vars": [], "rets": []},
-        "equal_weight": {"vars": [], "rets": []}
+        "ground_truth": {"vars": [], "rets": [], "weights": []},
+        "model": {"vars": [], "rets": [], "weights": []},
+        "ewma": {"vars": [], "rets": [], "weights": []},
+        "equal_weight": {"vars": [], "rets": [], "weights": []}
     }
     
     model.eval()
@@ -171,18 +172,23 @@ def main(args):
             metrics[k]["vars"].append(vars_res[k])
             metrics[k]["rets"].append(rets_res[k])
             
+        metrics["ground_truth"]["weights"].append(w_true)
+        metrics["model"]["weights"].append(w_model)
+        metrics["ewma"]["weights"].append(w_ewma)
+        metrics["equal_weight"]["weights"].append(w_eq)
+            
         t_idx += args.stride
         
     print("\n" + "="*50)
     print("BACKTEST RESULTS (Test Set Average Metrics)")
     print("="*50)
-    print(f"{'Strategy':<20} | {'Mean Variance (Risk)':<25} | {'Mean Return':<15}")
+    print(f"{'Strategy':<20} | {'Mean Variance (Risk)':<25} | {'Mean Return':<25}")
     print("-" * 65)
     
     for strategy in metrics.keys():
         mean_var = np.mean(metrics[strategy]["vars"])
         mean_ret = np.mean(metrics[strategy]["rets"])
-        print(f"{strategy:<20} | {mean_var:<25.8f} | {mean_ret:<15.8f}")
+        print(f"{strategy:<20} | {mean_var:<25.15f} | {mean_ret:<25.15f}")
         
     print("="*50)
     print("Conclusion: A lower Mean Variance means the correlation matrix")
@@ -229,6 +235,31 @@ def main(args):
     plot_path = out_dir / "backtest_results.png"
     plt.savefig(plot_path)
     logger.info(f"Saved backtest plots to {plot_path}")
+    
+    # Plot Portfolio Weights
+    fig_w, axes_w = plt.subplots(2, 2, figsize=(16, 12))
+    axes_w = axes_w.flatten()
+    
+    for idx, strategy in enumerate(metrics.keys()):
+        weights_array = np.array(metrics[strategy]["weights"]) # shape: (test_steps, n_assets)
+        ax = axes_w[idx]
+        
+        for asset_idx in range(n_assets):
+            ax.plot(weights_array[:, asset_idx], label=available_assets[asset_idx], alpha=0.7)
+            
+        ax.set_title(f"Portfolio Allocation Over Time: {strategy}")
+        ax.set_ylabel("Weight")
+        ax.set_xlabel("Test Steps")
+        ax.grid(True, alpha=0.3)
+    
+    fig_w.legend(available_assets, loc="lower center", ncol=5, bbox_to_anchor=(0.5, -0.05))
+    plt.tight_layout()
+    # Adjust layout to make room for the bottom legend
+    fig_w.subplots_adjust(bottom=0.1)
+    
+    plot_weights_path = out_dir / "portfolio_weights.png"
+    plt.savefig(plot_weights_path)
+    logger.info(f"Saved portfolio weights plots to {plot_weights_path}")
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
