@@ -92,7 +92,7 @@ class GraphTransformer(BaseModel):
                 m_j, t_j = j // self.n_tenors, j % self.n_tenors
                 
                 if m_i == m_j and t_i == t_j:
-                    mask[i, j] = 0.0  # Self
+                    mask[i, j] = 1.0  # Self
                 elif m_i == m_j:
                     mask[i, j] = 0.0  # Same metal, different tenor (strong)
                 elif t_i == t_j:

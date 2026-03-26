@@ -266,7 +266,7 @@ if __name__ == "__main__":
     parser.add_argument("--assets", type=str, nargs="+", default=['Copper (Cu)', 'Aluminum (Al)', 'Nickel (Ni)', 'Lead (Pb)', 'Zinc (Zn)'])
     parser.add_argument("--dataset", type=str, default="arrow")
     parser.add_argument("--arrow_path", type=str, default="dataset/*.arrow")
-    parser.add_argument("--bar_size", type=str, default="1s")
+    parser.add_argument("--bar_size", type=str, default="1min")
     parser.add_argument("--model", type=str, default="GraphTransformer")
     parser.add_argument("--n_metals", type=int, default=2)
     parser.add_argument("--n_tenors", type=int, default=3)
