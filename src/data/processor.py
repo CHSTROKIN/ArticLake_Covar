@@ -167,9 +167,9 @@ class DataProcessor:
         X_data = []
         Y_data = []
         
-        logger.info(
-            f"Creating samples (window={self.window_size}, stride={self.stride})..."
-        )
+        # logger.info(
+        #     f"Creating samples (window={self.window_size}, stride={self.stride})..."
+        # )
         
         for t in range(self.window_size, len(raw_prices), self.stride):
             # Input: past window of returns
@@ -195,8 +195,8 @@ class DataProcessor:
         X_data = np.array(X_data, dtype=np.float32)
         Y_data = np.array(Y_data, dtype=np.float32)
         
-        logger.info(f"Generated {len(X_data)} samples")
-        logger.info(f"X shape: {X_data.shape}, Y shape: {Y_data.shape}")
+        # logger.info(f"Generated {len(X_data)} samples")
+        # logger.info(f"X shape: {X_data.shape}, Y shape: {Y_data.shape}")
         
         return X_data, Y_data
     

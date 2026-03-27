@@ -100,6 +100,18 @@ class GraphTransformerConfig(ModelConfig):
         extra = "forbid"
 
 
+class DCCGARCHConfig(BaseModel):
+    """Configuration for DCC-GARCH baseline."""
+    
+    name: str = "DCCGARCHBaseline"
+    # DCC parameters (initial values; overwritten by MLE fit)
+    dcc_a: float = Field(default=0.05, ge=0.0, le=1.0)
+    dcc_b: float = Field(default=0.93, ge=0.0, le=1.0)
+    
+    class Config:
+        extra = "forbid"
+
+
 class TrainingConfig(BaseModel):
     """Configuration for training."""
     

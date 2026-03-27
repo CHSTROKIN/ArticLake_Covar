@@ -178,20 +178,24 @@ def main(args):
     if args.dataset == "arrow":
         # ── Streaming path (default) ──
         logger.info("Using streaming Arrow dataset for tuning...")
-        fetcher = ArrowDataFetcher(
+        
+        # Peek with a temporary fetcher to discover columns
+        peek_fetcher = ArrowDataFetcher(
             data_path=args.arrow_path,
             bar_size=args.bar_size,
             max_tenors=args.n_tenors
         )
-        
-        # Peek first chunk to discover available columns
         logger.info("Peeking first chunk to establish column schema...")
+        peek_gen = peek_fetcher.iter_merged_prices(chunk_rows=50000)
         try:
-            first_chunk = next(fetcher.iter_merged_prices(chunk_rows=50000))
+            first_chunk = next(peek_gen)
             prices_columns = first_chunk.columns
         except StopIteration:
             logger.error("No data found in streaming batches.")
             return
+        finally:
+            peek_gen.close()
+            del peek_fetcher
         
         available_assets = [col for col in args.assets if col in prices_columns]
         if not available_assets:
@@ -203,6 +207,12 @@ def main(args):
             
         logger.info(f"Using streaming assets: {available_assets}")
         
+        # Fresh fetcher for actual streaming (each Optuna trial will re-iterate)
+        fetcher = ArrowDataFetcher(
+            data_path=args.arrow_path,
+            bar_size=args.bar_size,
+            max_tenors=args.n_tenors
+        )
         processor = DataProcessor(window_size=args.window_size, stride=args.stride)
         
         study = optuna.create_study(direction="minimize")

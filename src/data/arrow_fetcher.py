@@ -1,5 +1,3 @@
-"""Data fetcher module for streaming and processing `.arrow` market data."""
-
 import pyarrow.dataset as ds
 import pandas as pd
 import glob
@@ -27,16 +25,124 @@ class ArrowDataFetcher:
         
         Args:
             data_path: Glob string or specific path to .arrow files.
-            bar_size: pandas resample string defining the frequency of the bars 
-                      (e.g., '1min', '5min', '10s').
+            bar_size: pandas resample string defining the frequency of the bars.
             max_tenors: Maximum number of contracts (tenors) to include per metal.
         """
         self.data_path = data_path
         self.bar_size = bar_size
         self.max_tenors = max_tenors
+        self._discovered_assets = None # Cached list of global Asset_Tenor strings
+
+    def peek_available_assets(self) -> list:
+        """Pre-scans the dataset to discover all available Metal_Tenor combinations.
         
+        Uses a lazy scanner to identify the most frequent tenors for each symbol 
+        defined in SYMBOL_MAP, ensuring a consistent column schema for the model.
+        
+        Returns:
+            List of discovered asset strings (e.g., ['Copper (Cu)_1', 'Zinc (Zn)_1']).
+        """
+        file_paths = glob.glob(self.data_path)
+        if not file_paths:
+            if Path(self.data_path).exists():
+                file_paths = [self.data_path]
+            else:
+                return []
+
+        dataset = ds.dataset(file_paths, format="ipc")
+        # Scan only identifier columns to minimize I/O overhead
+        scanner = dataset.scanner(columns=['symbol', 'contract'])
+        
+        global_counts = {}
+        for batch in scanner.to_batches():
+            df_batch = batch.to_pandas()
+            for (sym, cont), count in df_batch.groupby(['symbol', 'contract']).size().items():
+                if sym not in SYMBOL_MAP:
+                    continue
+                if sym not in global_counts:
+                    global_counts[sym] = {}
+                global_counts[sym][cont] = global_counts[sym].get(cont, 0) + count
+
+        all_assets = []
+        for sym, contracts in global_counts.items():
+            mapped_name = SYMBOL_MAP[sym]
+            # Select top-N most liquid contracts (tenors) based on row counts
+            sorted_contracts = sorted(contracts.items(), key=lambda x: x[1], reverse=True)
+            top_contracts = [c[0] for c in sorted_contracts[:self.max_tenors]]
+            top_contracts.sort() 
+
+            for cont in top_contracts:
+                all_assets.append(f"{mapped_name}_{cont}")
+        
+        all_assets.sort() 
+        self._discovered_assets = all_assets
+        logger.info(f"Discovered {len(all_assets)} global assets across dataset.")
+        return all_assets
+
+    def _process_chunk(self, df: pd.DataFrame) -> pd.DataFrame:
+        """Processes a raw data chunk into aligned OHLC bars.
+        
+        Filters data, calculates mid-prices, and resamples. Crucially, it reindexes 
+        the output to the global asset list, filling missing assets with NaN.
+        
+        Args:
+            df: Raw pandas DataFrame from Arrow batches.
+            
+        Returns:
+            Resampled DataFrame aligned to self._discovered_assets.
+        """
+        if df.empty:
+            return pd.DataFrame()
+
+        # Filter valid market data and compute mid price
+        valid_data = df[(df['bestBidSize'] > 0) & (df['bestOfferSize'] > 0)].copy()
+        valid_data = valid_data.dropna(subset=['bestBid', 'bestOffer'])
+        if valid_data.empty:
+            return pd.DataFrame()
+
+        valid_data.loc[:, 'mid_price'] = (valid_data['bestBid'] + valid_data['bestOffer']) / 2.0
+        valid_data = valid_data[valid_data['mid_price'] > 0]
+        
+        df_indexed = valid_data.set_index('time')
+        data_frames = {}
+
+        # Iterate through the global asset list discovered during peek
+        for asset_name in self._discovered_assets:
+            # Reverse-map asset_name back to original symbol and contract
+            target_sym = None
+            target_mapped = None
+            for sym, mapped in SYMBOL_MAP.items():
+                if asset_name.startswith(mapped):
+                    target_sym = sym
+                    target_mapped = mapped
+                    break
+            
+            if not target_sym: 
+                continue
+                
+            contract = asset_name.replace(f"{target_mapped}_", "")
+            
+            # Extract and resample specific contract data
+            mask = (df_indexed['symbol'] == target_sym) & (df_indexed['contract'] == contract)
+            asset_chunk = df_indexed[mask]
+            
+            if not asset_chunk.empty:
+                resampled = asset_chunk['mid_price'].resample(self.bar_size).last()
+                data_frames[asset_name] = resampled
+
+        if not data_frames:
+            return pd.DataFrame()
+
+        # Combine into a single DF and force alignment to the global schema
+        # Missing assets for this specific time window are filled with NaN
+        price_df = pd.DataFrame(data_frames)
+        price_df = price_df.reindex(columns=self._discovered_assets)
+        price_df.dropna(how='all', inplace=True)
+        
+        return price_df
+
     def iter_merged_prices(self, chunk_rows: int = 5_000_000):
-        """Yields resampled OHLC bars chunk by chunk to avoid OOM on huge .arrow files.
+        """Yields resampled OHLC bars chunk by chunk to avoid OOM.
         
         Args:
             chunk_rows: Approximate number of arrow rows to process at a time.
@@ -44,15 +150,16 @@ class ArrowDataFetcher:
         Yields:
             pd.DataFrame containing merged close prices for this chunk's time window.
         """
+        if self._discovered_assets is None:
+            logger.info("Auto-discovering assets before streaming...")
+            self.peek_available_assets()
+
         file_paths = glob.glob(self.data_path)
         if not file_paths:
-            if Path(self.data_path).exists():
-                file_paths = [self.data_path]
-            else:
-                raise ValueError(f"No '.arrow' files found matching: {self.data_path}")
-                
+            file_paths = [self.data_path] if Path(self.data_path).exists() else []
         file_paths.sort()
-        logger.info(f"Streaming '{self.bar_size}' bars from {len(file_paths)} .arrow files matching {self.data_path}")
+        
+        logger.info(f"Streaming '{self.bar_size}' bars from {len(file_paths)} .arrow files")
         
         dataset = ds.dataset(file_paths, format="ipc")
         columns_to_read = ['time', 'symbol', 'contract', 'bestBid', 'bestBidSize', 'bestOffer', 'bestOfferSize']
@@ -60,116 +167,31 @@ class ArrowDataFetcher:
         
         remainder = pd.DataFrame()
         
-        # Scanner reads in batches lazily out-of-core
         for batch in dataset.to_batches(columns=columns, batch_size=chunk_rows):
             df = batch.to_pandas()
-            if df.empty:
+            if df.empty: 
                 continue
             
             # Combine current batch with the carry-over from the previous batch
             if not remainder.empty:
                 df = pd.concat([remainder, df], ignore_index=True)
                 
-            if 'time' in df.columns:
-                df['time'] = pd.to_datetime(df['time'])
-            else:
-                raise ValueError("Arrow dataset is missing the 'time' column.")
-            
-            # Since arrow batches are generally ordered, sorting just the combined chunk is sufficient.
+            df['time'] = pd.to_datetime(df['time'])
+            # Sorting ensures chronological processing for resampling
             df = df.sort_values('time').reset_index(drop=True)
             
-            # Boundary handling: keep the timestamps equal to the maximum time in this chunk for the next iteration
-            # to prevent cutting a 1-second bar midway across chunk barriers.
-            max_time_raw = df['time'].max()
+            # Boundary handling: keep data at the max timestamp for the next iteration
+            # to prevent cutting a bar midway across chunk barriers.
+            max_time = df['time'].max()
+            chunk_to_process = df[df['time'] < max_time].copy()
+            remainder = df[df['time'] >= max_time].copy()
             
-            # Only keep rows strictly BEFORE the max time for current processing
-            chunk_to_process = df[df['time'] < max_time_raw].copy()
-            # Everything AT max time becomes the remainder for next iteration
-            remainder = df[df['time'] >= max_time_raw].copy()
-            
-            if chunk_to_process.empty:
-                continue
-                
-            # Filter valid market data
-            valid_market_data = chunk_to_process[(chunk_to_process['bestBidSize'] > 0) & (chunk_to_process['bestOfferSize'] > 0)].copy()
-            valid_market_data = valid_market_data.dropna(subset=['bestBid', 'bestOffer'])
-            
-            if valid_market_data.empty:
-                continue
-                
-            # Compute mid price
-            valid_market_data.loc[:, 'mid_price'] = (valid_market_data['bestBid'] + valid_market_data['bestOffer']) / 2.0
-            
-            # Filter negative spreads
-            valid_market_data = valid_market_data[valid_market_data['mid_price'] > 0]
-            if valid_market_data.empty:
-                continue
-                
-            df_time_indexed = valid_market_data.set_index('time')
-            
-            data_frames = {}
-            for original_sym in df_time_indexed['symbol'].unique():
-                if original_sym not in SYMBOL_MAP:
-                    continue
-                    
-                mapped_name = SYMBOL_MAP[original_sym]
-                sym_df = df_time_indexed[df_time_indexed['symbol'] == original_sym]
-                
-                # Dynamically choose most liquid contracts in this specific chunk
-                contract_counts = sym_df['contract'].value_counts()
-                top_contracts = contract_counts.nlargest(self.max_tenors).index.tolist()
-                top_contracts.sort()
-                
-                for contract in top_contracts:
-                    contract_df = sym_df[sym_df['contract'] == contract]
-                    
-                    # Resample taking the last mid_price as the "close" for this bar
-                    bars = pd.DataFrame()
-                    bars['Close'] = contract_df['mid_price'].resample(self.bar_size).last()
-                    bars = bars.dropna()
-                    
-                    if not bars.empty:
-                        col_name = f"{mapped_name}_{contract}"
-                        data_frames[col_name] = bars
-            
-            if data_frames:
-                price_df = pd.DataFrame({
-                    name: df['Close'] 
-                    for name, df in data_frames.items()
-                })
-                price_df.dropna(how='all', inplace=True)
-                
-                if not price_df.empty:
-                    yield price_df
-                    
-        # Process the final remainder if required at the absolute end of the stream
+            processed_df = self._process_chunk(chunk_to_process)
+            if not processed_df.empty:
+                yield processed_df
+
+        # Final pass for any remaining data points at the end of the stream
         if not remainder.empty:
-            valid_market_data = remainder[(remainder['bestBidSize'] > 0) & (remainder['bestOfferSize'] > 0)].copy()
-            valid_market_data = valid_market_data.dropna(subset=['bestBid', 'bestOffer'])
-            if not valid_market_data.empty:
-                valid_market_data.loc[:, 'mid_price'] = (valid_market_data['bestBid'] + valid_market_data['bestOffer']) / 2.0
-                valid_market_data = valid_market_data[valid_market_data['mid_price'] > 0]
-                if not valid_market_data.empty:
-                    df_time_indexed = valid_market_data.set_index('time')
-                    data_frames = {}
-                    for original_sym in df_time_indexed['symbol'].unique():
-                        if original_sym not in SYMBOL_MAP:
-                            continue
-                        mapped_name = SYMBOL_MAP[original_sym]
-                        sym_df = df_time_indexed[df_time_indexed['symbol'] == original_sym]
-                        contract_counts = sym_df['contract'].value_counts()
-                        top_contracts = contract_counts.nlargest(self.max_tenors).index.tolist()
-                        top_contracts.sort()
-                        for contract in top_contracts:
-                            contract_df = sym_df[sym_df['contract'] == contract]
-                            bars = pd.DataFrame()
-                            bars['Close'] = contract_df['mid_price'].resample(self.bar_size).last()
-                            bars = bars.dropna()
-                            if not bars.empty:
-                                col_name = f"{mapped_name}_{contract}"
-                                data_frames[col_name] = bars
-                    if data_frames:
-                        price_df = pd.DataFrame({name: df['Close'] for name, df in data_frames.items()})
-                        price_df.dropna(how='all', inplace=True)
-                        if not price_df.empty:
-                            yield price_df
+            final_df = self._process_chunk(remainder)
+            if not final_df.empty:
+                yield final_df

@@ -14,7 +14,7 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 
 from src.data import MetalDataFetcher, DataProcessor, create_dataloaders, ArrowDataFetcher, create_streaming_dataloaders
 from src.data.processor import HayashiYoshidaEstimator
-from src.models import SimpleNN, TimeSeriesTransformer, GraphTransformer, EWMABaseline
+from src.models import SimpleNN, TimeSeriesTransformer, GraphTransformer, EWMABaseline, DCCGARCHBaseline
 from src.training import Trainer
 
 logging.basicConfig(level=logging.INFO)
@@ -115,11 +115,19 @@ def main(args):
     # Initialize EWMA Baseline
     ewma_baseline = EWMABaseline()
     
+    # Initialize and fit DCC-GARCH Baseline on training returns
+    dcc_baseline = DCCGARCHBaseline()
+    clean_returns_all = processor.compute_log_returns(filled_prices)
+    train_returns_np = clean_returns_all.iloc[:split_idx + args.window_size].values
+    dcc_baseline.fit(train_returns_np)
+    logger.info(f"DCC-GARCH baseline fitted: {dcc_baseline}")
+    
     # Tracking Backtest Metrics
     metrics = {
         "ground_truth": {"vars": [], "rets": [], "weights": []},
         "model": {"vars": [], "rets": [], "weights": []},
         "ewma": {"vars": [], "rets": [], "weights": []},
+        "dcc_garch": {"vars": [], "rets": [], "weights": []},
         "equal_weight": {"vars": [], "rets": [], "weights": []}
     }
     
@@ -152,16 +160,19 @@ def main(args):
             pred_corr = model(x_tensor).cpu().numpy()[0]
         
         ewma_corr = ewma_baseline.predict(x_tensor).cpu().numpy()[0]
+        dcc_corr = dcc_baseline.predict(x_tensor).cpu().numpy()[0]
         
         # 4. Construct Predicted Covariances
         D = np.diag(hist_vol)
         pred_cov = D @ pred_corr @ D
         ewma_cov = D @ ewma_corr @ D
+        dcc_cov = D @ dcc_corr @ D
         
         # 5. Get Portfolio Allocations
         w_true = get_min_variance_weights(true_cov)
         w_model = get_min_variance_weights(pred_cov)
         w_ewma = get_min_variance_weights(ewma_cov)
+        w_dcc = get_min_variance_weights(dcc_cov)
         w_eq = get_equal_weights(n_assets)
         
         # 6. Evaluate Realizations exactly using true_cov and true_mean_ret
@@ -169,12 +180,14 @@ def main(args):
             "ground_truth": compute_portfolio_variance(w_true, true_cov),
             "model": compute_portfolio_variance(w_model, true_cov),
             "ewma": compute_portfolio_variance(w_ewma, true_cov),
+            "dcc_garch": compute_portfolio_variance(w_dcc, true_cov),
             "equal_weight": compute_portfolio_variance(w_eq, true_cov)
         }
         rets_res = {
             "ground_truth": compute_portfolio_return(w_true, true_mean_ret),
             "model": compute_portfolio_return(w_model, true_mean_ret),
             "ewma": compute_portfolio_return(w_ewma, true_mean_ret),
+            "dcc_garch": compute_portfolio_return(w_dcc, true_mean_ret),
             "equal_weight": compute_portfolio_return(w_eq, true_mean_ret)
         }
         
@@ -185,6 +198,7 @@ def main(args):
         metrics["ground_truth"]["weights"].append(w_true)
         metrics["model"]["weights"].append(w_model)
         metrics["ewma"]["weights"].append(w_ewma)
+        metrics["dcc_garch"]["weights"].append(w_dcc)
         metrics["equal_weight"]["weights"].append(w_eq)
             
         t_idx += args.stride
@@ -216,6 +230,7 @@ def main(args):
         "ground_truth": "green",
         "model": "blue",
         "ewma": "orange",
+        "dcc_garch": "purple",
         "equal_weight": "red"
     }
     

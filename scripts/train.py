@@ -12,7 +12,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
 from src.data import MetalDataFetcher, DataProcessor, create_dataloaders, ArrowDataFetcher, create_streaming_dataloaders
-from src.models import SimpleNN, TimeSeriesTransformer, GraphTransformer, EWMABaseline
+from src.models import SimpleNN, TimeSeriesTransformer, GraphTransformer, EWMABaseline, DCCGARCHBaseline
 from src.training import Trainer, compare_with_baseline
 from src.visualization import CorrelationPlotter
 from config.settings import (
@@ -55,21 +55,17 @@ def main(args):
             max_tenors=args.n_tenors
         )
         
-        logger.info("Peeking first chunk to establish column schema...")
-        try:
-            first_chunk = next(fetcher.iter_merged_prices(chunk_rows=50000))
-            prices_columns = first_chunk.columns
-        except StopIteration:
-            logger.error("No data found in streaming batches.")
-            return
-
-        available_assets = [col for col in args.assets if col in prices_columns]
+        # Safe schema discovery — reads a small sample via Arrow-native slice, no generator
+        logger.info("Discovering available assets from Arrow schema...")
+        discovered_assets = fetcher.peek_available_assets()
+        logger.info("Finish discovering!")
+        available_assets = [col for col in args.assets if col in discovered_assets]
         if not available_assets:
             for asset in args.assets:
-                matched_cols = [c for c in prices_columns if c.startswith(f"{asset}_")]
+                matched_cols = [c for c in discovered_assets if c.startswith(f"{asset}_")]
                 available_assets.extend(matched_cols)
         if not available_assets:
-            available_assets = list(prices_columns)
+            available_assets = discovered_assets
             
         logger.info(f"Using streaming assets: {available_assets}")
         
@@ -78,11 +74,9 @@ def main(args):
             fetcher, processor, available_assets, batch_size=args.batch_size
         )
         
-        # Stash a test batch for later correlation plotting
-        test_iter = iter(test_loader)
-        first_test_batch = next(test_iter)
-        X_test_sample = first_test_batch[0].numpy()
-        Y_test_sample = first_test_batch[1].numpy()
+        # We'll sample test data lazily during plotting/comparison, not eagerly here
+        X_test_sample = None
+        Y_test_sample = None
 
     else:
         fetcher_config = DataFetcherConfig(
@@ -214,6 +208,26 @@ def main(args):
         logger.info(f"Baseline RMSE: {comparison['baseline_off_diag_rmse']:.4f}")
         logger.info(f"Improvement: {comparison['improvement']:.4f}")
     
+    # Compare with DCC-GARCH baseline
+    if args.compare_dcc_garch:
+        logger.info("Fitting DCC-GARCH(1,1) baseline...")
+        dcc_baseline = DCCGARCHBaseline()
+        # Collect training returns for fitting
+        train_returns = []
+        for batch_x, _ in train_loader:
+            train_returns.append(batch_x.numpy())
+            if len(train_returns) * args.batch_size > 5000:
+                break  # Use first ~5000 samples for fitting
+        train_returns = np.concatenate(train_returns, axis=0)
+        # Reshape: take the full concatenated window as a long return series
+        fit_returns = train_returns.reshape(-1, n_assets)
+        dcc_baseline.fit(fit_returns)
+        
+        dcc_comparison = compare_with_baseline(model, dcc_baseline, test_loader, device)
+        logger.info(f"Model RMSE: {dcc_comparison['model_off_diag_rmse']:.4f}")
+        logger.info(f"DCC-GARCH RMSE: {dcc_comparison['baseline_off_diag_rmse']:.4f}")
+        logger.info(f"Improvement over DCC-GARCH: {dcc_comparison['improvement']:.4f}")
+    
     # Save plots
     if args.plot:
         plotter = CorrelationPlotter()
@@ -224,17 +238,26 @@ def main(args):
             save_path=Path(args.output_dir) / "training_history.png"
         )
         
-        # Prediction comparison
-        model.eval()
-        with torch.no_grad():
-            pred = model(torch.tensor(X_test_sample[:1], dtype=torch.float32).to(device))
-            true_corr = Y_test_sample[0]
-            pred_corr = pred.cpu().numpy()[0]
+        # Prediction comparison — lazily sample test data if not already available
+        if X_test_sample is None:
+            try:
+                test_batch = next(iter(test_loader))
+                X_test_sample = test_batch[0].numpy()
+                Y_test_sample = test_batch[1].numpy()
+            except StopIteration:
+                logger.warning("No test data available for plotting.")
         
-        plotter.plot_prediction_comparison(
-            true_corr, pred_corr,
-            save_path=Path(args.output_dir) / "prediction_comparison.png"
-        )
+        if X_test_sample is not None:
+            model.eval()
+            with torch.no_grad():
+                pred = model(torch.tensor(X_test_sample[:1], dtype=torch.float32).to(device))
+                true_corr = Y_test_sample[0]
+                pred_corr = pred.cpu().numpy()[0]
+        
+            plotter.plot_prediction_comparison(
+                true_corr, pred_corr,
+                save_path=Path(args.output_dir) / "prediction_comparison.png"
+            )
         
         # Plot learned graph if GraphTransformer
         if args.model == "GraphTransformer":
@@ -285,6 +308,7 @@ if __name__ == "__main__":
     # Options
     parser.add_argument("--wandb", action="store_true", default=False)
     parser.add_argument("--compare_baseline", action="store_true", default=True)
+    parser.add_argument("--compare_dcc_garch", action="store_true", default=True)
     parser.add_argument("--plot", action="store_true", default=True)
     parser.add_argument("--checkpoint_dir", type=str, default=None)
     
