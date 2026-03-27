@@ -12,7 +12,7 @@ from pathlib import Path
 # Add parent directory to path
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
-from src.data import MetalDataFetcher, DataProcessor, create_dataloaders, ArrowDataFetcher
+from src.data import MetalDataFetcher, DataProcessor, create_dataloaders, ArrowDataFetcher, create_streaming_dataloaders
 from src.data.processor import HayashiYoshidaEstimator
 from src.models import SimpleNN, TimeSeriesTransformer, GraphTransformer, EWMABaseline
 from src.training import Trainer
@@ -35,7 +35,6 @@ def compute_portfolio_return(weights: np.ndarray, mean_returns: np.ndarray) -> f
 
 def get_min_variance_weights(cov_matrix: np.ndarray) -> np.ndarray:
     """Computes the weights for the Global Minimum Variance Portfolio."""
-    # Add a tiny ridge penalty scaled to the diagonal average for numerical stability
     n = cov_matrix.shape[0]
     ridge_penalty = (np.trace(cov_matrix) / n) * 1e-4
     inv_cov = np.linalg.pinv(cov_matrix + np.eye(n) * max(ridge_penalty, 1e-12))
@@ -52,14 +51,22 @@ def main(args):
     device = "cuda" if torch.cuda.is_available() else "cpu"
     logger.info(f"Using device: {device}")
     
-    # Data fetching
-    logger.info("Fetching data...")
-    if args.dataset == "arrow":
-        fetcher = ArrowDataFetcher(data_path=args.arrow_path, bar_size=args.bar_size, max_tenors=args.n_tenors)
-    else:
-        raise ValueError("Only arrow dataset supported in this backtest script.")
+    # Data fetching — stream and concatenate resampled bars
+    logger.info("Streaming and concatenating resampled bars from Arrow files...")
+    fetcher = ArrowDataFetcher(data_path=args.arrow_path, bar_size=args.bar_size, max_tenors=args.n_tenors)
+    
+    price_chunks = []
+    for chunk in fetcher.iter_merged_prices():
+        price_chunks.append(chunk)
+    
+    if not price_chunks:
+        logger.error("No data produced from streaming. Exiting.")
+        return
         
-    prices = fetcher.get_merged_prices()
+    prices = pd.concat(price_chunks)
+    prices = prices[~prices.index.duplicated(keep='last')].sort_index()
+    logger.info(f"Concatenated resampled prices: {prices.shape}")
+    
     available_assets = [col for col in args.assets if col in prices.columns]
     
     if not available_assets:
@@ -73,7 +80,7 @@ def main(args):
     n_assets = len(available_assets)
     logger.info(f"Using {n_assets} assets for backtest.")
     
-    # Process data exactly as original, but we manually track test windows
+    # Process data — walk-forward needs indexed access so we use the concatenated DF
     processor = DataProcessor(window_size=args.window_size, stride=args.stride)
     filled_prices, raw_prices = processor.prepare_data(prices, available_assets)
     X, Y = processor.create_samples(filled_prices, raw_prices, available_assets)
@@ -82,7 +89,10 @@ def main(args):
     X_train, X_test = X[:split_idx], X[split_idx:]
     Y_train, Y_test = Y[:split_idx], Y[split_idx:]
     
-    train_loader, test_loader = create_dataloaders(X_train, Y_train, X_test, Y_test, batch_size=args.batch_size)
+    # Use streaming dataloaders for training the model (memory efficient)
+    train_loader, test_loader = create_streaming_dataloaders(
+        fetcher, processor, available_assets, batch_size=args.batch_size
+    )
     
     # Define Model
     n_metals = args.n_metals
@@ -264,7 +274,6 @@ def main(args):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--assets", type=str, nargs="+", default=['Copper (Cu)', 'Aluminum (Al)', 'Nickel (Ni)', 'Lead (Pb)', 'Zinc (Zn)'])
-    parser.add_argument("--dataset", type=str, default="arrow")
     parser.add_argument("--arrow_path", type=str, default="dataset/*.arrow")
     parser.add_argument("--bar_size", type=str, default="1min")
     parser.add_argument("--model", type=str, default="GraphTransformer")

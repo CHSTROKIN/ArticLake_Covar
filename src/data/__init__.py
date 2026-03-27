@@ -7,7 +7,12 @@ from .processor import (
     DataProcessor,
     CorrelationMatrix
 )
-from .dataset import CorrelationDataset, create_dataloaders
+from .dataset import (
+    CorrelationDataset, 
+    create_dataloaders,
+    StreamingCorrelationDataset,
+    create_streaming_dataloaders
+)
 
 __all__ = [
     "MetalDataFetcher",
@@ -17,4 +22,6 @@ __all__ = [
     "CorrelationMatrix",
     "CorrelationDataset",
     "create_dataloaders",
+    "StreamingCorrelationDataset",
+    "create_streaming_dataloaders",
 ]

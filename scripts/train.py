@@ -11,7 +11,7 @@ import sys
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
-from src.data import MetalDataFetcher, DataProcessor, create_dataloaders, ArrowDataFetcher
+from src.data import MetalDataFetcher, DataProcessor, create_dataloaders, ArrowDataFetcher, create_streaming_dataloaders
 from src.models import SimpleNN, TimeSeriesTransformer, GraphTransformer, EWMABaseline
 from src.training import Trainer, compare_with_baseline
 from src.visualization import CorrelationPlotter
@@ -54,6 +54,36 @@ def main(args):
             bar_size=args.bar_size,
             max_tenors=args.n_tenors
         )
+        
+        logger.info("Peeking first chunk to establish column schema...")
+        try:
+            first_chunk = next(fetcher.iter_merged_prices(chunk_rows=50000))
+            prices_columns = first_chunk.columns
+        except StopIteration:
+            logger.error("No data found in streaming batches.")
+            return
+
+        available_assets = [col for col in args.assets if col in prices_columns]
+        if not available_assets:
+            for asset in args.assets:
+                matched_cols = [c for c in prices_columns if c.startswith(f"{asset}_")]
+                available_assets.extend(matched_cols)
+        if not available_assets:
+            available_assets = list(prices_columns)
+            
+        logger.info(f"Using streaming assets: {available_assets}")
+        
+        processor = DataProcessor(window_size=args.window_size, stride=args.stride)
+        train_loader, test_loader = create_streaming_dataloaders(
+            fetcher, processor, available_assets, batch_size=args.batch_size
+        )
+        
+        # Stash a test batch for later correlation plotting
+        test_iter = iter(test_loader)
+        first_test_batch = next(test_iter)
+        X_test_sample = first_test_batch[0].numpy()
+        Y_test_sample = first_test_batch[1].numpy()
+
     else:
         fetcher_config = DataFetcherConfig(
             interval=args.interval,
@@ -62,47 +92,50 @@ def main(args):
         )
         fetcher = MetalDataFetcher(fetcher_config)
     
-    try:
-        prices = fetcher.get_merged_prices()
-    except Exception as e:
-        logger.error(f"Failed to fetch data: {e}")
-        return
-    
-    # Select assets
-    assert prices is not None 
-    assert prices.shape[0] > args.window_size 
-    logger.info(f'shape of the prices is {prices.shape}')
-    available_assets = [col for col in args.assets if col in prices.columns]
-    
-    if not available_assets:
-        # Check if columns are prefixed with the requested assets (like 'Copper (Cu)_CAD3M')
-        for asset in args.assets:
-            matched_cols = [c for c in prices.columns if c.startswith(f"{asset}_")]
-            available_assets.extend(matched_cols)
-            
-    if not available_assets:
-        logger.warning(f"None of the specified assets found. Using all available.")
-        available_assets = list(prices.columns)
-    
-    logger.info(f"Using assets: {available_assets}")
-    
-    # Data processing
-    processor = DataProcessor(
-        window_size=args.window_size,
-        stride=args.stride
-    )
-    
-    filled_prices, raw_prices = processor.prepare_data(prices, available_assets)
-    X, Y = processor.create_samples(filled_prices, raw_prices, available_assets)
-    X_train, X_test, Y_train, Y_test = processor.split_data(X, Y, train_split=0.8)
-    
-    # Create dataloaders
-    train_loader, test_loader = create_dataloaders(
-        X_train, Y_train, X_test, Y_test,
-        batch_size=args.batch_size
-    )
-    
-    logger.info(f"Train: {len(X_train)} samples, Test: {len(X_test)} samples")
+        try:
+            prices = fetcher.get_merged_prices()
+        except Exception as e:
+            logger.error(f"Failed to fetch data: {e}")
+            return
+        
+        # Select assets
+        assert prices is not None 
+        assert prices.shape[0] > args.window_size 
+        logger.info(f'shape of the prices is {prices.shape}')
+        available_assets = [col for col in args.assets if col in prices.columns]
+        
+        if not available_assets:
+            # Check if columns are prefixed with the requested assets (like 'Copper (Cu)_CAD3M')
+            for asset in args.assets:
+                matched_cols = [c for c in prices.columns if c.startswith(f"{asset}_")]
+                available_assets.extend(matched_cols)
+                
+        if not available_assets:
+            logger.warning(f"None of the specified assets found. Using all available.")
+            available_assets = list(prices.columns)
+        
+        logger.info(f"Using assets: {available_assets}")
+        
+        # Data processing
+        processor = DataProcessor(
+            window_size=args.window_size,
+            stride=args.stride
+        )
+        
+        filled_prices, raw_prices = processor.prepare_data(prices, available_assets)
+        X, Y = processor.create_samples(filled_prices, raw_prices, available_assets)
+        X_train, X_test, Y_train, Y_test = processor.split_data(X, Y, train_split=0.8)
+        
+        # Create dataloaders
+        train_loader, test_loader = create_dataloaders(
+            X_train, Y_train, X_test, Y_test,
+            batch_size=args.batch_size
+        )
+        
+        logger.info(f"Train: {len(X_train)} samples, Test: {len(X_test)} samples")
+        
+        X_test_sample = X_test
+        Y_test_sample = Y_test
     
     # Model
     n_assets = len(available_assets)
@@ -194,8 +227,8 @@ def main(args):
         # Prediction comparison
         model.eval()
         with torch.no_grad():
-            pred = model(torch.tensor(X_test[:1], dtype=torch.float32).to(device))
-            true_corr = Y_test[0]
+            pred = model(torch.tensor(X_test_sample[:1], dtype=torch.float32).to(device))
+            true_corr = Y_test_sample[0]
             pred_corr = pred.cpu().numpy()[0]
         
         plotter.plot_prediction_comparison(

@@ -12,7 +12,13 @@ import sys
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
-from src.data import MetalDataFetcher, DataProcessor, create_dataloaders
+from src.data import (
+    MetalDataFetcher, 
+    ArrowDataFetcher, 
+    DataProcessor, 
+    create_dataloaders, 
+    create_streaming_dataloaders
+)
 from src.models import SimpleNN, TimeSeriesTransformer, GraphTransformer
 from src.training import Trainer
 from config.settings import DataFetcherConfig
@@ -30,9 +36,8 @@ def set_seed(seed: int = 42):
         torch.cuda.manual_seed_all(seed)
 
 
-def objective(trial: optuna.Trial, args, X_train, Y_train, X_test, Y_test, available_assets):
-    """Optuna objective function."""
-    # Device
+def objective_streaming(trial: optuna.Trial, args, fetcher, processor, available_assets):
+    """Optuna objective using streaming dataloaders (arrow datasets)."""
     device = "cuda" if torch.cuda.is_available() else "cpu"
     
     # Hyperparameter search space
@@ -43,10 +48,9 @@ def objective(trial: optuna.Trial, args, X_train, Y_train, X_test, Y_test, avail
     n_head = trial.suggest_categorical("n_head", [2, 4, 8])
     num_layers = trial.suggest_int("num_layers", 1, 4)
 
-    # Create dataloaders
-    train_loader, test_loader = create_dataloaders(
-        X_train, Y_train, X_test, Y_test,
-        batch_size=batch_size
+    # Each trial gets its own streaming dataloaders (re-iterates data from disk)
+    train_loader, test_loader = create_streaming_dataloaders(
+        fetcher, processor, available_assets, batch_size=batch_size
     )
 
     # Model
@@ -72,9 +76,14 @@ def objective(trial: optuna.Trial, args, X_train, Y_train, X_test, Y_test, avail
             device=device
         )
     elif args.model == "GraphTransformer":
+        n_metals = args.n_metals
+        n_tenors = args.n_tenors
+        if n_metals * n_tenors != n_assets:
+            n_metals = n_assets
+            n_tenors = 1
         model = GraphTransformer(
-            n_metals=args.n_metals,
-            n_tenors=args.n_tenors,
+            n_metals=n_metals,
+            n_tenors=n_tenors,
             window_size=args.window_size,
             d_model=d_model,
             n_head=n_head,
@@ -108,48 +117,130 @@ def objective(trial: optuna.Trial, args, X_train, Y_train, X_test, Y_test, avail
     return results["best_loss"]
 
 
+def objective_legacy(trial: optuna.Trial, args, X_train, Y_train, X_test, Y_test, available_assets):
+    """Optuna objective using in-memory dataloaders (yahoo datasets, legacy)."""
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    
+    lr = trial.suggest_float("lr", 1e-5, 1e-2, log=True)
+    batch_size = trial.suggest_categorical("batch_size", [16, 32, 64])
+    weight_decay = trial.suggest_float("weight_decay", 1e-6, 1e-2, log=True)
+    d_model = trial.suggest_categorical("d_model", [16, 32, 64, 128])
+    n_head = trial.suggest_categorical("n_head", [2, 4, 8])
+    num_layers = trial.suggest_int("num_layers", 1, 4)
+
+    train_loader, test_loader = create_dataloaders(
+        X_train, Y_train, X_test, Y_test, batch_size=batch_size
+    )
+
+    n_assets = len(available_assets)
+    
+    if args.model == "SimpleNN":
+        hidden_dim = trial.suggest_categorical("hidden_dim", [64, 128, 256])
+        encoder_dim = trial.suggest_categorical("encoder_dim", [32, 64, 128])
+        model = SimpleNN(
+            n_assets=n_assets, window_size=args.window_size,
+            hidden_dim=hidden_dim, encoder_dim=encoder_dim, device=device
+        )
+    elif args.model == "TimeSeriesTransformer":
+        model = TimeSeriesTransformer(
+            n_assets=n_assets, window_size=args.window_size,
+            d_model=d_model, n_head=n_head, num_layers=num_layers, device=device
+        )
+    elif args.model == "GraphTransformer":
+        n_metals, n_tenors = args.n_metals, args.n_tenors
+        if n_metals * n_tenors != n_assets:
+            n_metals, n_tenors = n_assets, 1
+        model = GraphTransformer(
+            n_metals=n_metals, n_tenors=n_tenors, window_size=args.window_size,
+            d_model=d_model, n_head=n_head, device=device
+        )
+    else:
+        raise ValueError(f"Unknown model: {args.model}")
+
+    train_config = {
+        "epochs": args.epochs, "batch_size": batch_size,
+        "learning_rate": lr, "weight_decay": weight_decay, "patience": 10,
+    }
+    trainer = Trainer(
+        model=model, train_loader=train_loader, test_loader=test_loader,
+        config=train_config, use_wandb=args.wandb, device=device,
+    )
+    results = trainer.train(epochs=args.epochs)
+    return results["best_loss"]
+
+
 def main(args):
     """Main hyperparameter tuning function."""
-    # Set seed
     set_seed(args.seed)
-    
-    # Device
     device = "cuda" if torch.cuda.is_available() else "cpu"
     logger.info(f"Using device: {device}")
     
-    # Data fetching
-    logger.info("Fetching data...")
-    fetcher_config = DataFetcherConfig(
-        interval=args.interval,
-        period=args.period,
-        output_dir=Path(args.output_dir)
-    )
-    fetcher = MetalDataFetcher(fetcher_config)
-    
-    try:
-        prices = fetcher.get_merged_prices()
-    except Exception as e:
-        logger.error(f"Failed to fetch data: {e}")
-        return
+    if args.dataset == "arrow":
+        # ── Streaming path (default) ──
+        logger.info("Using streaming Arrow dataset for tuning...")
+        fetcher = ArrowDataFetcher(
+            data_path=args.arrow_path,
+            bar_size=args.bar_size,
+            max_tenors=args.n_tenors
+        )
         
-    # Select assets
-    available_assets = [col for col in args.assets if col in prices.columns]
-    if not available_assets:
-        logger.warning(f"None of the specified assets found. Using all available.")
-        available_assets = list(prices.columns)
-    
-    # Data processing
-    processor = DataProcessor(
-        window_size=args.window_size,
-        stride=args.stride
-    )
-    
-    filled_prices, raw_prices = processor.prepare_data(prices, available_assets)
-    X, Y = processor.create_samples(filled_prices, raw_prices, available_assets)
-    X_train, X_test, Y_train, Y_test = processor.split_data(X, Y, train_split=0.8)
+        # Peek first chunk to discover available columns
+        logger.info("Peeking first chunk to establish column schema...")
+        try:
+            first_chunk = next(fetcher.iter_merged_prices(chunk_rows=50000))
+            prices_columns = first_chunk.columns
+        except StopIteration:
+            logger.error("No data found in streaming batches.")
+            return
+        
+        available_assets = [col for col in args.assets if col in prices_columns]
+        if not available_assets:
+            for asset in args.assets:
+                matched_cols = [c for c in prices_columns if c.startswith(f"{asset}_")]
+                available_assets.extend(matched_cols)
+        if not available_assets:
+            available_assets = list(prices_columns)
+            
+        logger.info(f"Using streaming assets: {available_assets}")
+        
+        processor = DataProcessor(window_size=args.window_size, stride=args.stride)
+        
+        study = optuna.create_study(direction="minimize")
+        study.optimize(
+            lambda trial: objective_streaming(trial, args, fetcher, processor, available_assets),
+            n_trials=args.n_trials
+        )
+    else:
+        # ── Legacy in-memory path (yahoo) ──
+        logger.info("Using legacy in-memory Yahoo dataset for tuning...")
+        fetcher_config = DataFetcherConfig(
+            interval=args.interval,
+            period=args.period,
+            output_dir=Path(args.output_dir)
+        )
+        fetcher = MetalDataFetcher(fetcher_config)
+        
+        try:
+            prices = fetcher.get_merged_prices()
+        except Exception as e:
+            logger.error(f"Failed to fetch data: {e}")
+            return
+            
+        available_assets = [col for col in args.assets if col in prices.columns]
+        if not available_assets:
+            logger.warning("None of the specified assets found. Using all available.")
+            available_assets = list(prices.columns)
+        
+        processor = DataProcessor(window_size=args.window_size, stride=args.stride)
+        filled_prices, raw_prices = processor.prepare_data(prices, available_assets)
+        X, Y = processor.create_samples(filled_prices, raw_prices, available_assets)
+        X_train, X_test, Y_train, Y_test = processor.split_data(X, Y, train_split=0.8)
 
-    study = optuna.create_study(direction="minimize")
-    study.optimize(lambda trial: objective(trial, args, X_train, Y_train, X_test, Y_test, available_assets), n_trials=args.n_trials)
+        study = optuna.create_study(direction="minimize")
+        study.optimize(
+            lambda trial: objective_legacy(trial, args, X_train, Y_train, X_test, Y_test, available_assets),
+            n_trials=args.n_trials
+        )
 
     logger.info("Hyperparameter tuning finished.")
     logger.info(f"Best trial validation loss: {study.best_trial.value}")
@@ -167,6 +258,9 @@ if __name__ == "__main__":
     parser.add_argument("--output_dir", type=str, default="data_metals")
     parser.add_argument("--assets", type=str, nargs="+",
                         default=['Copper (Cu)', 'Aluminum (Al)', 'Nickel (Ni)', 'Lead (Pb)', 'Zinc (Zn)'])
+    parser.add_argument("--dataset", type=str, default="arrow", choices=["yahoo", "arrow"])
+    parser.add_argument("--arrow_path", type=str, default="dataset/*.arrow")
+    parser.add_argument("--bar_size", type=str, default="1s")
 
     # Model args
     parser.add_argument("--model", type=str, default="SimpleNN",

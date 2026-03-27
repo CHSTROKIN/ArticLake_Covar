@@ -35,10 +35,15 @@ class ArrowDataFetcher:
         self.bar_size = bar_size
         self.max_tenors = max_tenors
         
-    def get_merged_prices(self) -> pd.DataFrame:
-        """Parse the arrow file, filter validity, resample by time, and return 
-        a merged close price dataframe just like MetalDataFetcher."""
+    def iter_merged_prices(self, chunk_rows: int = 5_000_000):
+        """Yields resampled OHLC bars chunk by chunk to avoid OOM on huge .arrow files.
         
+        Args:
+            chunk_rows: Approximate number of arrow rows to process at a time.
+        
+        Yields:
+            pd.DataFrame containing merged close prices for this chunk's time window.
+        """
         file_paths = glob.glob(self.data_path)
         if not file_paths:
             if Path(self.data_path).exists():
@@ -46,74 +51,125 @@ class ArrowDataFetcher:
             else:
                 raise ValueError(f"No '.arrow' files found matching: {self.data_path}")
                 
-        logger.info(f"Loading '{self.bar_size}' bars from {len(file_paths)} .arrow files matching {self.data_path}")
+        file_paths.sort()
+        logger.info(f"Streaming '{self.bar_size}' bars from {len(file_paths)} .arrow files matching {self.data_path}")
         
         dataset = ds.dataset(file_paths, format="ipc")
-        
-        # Read table to pandas. We only need specific columns to optimize memory.
         columns_to_read = ['time', 'symbol', 'contract', 'bestBid', 'bestBidSize', 'bestOffer', 'bestOfferSize']
+        columns = [c for c in columns_to_read if c in dataset.schema.names]
         
-        df = dataset.to_table(columns=[c for c in columns_to_read if c in dataset.schema.names]).to_pandas()
+        remainder = pd.DataFrame()
         
-        if 'time' in df.columns:
-            df['time'] = pd.to_datetime(df['time'])
-            df = df.sort_values('time').reset_index(drop=True)
-        else:
-            raise ValueError("Arrow dataset is missing the 'time' column.")
+        # Scanner reads in batches lazily out-of-core
+        for batch in dataset.to_batches(columns=columns, batch_size=chunk_rows):
+            df = batch.to_pandas()
+            if df.empty:
+                continue
             
-        # Filter valid market data
-        valid_market_data = df[(df['bestBidSize'] > 0) & (df['bestOfferSize'] > 0)].copy()
-        valid_market_data = valid_market_data.dropna(subset=['bestBid', 'bestOffer'])
-        
-        logger.info(f"Filtered down to {len(valid_market_data)} valid Orderbook tick rows.")
-        
-        # Compute mid price
-        valid_market_data['mid_price'] = (valid_market_data['bestBid'] + valid_market_data['bestOffer']) / 2.0
-        
-        # Ensure positive prices for log returns (filters out negative spread contracts)
-        valid_market_data = valid_market_data[valid_market_data['mid_price'] > 0]
-        
-        # Set time as index for resampling
-        df_time_indexed = valid_market_data.set_index('time')
-        
-        # Resample each symbol and contract into its own dataframe
-        data_frames = {}
-        for original_sym in df_time_indexed['symbol'].unique():
-            if original_sym not in SYMBOL_MAP:
+            # Combine current batch with the carry-over from the previous batch
+            if not remainder.empty:
+                df = pd.concat([remainder, df], ignore_index=True)
+                
+            if 'time' in df.columns:
+                df['time'] = pd.to_datetime(df['time'])
+            else:
+                raise ValueError("Arrow dataset is missing the 'time' column.")
+            
+            # Since arrow batches are generally ordered, sorting just the combined chunk is sufficient.
+            df = df.sort_values('time').reset_index(drop=True)
+            
+            # Boundary handling: keep the timestamps equal to the maximum time in this chunk for the next iteration
+            # to prevent cutting a 1-second bar midway across chunk barriers.
+            max_time_raw = df['time'].max()
+            
+            # Only keep rows strictly BEFORE the max time for current processing
+            chunk_to_process = df[df['time'] < max_time_raw].copy()
+            # Everything AT max time becomes the remainder for next iteration
+            remainder = df[df['time'] >= max_time_raw].copy()
+            
+            if chunk_to_process.empty:
                 continue
                 
-            mapped_name = SYMBOL_MAP[original_sym]
-            sym_df = df_time_indexed[df_time_indexed['symbol'] == original_sym]
+            # Filter valid market data
+            valid_market_data = chunk_to_process[(chunk_to_process['bestBidSize'] > 0) & (chunk_to_process['bestOfferSize'] > 0)].copy()
+            valid_market_data = valid_market_data.dropna(subset=['bestBid', 'bestOffer'])
             
-            # Find the top `max_tenors` contracts by tick count to ensure we get the most liquid ones
-            contract_counts = sym_df['contract'].value_counts()
-            top_contracts = contract_counts.nlargest(self.max_tenors).index.tolist()
-            top_contracts.sort() # Sort alphabetically to ensure consistent feature ordering
-            
-            for contract in top_contracts:
-                contract_df = sym_df[sym_df['contract'] == contract]
+            if valid_market_data.empty:
+                continue
                 
-                # Resample taking the last mid_price as the "close" for this bar
-                bars = pd.DataFrame()
-                bars['Close'] = contract_df['mid_price'].resample(self.bar_size).last()
-                bars = bars.dropna()
-                
-                if not bars.empty:
-                    col_name = f"{mapped_name}_{contract}"
-                    data_frames[col_name] = bars
-        
-        if not data_frames:
-            raise ValueError("No valid resampled data could be produced from the arrow dataset.")
+            # Compute mid price
+            valid_market_data.loc[:, 'mid_price'] = (valid_market_data['bestBid'] + valid_market_data['bestOffer']) / 2.0
             
-        logger.info(f"Resampled {len(data_frames)} active contracts at {self.bar_size} resolution.")
-        
-        # Merge close prices exactly like the original fetcher
-        price_df = pd.DataFrame({
-            name: df['Close'] 
-            for name, df in data_frames.items()
-        })
-        
-        # Drop all-NaN rows
-        price_df.dropna(how='all', inplace=True)
-        
-        return price_df
+            # Filter negative spreads
+            valid_market_data = valid_market_data[valid_market_data['mid_price'] > 0]
+            if valid_market_data.empty:
+                continue
+                
+            df_time_indexed = valid_market_data.set_index('time')
+            
+            data_frames = {}
+            for original_sym in df_time_indexed['symbol'].unique():
+                if original_sym not in SYMBOL_MAP:
+                    continue
+                    
+                mapped_name = SYMBOL_MAP[original_sym]
+                sym_df = df_time_indexed[df_time_indexed['symbol'] == original_sym]
+                
+                # Dynamically choose most liquid contracts in this specific chunk
+                contract_counts = sym_df['contract'].value_counts()
+                top_contracts = contract_counts.nlargest(self.max_tenors).index.tolist()
+                top_contracts.sort()
+                
+                for contract in top_contracts:
+                    contract_df = sym_df[sym_df['contract'] == contract]
+                    
+                    # Resample taking the last mid_price as the "close" for this bar
+                    bars = pd.DataFrame()
+                    bars['Close'] = contract_df['mid_price'].resample(self.bar_size).last()
+                    bars = bars.dropna()
+                    
+                    if not bars.empty:
+                        col_name = f"{mapped_name}_{contract}"
+                        data_frames[col_name] = bars
+            
+            if data_frames:
+                price_df = pd.DataFrame({
+                    name: df['Close'] 
+                    for name, df in data_frames.items()
+                })
+                price_df.dropna(how='all', inplace=True)
+                
+                if not price_df.empty:
+                    yield price_df
+                    
+        # Process the final remainder if required at the absolute end of the stream
+        if not remainder.empty:
+            valid_market_data = remainder[(remainder['bestBidSize'] > 0) & (remainder['bestOfferSize'] > 0)].copy()
+            valid_market_data = valid_market_data.dropna(subset=['bestBid', 'bestOffer'])
+            if not valid_market_data.empty:
+                valid_market_data.loc[:, 'mid_price'] = (valid_market_data['bestBid'] + valid_market_data['bestOffer']) / 2.0
+                valid_market_data = valid_market_data[valid_market_data['mid_price'] > 0]
+                if not valid_market_data.empty:
+                    df_time_indexed = valid_market_data.set_index('time')
+                    data_frames = {}
+                    for original_sym in df_time_indexed['symbol'].unique():
+                        if original_sym not in SYMBOL_MAP:
+                            continue
+                        mapped_name = SYMBOL_MAP[original_sym]
+                        sym_df = df_time_indexed[df_time_indexed['symbol'] == original_sym]
+                        contract_counts = sym_df['contract'].value_counts()
+                        top_contracts = contract_counts.nlargest(self.max_tenors).index.tolist()
+                        top_contracts.sort()
+                        for contract in top_contracts:
+                            contract_df = sym_df[sym_df['contract'] == contract]
+                            bars = pd.DataFrame()
+                            bars['Close'] = contract_df['mid_price'].resample(self.bar_size).last()
+                            bars = bars.dropna()
+                            if not bars.empty:
+                                col_name = f"{mapped_name}_{contract}"
+                                data_frames[col_name] = bars
+                    if data_frames:
+                        price_df = pd.DataFrame({name: df['Close'] for name, df in data_frames.items()})
+                        price_df.dropna(how='all', inplace=True)
+                        if not price_df.empty:
+                            yield price_df
