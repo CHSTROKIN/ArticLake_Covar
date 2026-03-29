@@ -87,6 +87,7 @@ class DataProcessor:
         window_size: int = 100, 
         stride: int = 10,
         fill_method: str = "ffill"
+        
     ):
         """Initialize the data processor.
         
@@ -126,7 +127,7 @@ class DataProcessor:
         # Fill prices for input features
         if self.fill_method == "ffill":
             filled_prices = data.ffill().bfill()
-        elif self.fill_method == "bfill":
+        elif self.fill_method == "bfill": # never use iff 
             filled_prices = data.bfill()
         else:
             filled_prices = data.dropna()
@@ -195,8 +196,6 @@ class DataProcessor:
         X_data = np.array(X_data, dtype=np.float32)
         Y_data = np.array(Y_data, dtype=np.float32)
         
-        # logger.info(f"Generated {len(X_data)} samples")
-        # logger.info(f"X shape: {X_data.shape}, Y shape: {Y_data.shape}")
         
         return X_data, Y_data
     

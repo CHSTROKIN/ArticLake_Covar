@@ -11,7 +11,10 @@ import sys
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
-from src.data import MetalDataFetcher, DataProcessor, create_dataloaders, ArrowDataFetcher, create_streaming_dataloaders
+from src.data import (
+    MetalDataFetcher, DataProcessor, create_dataloaders,
+    ArrowDataFetcher, create_streaming_dataloaders, create_time_split_dataloaders,
+)
 from src.models import SimpleNN, TimeSeriesTransformer, GraphTransformer, EWMABaseline, DCCGARCHBaseline
 from src.training import Trainer, compare_with_baseline
 from src.visualization import CorrelationPlotter
@@ -70,10 +73,49 @@ def main(args):
         logger.info(f"Using streaming assets: {available_assets}")
         
         processor = DataProcessor(window_size=args.window_size, stride=args.stride)
-        train_loader, test_loader = create_streaming_dataloaders(
-            fetcher, processor, available_assets, batch_size=args.batch_size
-        )
         
+        cache_dir = args.cache_dir if args.cache_dir else None  # None → auto-detect
+        cache_enabled = not args.no_cache
+
+        dates_provided = all([
+            args.train_start, args.train_end, args.test_start, args.test_end
+        ])
+
+        if dates_provided:
+            logger.info(
+                f"Using time-split dataloaders: "
+                f"train=[{args.train_start}, {args.train_end})  "
+                f"test=[{args.test_start}, {args.test_end})  "
+                f"K={args.n_splits}  fold={args.fold_idx}"
+            )
+            train_loader, val_loader, test_loader = create_time_split_dataloaders(
+                fetcher=fetcher,
+                processor=processor,
+                available_assets=available_assets,
+                train_start=args.train_start,
+                train_end=args.train_end,
+                test_start=args.test_start,
+                test_end=args.test_end,
+                n_splits=args.n_splits,
+                fold_idx=args.fold_idx,
+                batch_size=args.batch_size,
+                cache_dir=cache_dir,
+                cache_enabled=cache_enabled,
+            )
+        else:
+            logger.warning(
+                "No date range specified — falling back to legacy chunk-modulo split. "
+                "Pass --train_start, --train_end, --test_start, --test_end for "
+                "reproducible time-based splits."
+            )
+            train_loader, test_loader = create_streaming_dataloaders(
+                fetcher, processor, available_assets,
+                batch_size=args.batch_size,
+                cache_dir=cache_dir,
+                cache_enabled=cache_enabled,
+            )
+            val_loader = None  # Not available in legacy mode
+
         # We'll sample test data lazily during plotting/comparison, not eagerly here
         X_test_sample = None
         Y_test_sample = None
@@ -288,9 +330,30 @@ if __name__ == "__main__":
     parser.add_argument("--dataset", type=str, default="arrow", choices=["yahoo", "arrow"])
     parser.add_argument("--arrow_path", type=str, default="dataset/*.arrow")
     parser.add_argument("--bar_size", type=str, default="1s")
+
+    # Time-based split args (arrow dataset only)
+    parser.add_argument("--train_start", type=str, default=None,
+                        help="Inclusive start of training window, e.g. '2020-01-01'")
+    parser.add_argument("--train_end", type=str, default=None,
+                        help="Exclusive end of training window, e.g. '2024-01-01'")
+    parser.add_argument("--test_start", type=str, default=None,
+                        help="Inclusive start of test window, e.g. '2024-01-01'")
+    parser.add_argument("--test_end", type=str, default=None,
+                        help="Exclusive end of test window, e.g. '2025-01-01'")
+    parser.add_argument("--n_splits", type=int, default=5,
+                        help="Number of K-fold splits within the train window")
+    parser.add_argument("--fold_idx", type=int, default=-1,
+                        help="Which fold to use as validation (-1 = last / most recent)")
+
+    # Caching args
+    parser.add_argument("--cache_dir", type=str, default=None,
+                        help="Cache directory for processed .npz files "
+                             "(default: $RDS_EPHEMERAL/cache or ./cache)")
+    parser.add_argument("--no_cache", action="store_true", default=False,
+                        help="Disable .npz caching (always recompute from Arrow)")
     
     # Model args
-    parser.add_argument("--model", type=str, default="SimpleNN",
+    parser.add_argument("--model", type=str, default="GraphTransformer",
                         choices=["SimpleNN", "Transformer", "GraphTransformer"])
     parser.add_argument("--n_metals", type=int, default=2)
     parser.add_argument("--n_tenors", type=int, default=3)

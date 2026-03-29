@@ -4,7 +4,7 @@ import pytest
 import torch
 import numpy as np
 
-from src.models import SimpleNN, TimeSeriesTransformer, GraphTransformer, EWMABaseline
+from src.models import SimpleNN, TimeSeriesTransformer, GraphTransformer, EWMABaseline, DCCGARCHBaseline
 
 
 class TestSimpleNN:
@@ -68,3 +68,54 @@ class TestEWMABaseline:
         # Check diagonal is 1
         diag = torch.diagonal(out, dim1=1, dim2=2)
         assert torch.allclose(diag, torch.ones_like(diag), atol=1e-5)
+
+
+class TestDCCGARCHBaseline:
+    """Tests for DCC-GARCH(1,1) baseline."""
+    
+    def test_fit_and_predict(self):
+        np.random.seed(42)
+        n_assets = 3
+        T = 500
+        returns = np.random.randn(T, n_assets) * 0.01
+        
+        model = DCCGARCHBaseline()
+        model.fit(returns)
+        
+        x = torch.randn(4, 100, n_assets)
+        out = model.predict(x)
+        assert out.shape == (4, n_assets, n_assets)
+    
+    def test_correlation_properties(self):
+        np.random.seed(42)
+        n_assets = 2
+        T = 300
+        returns = np.random.randn(T, n_assets) * 0.01
+        
+        model = DCCGARCHBaseline()
+        model.fit(returns)
+        
+        x = torch.randn(4, 100, n_assets)
+        out = model.predict(x)
+        
+        # Check diagonal is 1
+        diag = torch.diagonal(out, dim1=1, dim2=2)
+        assert torch.allclose(diag, torch.ones_like(diag), atol=1e-5)
+        
+        # Check symmetry
+        assert torch.allclose(out, out.transpose(1, 2), atol=1e-5)
+    
+    def test_unfitted_fallback(self):
+        """Predict without fitting should fall back to sample correlation."""
+        model = DCCGARCHBaseline()
+        x = torch.randn(2, 50, 3)
+        out = model.predict(x)
+        assert out.shape == (2, 3, 3)
+    
+    def test_repr(self):
+        model = DCCGARCHBaseline()
+        assert "not fitted" in repr(model)
+        
+        returns = np.random.randn(200, 2) * 0.01
+        model.fit(returns)
+        assert "fitted" in repr(model)

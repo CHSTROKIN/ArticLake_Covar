@@ -11,7 +11,8 @@ from .dataset import (
     CorrelationDataset, 
     create_dataloaders,
     StreamingCorrelationDataset,
-    create_streaming_dataloaders
+    create_streaming_dataloaders,
+    create_time_split_dataloaders,
 )
 
 __all__ = [
@@ -24,4 +25,5 @@ __all__ = [
     "create_dataloaders",
     "StreamingCorrelationDataset",
     "create_streaming_dataloaders",
+    "create_time_split_dataloaders",
 ]

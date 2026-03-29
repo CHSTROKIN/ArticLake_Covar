@@ -126,6 +126,7 @@ class CholeskyDecoder(nn.Module):
         indices = torch.tril_indices(
             self.n_assets, self.n_assets, device=x.device
         )
+        
         L[:, indices[0], indices[1]] = params
         
         # Ensure diagonal is positive (exp for positivity)

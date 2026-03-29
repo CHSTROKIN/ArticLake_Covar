@@ -141,12 +141,22 @@ class ArrowDataFetcher:
         
         return price_df
 
-    def iter_merged_prices(self, chunk_rows: int = 5_000_000):
+    def iter_merged_prices(
+        self,
+        chunk_rows: int = 5_000_000,
+        start_date: str = None,
+        end_date: str = None,
+    ):
         """Yields resampled OHLC bars chunk by chunk to avoid OOM.
+
+        Uses Arrow predicate pushdown to filter by date range at the file-read
+        layer, so only the requested time window is ever brought into memory.
         
         Args:
             chunk_rows: Approximate number of arrow rows to process at a time.
-        
+            start_date: Optional ISO date string (e.g. "2020-01-01"). Inclusive.
+            end_date:   Optional ISO date string (e.g. "2023-12-31"). Exclusive.
+            
         Yields:
             pd.DataFrame containing merged close prices for this chunk's time window.
         """
@@ -158,34 +168,55 @@ class ArrowDataFetcher:
         if not file_paths:
             file_paths = [self.data_path] if Path(self.data_path).exists() else []
         file_paths.sort()
-        
-        logger.info(f"Streaming '{self.bar_size}' bars from {len(file_paths)} .arrow files")
-        
+
+        logger.info(
+            f"Streaming '{self.bar_size}' bars from {len(file_paths)} .arrow files"
+            + (f" | start={start_date}" if start_date else "")
+            + (f" | end={end_date}" if end_date else "")
+        )
+
         dataset = ds.dataset(file_paths, format="ipc")
         columns_to_read = ['time', 'symbol', 'contract', 'bestBid', 'bestBidSize', 'bestOffer', 'bestOfferSize']
         columns = [c for c in columns_to_read if c in dataset.schema.names]
-        
+
+        # Build Arrow predicate pushdown filter — rows are filtered at file-read
+        # level, so only matching rows ever enter memory.
+        import pyarrow.compute as pc
+        filter_expr = None
+        if start_date is not None:
+            ts_start = pd.Timestamp(start_date).to_datetime64()
+            f = pc.field("time") >= ts_start
+            filter_expr = f if filter_expr is None else pc.and_(filter_expr, f)
+        if end_date is not None:
+            ts_end = pd.Timestamp(end_date).to_datetime64()
+            f = pc.field("time") < ts_end
+            filter_expr = f if filter_expr is None else pc.and_(filter_expr, f)
+
+        batch_kwargs = dict(columns=columns, batch_size=chunk_rows)
+        if filter_expr is not None:
+            batch_kwargs["filter"] = filter_expr
+
         remainder = pd.DataFrame()
-        
-        for batch in dataset.to_batches(columns=columns, batch_size=chunk_rows):
+
+        for batch in dataset.to_batches(**batch_kwargs):
             df = batch.to_pandas()
-            if df.empty: 
+            if df.empty:
                 continue
-            
+
             # Combine current batch with the carry-over from the previous batch
             if not remainder.empty:
                 df = pd.concat([remainder, df], ignore_index=True)
-                
+
             df['time'] = pd.to_datetime(df['time'])
             # Sorting ensures chronological processing for resampling
             df = df.sort_values('time').reset_index(drop=True)
-            
-            # Boundary handling: keep data at the max timestamp for the next iteration
-            # to prevent cutting a bar midway across chunk barriers.
+
+            # Boundary handling: keep data at the max timestamp for the next
+            # iteration to prevent cutting a bar midway across chunk barriers.
             max_time = df['time'].max()
             chunk_to_process = df[df['time'] < max_time].copy()
             remainder = df[df['time'] >= max_time].copy()
-            
+
             processed_df = self._process_chunk(chunk_to_process)
             if not processed_df.empty:
                 yield processed_df
