@@ -7,6 +7,7 @@ from torch.utils.data import DataLoader
 from typing import Dict, Any, Optional
 import logging
 from pathlib import Path
+from tqdm import tqdm
 
 try:
     import wandb
@@ -89,7 +90,7 @@ class Trainer:
         total_loss = 0.0
         n_batches = 0
         
-        for X, Y in self.train_loader:
+        for X, Y in tqdm(self.train_loader):
             X, Y = X.to(self.device), Y.to(self.device)
             self.optimizer.zero_grad()
             pred = self.model(X)
