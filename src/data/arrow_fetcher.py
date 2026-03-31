@@ -186,11 +186,11 @@ class ArrowDataFetcher:
         if start_date is not None:
             ts_start = pd.Timestamp(start_date).to_datetime64()
             f = pc.field("time") >= ts_start
-            filter_expr = f if filter_expr is None else pc.and_(filter_expr, f)
+            filter_expr = f if filter_expr is None else (filter_expr & f)
         if end_date is not None:
             ts_end = pd.Timestamp(end_date).to_datetime64()
             f = pc.field("time") < ts_end
-            filter_expr = f if filter_expr is None else pc.and_(filter_expr, f)
+            filter_expr = f if filter_expr is None else (filter_expr & f)
 
         batch_kwargs = dict(columns=columns, batch_size=chunk_rows)
         if filter_expr is not None:

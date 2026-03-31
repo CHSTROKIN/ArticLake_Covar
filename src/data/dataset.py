@@ -119,18 +119,14 @@ def _make_cache_key(
     bar_size: str,
     window_size: int,
     stride: int,
-    start_date: Optional[str],
-    end_date: Optional[str],
     assets: list,
 ) -> str:
-    """Create a deterministic hex digest that uniquely identifies a dataset slice."""
+    """Create a deterministic hex digest that uniquely identifies a dataset configuration."""
     key_str = "|".join([
         str(data_path),
         str(bar_size),
         str(window_size),
         str(stride),
-        str(start_date),
-        str(end_date),
         ",".join(sorted(assets)),
     ])
     return hashlib.sha256(key_str.encode()).hexdigest()[:16]
@@ -180,41 +176,31 @@ class StreamingCorrelationDataset(IterableDataset):
         self.cache_enabled = cache_enabled
         self.cache_dir = cache_dir if cache_dir is not None else _default_cache_dir()
 
-        # Build cache path once so it can be inspected without iterating
+        # Build cache path directory once so it can be inspected without iterating
         cache_key = _make_cache_key(
             data_path=fetcher.data_path,
             bar_size=fetcher.bar_size,
             window_size=processor.window_size,
             stride=processor.stride,
-            start_date=start_date,
-            end_date=end_date,
             assets=available_assets,
         )
-        self.cache_file = os.path.join(self.cache_dir, f"{cache_key}.npz")
+        self.cache_dir_path = os.path.join(self.cache_dir, cache_key)
 
     # ------------------------------------------------------------------
     # Internal helpers
     # ------------------------------------------------------------------
 
-    def _iter_from_cache(self):
-        """Yield all (x, y) pairs stored in the .npz cache."""
-        logger.info(f"Loading dataset from cache: {self.cache_file}")
-        data = np.load(self.cache_file)
-        X, Y = data["X"], data["Y"]
-        logger.info(f"  → {len(X)} cached samples")
-        for x, y in zip(X, Y):
-            yield torch.tensor(x, dtype=torch.float32), torch.tensor(y, dtype=torch.float32)
-
     def _iter_streaming(self):
-        """Stream from Arrow, yield (x, y) pairs, and cache when done."""
+        """Stream from Arrow, yield (x, y) pairs, and handle chunk caching."""
         remainder = pd.DataFrame()
-        X_buf: list = []
-        Y_buf: list = []
+        
+        if self.cache_enabled:
+            os.makedirs(self.cache_dir_path, exist_ok=True)
 
-        for price_df in self.fetcher.iter_merged_prices(
+        for chunk_idx, price_df in enumerate(self.fetcher.iter_merged_prices(
             start_date=self.start_date,
             end_date=self.end_date,
-        ):
+        )):
             # Stitch boundary buffer from the previous chunk
             if not remainder.empty:
                 combined_df = pd.concat([remainder, price_df])
@@ -230,24 +216,44 @@ class StreamingCorrelationDataset(IterableDataset):
                 remainder = combined_df
                 continue
 
-            filled_prices, raw_prices = self.processor.prepare_data(
-                combined_df, self.available_assets
-            )
+            # Identify chunk based on its exact data slice to support cross-run reuse
+            chunk_start = combined_df.index.min().isoformat()
+            chunk_end = combined_df.index.max().isoformat()
+            chunk_len = len(combined_df)
+            chunk_sig = f"{chunk_start}_{chunk_end}_{chunk_len}"
+            chunk_hash = hashlib.sha256(chunk_sig.encode()).hexdigest()[:12]
+            
+            chunk_file = os.path.join(self.cache_dir_path, f"chunk_{chunk_idx:05d}_{chunk_hash}.npz")
 
-            try:
-                X_chunk, Y_chunk = self.processor.create_samples(
-                    filled_prices, raw_prices, self.available_assets
+            if self.cache_enabled and os.path.exists(chunk_file):
+                # logger.info(f"Loaded chunk {chunk_idx} from cache: {chunk_file}")
+                data = np.load(chunk_file)
+                for x, y in zip(data["X"], data["Y"]):
+                    yield torch.tensor(x, dtype=torch.float32), torch.tensor(y, dtype=torch.float32)
+            else:
+                filled_prices, raw_prices = self.processor.prepare_data(
+                    combined_df, self.available_assets
                 )
-            except ValueError:
-                remainder = combined_df
-                continue
 
-            for x, y in zip(X_chunk, Y_chunk):
-                assert x.shape == (self.processor.window_size, len(self.available_assets))
+                try:
+                    X_chunk, Y_chunk = self.processor.create_samples(
+                        filled_prices, raw_prices, self.available_assets
+                    )
+                except ValueError:
+                    remainder = combined_df
+                    continue
+
                 if self.cache_enabled:
-                    X_buf.append(x)
-                    Y_buf.append(y)
-                yield torch.tensor(x, dtype=torch.float32), torch.tensor(y, dtype=torch.float32)
+                    np.savez_compressed(
+                        chunk_file,
+                        X=np.array(X_chunk, dtype=np.float32),
+                        Y=np.array(Y_chunk, dtype=np.float32),
+                    )
+                    logger.info(f"Cached chunk {chunk_idx} ({len(X_chunk)} samples) -> {chunk_file}")
+
+                for x, y in zip(X_chunk, Y_chunk):
+                    assert x.shape == (self.processor.window_size, len(self.available_assets))
+                    yield torch.tensor(x, dtype=torch.float32), torch.tensor(y, dtype=torch.float32)
 
             # Keep the tail of the window to bridge the next chunk
             keep_len = 2 * self.processor.window_size
@@ -257,25 +263,12 @@ class StreamingCorrelationDataset(IterableDataset):
                 else combined_df.copy()
             )
 
-        # Persist cache after the full stream completes
-        if self.cache_enabled and len(X_buf) > 0:
-            os.makedirs(self.cache_dir, exist_ok=True)
-            np.savez_compressed(
-                self.cache_file,
-                X=np.array(X_buf, dtype=np.float32),
-                Y=np.array(Y_buf, dtype=np.float32),
-            )
-            logger.info(f"Cached {len(X_buf)} samples → {self.cache_file}")
-
     # ------------------------------------------------------------------
     # IterableDataset interface
     # ------------------------------------------------------------------
 
     def __iter__(self):
-        if self.cache_enabled and os.path.exists(self.cache_file):
-            yield from self._iter_from_cache()
-        else:
-            yield from self._iter_streaming()
+        yield from self._iter_streaming()
 
 
 # ---------------------------------------------------------------------------
@@ -404,147 +397,4 @@ def create_time_split_dataloaders(
     return train_loader, val_loader, test_loader
 
 
-def create_streaming_dataloaders(
-    fetcher,
-    processor,
-    available_assets: list,
-    batch_size: int = 32,
-    num_workers: int = 0,
-    pin_memory: bool = True,
-    cache_dir: Optional[str] = None,
-    cache_enabled: bool = True,
-) -> Tuple[DataLoader, DataLoader]:
-    """Create streaming train and test dataloaders (legacy interface).
 
-    .. deprecated::
-        Use :func:`create_time_split_dataloaders` which accepts explicit
-        ``train_start``, ``train_end``, ``test_start``, ``test_end`` arguments
-        for precise, reproducible time-based splits.
-
-    This function retains the old chunk-modulo split heuristic
-    (8/10 train, 2/10 test) via ``start_fraction`` / ``end_fraction``.
-    It now also supports caching.
-    """
-    warnings.warn(
-        "create_streaming_dataloaders() is deprecated. "
-        "Use create_time_split_dataloaders() with explicit date ranges instead.",
-        DeprecationWarning,
-        stacklevel=2,
-    )
-
-    # Legacy behaviour: no date filtering — stream the full dataset and let
-    # StreamingCorrelationDataset handle the chunk-modulo split internally.
-    # We keep start_date/end_date as None so Arrow reads everything.
-    train_dataset = _LegacyStreamingDataset(
-        fetcher, processor, available_assets, is_train=True,
-        cache_dir=cache_dir, cache_enabled=cache_enabled,
-    )
-    test_dataset = _LegacyStreamingDataset(
-        fetcher, processor, available_assets, is_train=False,
-        cache_dir=cache_dir, cache_enabled=cache_enabled,
-    )
-
-    loader_kwargs = dict(
-        batch_size=batch_size,
-        shuffle=False,
-        num_workers=num_workers,
-        pin_memory=pin_memory,
-    )
-    return DataLoader(train_dataset, **loader_kwargs), DataLoader(test_dataset, **loader_kwargs)
-
-
-class _LegacyStreamingDataset(IterableDataset):
-    """Backwards-compatible streaming dataset using chunk-modulo train/test split.
-
-    Preserved so that existing callers of ``create_streaming_dataloaders`` keep
-    working while migration to ``create_time_split_dataloaders`` proceeds.
-    """
-
-    def __init__(self, fetcher, processor, available_assets, is_train,
-                 cache_dir=None, cache_enabled=True):
-        super().__init__()
-        self.fetcher = fetcher
-        self.processor = processor
-        self.available_assets = available_assets
-        self.is_train = is_train
-        self.cache_enabled = cache_enabled
-        self.cache_dir = cache_dir if cache_dir is not None else _default_cache_dir()
-
-        split_tag = "train" if is_train else "test"
-        cache_key = _make_cache_key(
-            data_path=fetcher.data_path,
-            bar_size=fetcher.bar_size,
-            window_size=processor.window_size,
-            stride=processor.stride,
-            start_date=f"legacy_{split_tag}",
-            end_date=None,
-            assets=available_assets,
-        )
-        self.cache_file = os.path.join(self.cache_dir, f"{cache_key}.npz")
-
-    def __iter__(self):
-        if self.cache_enabled and os.path.exists(self.cache_file):
-            logger.info(f"Loading legacy dataset from cache: {self.cache_file}")
-            data = np.load(self.cache_file)
-            for x, y in zip(data["X"], data["Y"]):
-                yield torch.tensor(x, dtype=torch.float32), torch.tensor(y, dtype=torch.float32)
-            return
-
-        remainder = pd.DataFrame()
-        X_buf, Y_buf = [], []
-
-        for chunk_idx, price_df in enumerate(self.fetcher.iter_merged_prices()):
-            is_train_block = (chunk_idx % 10) < 8
-            if self.is_train and not is_train_block:
-                remainder = pd.DataFrame()
-                continue
-            elif not self.is_train and is_train_block:
-                remainder = pd.DataFrame()
-                continue
-
-            if not remainder.empty:
-                combined_df = pd.concat([remainder, price_df])
-                combined_df = (
-                    combined_df[~combined_df.index.duplicated(keep="last")]
-                    .sort_index()
-                )
-            else:
-                combined_df = price_df.copy()
-
-            if len(combined_df) < 2 * self.processor.window_size:
-                remainder = combined_df
-                continue
-
-            filled_prices, raw_prices = self.processor.prepare_data(
-                combined_df, self.available_assets
-            )
-            try:
-                X_chunk, Y_chunk = self.processor.create_samples(
-                    filled_prices, raw_prices, self.available_assets
-                )
-            except ValueError:
-                remainder = combined_df
-                continue
-
-            for x, y in zip(X_chunk, Y_chunk):
-                assert x.shape == (self.processor.window_size, len(self.available_assets))
-                if self.cache_enabled:
-                    X_buf.append(x)
-                    Y_buf.append(y)
-                yield torch.tensor(x, dtype=torch.float32), torch.tensor(y, dtype=torch.float32)
-
-            keep_len = 2 * self.processor.window_size
-            remainder = (
-                combined_df.iloc[-keep_len:].copy()
-                if len(combined_df) > keep_len
-                else combined_df.copy()
-            )
-
-        if self.cache_enabled and len(X_buf) > 0:
-            os.makedirs(self.cache_dir, exist_ok=True)
-            np.savez_compressed(
-                self.cache_file,
-                X=np.array(X_buf, dtype=np.float32),
-                Y=np.array(Y_buf, dtype=np.float32),
-            )
-            logger.info(f"Cached {len(X_buf)} legacy samples → {self.cache_file}")

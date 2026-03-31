@@ -12,7 +12,7 @@ from pathlib import Path
 # Add parent directory to path
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
-from src.data import MetalDataFetcher, DataProcessor, create_dataloaders, ArrowDataFetcher, create_streaming_dataloaders
+from src.data import MetalDataFetcher, DataProcessor, create_dataloaders, ArrowDataFetcher, create_time_split_dataloaders
 from src.data.processor import HayashiYoshidaEstimator
 from src.models import SimpleNN, TimeSeriesTransformer, GraphTransformer, EWMABaseline, DCCGARCHBaseline
 from src.training import Trainer
@@ -56,7 +56,8 @@ def main(args):
     fetcher = ArrowDataFetcher(data_path=args.arrow_path, bar_size=args.bar_size, max_tenors=args.n_tenors)
     
     price_chunks = []
-    for chunk in fetcher.iter_merged_prices():
+    # If using arrow dataset and backtesting, we strictly use the dates provided to restrict what we load into memory backtest.
+    for chunk in fetcher.iter_merged_prices(start_date=args.train_start, end_date=args.test_end):
         price_chunks.append(chunk)
     
     if not price_chunks:
@@ -90,8 +91,18 @@ def main(args):
     Y_train, Y_test = Y[:split_idx], Y[split_idx:]
     
     # Use streaming dataloaders for training the model (memory efficient)
-    train_loader, test_loader = create_streaming_dataloaders(
-        fetcher, processor, available_assets, batch_size=args.batch_size
+    if not all([args.train_start, args.train_end, args.test_start, args.test_end]):
+        raise ValueError("time dates are required for streaming dataloaders: --train_start, --train_end, --test_start, --test_end")
+
+    train_loader, val_loader, test_loader = create_time_split_dataloaders(
+        fetcher=fetcher, 
+        processor=processor, 
+        available_assets=available_assets, 
+        train_start=args.train_start,
+        train_end=args.train_end,
+        test_start=args.test_start,
+        test_end=args.test_end,
+        batch_size=args.batch_size
     )
     
     # Define Model
@@ -291,6 +302,10 @@ if __name__ == "__main__":
     parser.add_argument("--assets", type=str, nargs="+", default=['Copper (Cu)', 'Aluminum (Al)', 'Nickel (Ni)', 'Lead (Pb)', 'Zinc (Zn)'])
     parser.add_argument("--arrow_path", type=str, default="dataset/*.arrow")
     parser.add_argument("--bar_size", type=str, default="1min")
+    parser.add_argument("--train_start", type=str, default=None)
+    parser.add_argument("--train_end", type=str, default=None)
+    parser.add_argument("--test_start", type=str, default=None)
+    parser.add_argument("--test_end", type=str, default=None)
     parser.add_argument("--model", type=str, default="GraphTransformer")
     parser.add_argument("--n_metals", type=int, default=2)
     parser.add_argument("--n_tenors", type=int, default=3)

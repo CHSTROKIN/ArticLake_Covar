@@ -16,8 +16,9 @@ from src.data import (
     MetalDataFetcher, 
     ArrowDataFetcher, 
     DataProcessor, 
+    DataProcessor, 
     create_dataloaders, 
-    create_streaming_dataloaders
+    create_time_split_dataloaders
 )
 from src.models import SimpleNN, TimeSeriesTransformer, GraphTransformer
 from src.training import Trainer
@@ -49,8 +50,15 @@ def objective_streaming(trial: optuna.Trial, args, fetcher, processor, available
     num_layers = trial.suggest_int("num_layers", 1, 4)
 
     # Each trial gets its own streaming dataloaders (re-iterates data from disk)
-    train_loader, test_loader = create_streaming_dataloaders(
-        fetcher, processor, available_assets, batch_size=batch_size
+    train_loader, val_loader, test_loader = create_time_split_dataloaders(
+        fetcher=fetcher, 
+        processor=processor, 
+        available_assets=available_assets,
+        train_start=args.train_start,
+        train_end=args.train_end,
+        test_start=args.test_start,
+        test_end=args.test_end,
+        batch_size=batch_size
     )
 
     # Model
@@ -105,7 +113,7 @@ def objective_streaming(trial: optuna.Trial, args, fetcher, processor, available
     trainer = Trainer(
         model=model,
         train_loader=train_loader,
-        test_loader=test_loader,
+        test_loader=val_loader,  # Tune against the validation split
         config=train_config,
         use_wandb=args.wandb,
         device=device,
@@ -208,6 +216,12 @@ def main(args):
         logger.info(f"Using streaming assets: {available_assets}")
         
         # Fresh fetcher for actual streaming (each Optuna trial will re-iterate)
+        if not all([args.train_start, args.train_end, args.test_start, args.test_end]):
+            raise ValueError(
+                "Date ranges are required for out-of-core streaming. "
+                "Pass --train_start, --train_end, --test_start, --test_end."
+            )
+
         fetcher = ArrowDataFetcher(
             data_path=args.arrow_path,
             bar_size=args.bar_size,
@@ -271,6 +285,12 @@ if __name__ == "__main__":
     parser.add_argument("--dataset", type=str, default="arrow", choices=["yahoo", "arrow"])
     parser.add_argument("--arrow_path", type=str, default="dataset/*.arrow")
     parser.add_argument("--bar_size", type=str, default="1s")
+
+    # Time-based split args (arrow dataset only)
+    parser.add_argument("--train_start", type=str, default=None)
+    parser.add_argument("--train_end", type=str, default=None)
+    parser.add_argument("--test_start", type=str, default=None)
+    parser.add_argument("--test_end", type=str, default=None)
 
     # Model args
     parser.add_argument("--model", type=str, default="SimpleNN",

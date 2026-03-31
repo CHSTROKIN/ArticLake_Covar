@@ -13,7 +13,7 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 
 from src.data import (
     MetalDataFetcher, DataProcessor, create_dataloaders,
-    ArrowDataFetcher, create_streaming_dataloaders, create_time_split_dataloaders,
+    ArrowDataFetcher, create_time_split_dataloaders,
 )
 from src.models import SimpleNN, TimeSeriesTransformer, GraphTransformer, EWMABaseline, DCCGARCHBaseline
 from src.training import Trainer, compare_with_baseline
@@ -103,18 +103,11 @@ def main(args):
                 cache_enabled=cache_enabled,
             )
         else:
-            logger.warning(
-                "No date range specified — falling back to legacy chunk-modulo split. "
-                "Pass --train_start, --train_end, --test_start, --test_end for "
-                "reproducible time-based splits."
+            raise ValueError(
+                "Date ranges are required for out-of-core streaming. "
+                "Pass --train_start, --train_end, --test_start, --test_end "
+                "to define the dataset cuts."
             )
-            train_loader, test_loader = create_streaming_dataloaders(
-                fetcher, processor, available_assets,
-                batch_size=args.batch_size,
-                cache_dir=cache_dir,
-                cache_enabled=cache_enabled,
-            )
-            val_loader = None  # Not available in legacy mode
 
         # We'll sample test data lazily during plotting/comparison, not eagerly here
         X_test_sample = None
@@ -332,36 +325,36 @@ if __name__ == "__main__":
     parser.add_argument("--bar_size", type=str, default="1s")
 
     # Time-based split args (arrow dataset only)
-    parser.add_argument("--train_start", type=str, default=None,
+    parser.add_argument("--train_start", type=str, default='2025-01-01',
                         help="Inclusive start of training window, e.g. '2020-01-01'")
-    parser.add_argument("--train_end", type=str, default=None,
+    parser.add_argument("--train_end", type=str, default='2025-03-01',
                         help="Exclusive end of training window, e.g. '2024-01-01'")
-    parser.add_argument("--test_start", type=str, default=None,
+    parser.add_argument("--test_start", type=str, default='2025-03-02',
                         help="Inclusive start of test window, e.g. '2024-01-01'")
-    parser.add_argument("--test_end", type=str, default=None,
+    parser.add_argument("--test_end", type=str, default='2025-03-10',
                         help="Exclusive end of test window, e.g. '2025-01-01'")
-    parser.add_argument("--n_splits", type=int, default=5,
+    parser.add_argument("--n_splits", type=int, default=10,
                         help="Number of K-fold splits within the train window")
     parser.add_argument("--fold_idx", type=int, default=-1,
                         help="Which fold to use as validation (-1 = last / most recent)")
 
     # Caching args
-    parser.add_argument("--cache_dir", type=str, default=None,
+    parser.add_argument("--cache_dir", type=str, default='/rds/general/user/hq122/ephemeral/cache',
                         help="Cache directory for processed .npz files "
-                             "(default: $RDS_EPHEMERAL/cache or ./cache)")
+                             "(default: /rds/general/user/hq122/ephemeral/cache or ./cache)")
     parser.add_argument("--no_cache", action="store_true", default=False,
                         help="Disable .npz caching (always recompute from Arrow)")
     
     # Model args
-    parser.add_argument("--model", type=str, default="GraphTransformer",
+    parser.add_argument("--model", type=str, default="Transformer",
                         choices=["SimpleNN", "Transformer", "GraphTransformer"])
     parser.add_argument("--n_metals", type=int, default=2)
     parser.add_argument("--n_tenors", type=int, default=3)
     
     # Training args
-    parser.add_argument("--window_size", type=int, default=100)
+    parser.add_argument("--window_size", type=int, default=1024)
     parser.add_argument("--stride", type=int, default=10)
-    parser.add_argument("--batch_size", type=int, default=32)
+    parser.add_argument("--batch_size", type=int, default=1024)
     parser.add_argument("--epochs", type=int, default=1000)
     parser.add_argument("--lr", type=float, default=1e-3)
     parser.add_argument("--weight_decay", type=float, default=0.0)
