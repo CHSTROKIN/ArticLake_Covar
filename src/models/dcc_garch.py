@@ -63,7 +63,7 @@ class DCCGARCHBaseline:
         """
         omega, alpha, beta = params
         T = len(returns)
-        r2 = returns ** 2
+        r2 = returns**2
 
         # Vectorised GARCH filter
         sigma2 = np.empty(T)
@@ -93,7 +93,7 @@ class DCCGARCHBaseline:
             standardised residuals ε_t = r_t / σ_t.
         """
         T = len(returns)
-        r2 = returns ** 2
+        r2 = returns**2
         sigma2 = np.empty(T)
         sigma2[0] = np.var(returns) if T > 1 else 1e-6
 
@@ -141,9 +141,7 @@ class DCCGARCHBaseline:
             omega, alpha, beta = res.x
         else:
             # Fall back to reasonable defaults
-            logger.warning(
-                "GARCH(1,1) optimisation did not converge; using fallback params."
-            )
+            logger.warning("GARCH(1,1) optimisation did not converge; using fallback params.")
             omega = var0 * 0.05
             alpha = 0.05
             beta = 0.90
@@ -155,9 +153,7 @@ class DCCGARCHBaseline:
     # ------------------------------------------------------------------
 
     @staticmethod
-    def _dcc_filter(
-        a: float, b: float, std_residuals: np.ndarray, Q_bar: np.ndarray
-    ) -> np.ndarray:
+    def _dcc_filter(a: float, b: float, std_residuals: np.ndarray, Q_bar: np.ndarray) -> np.ndarray:
         """Run the DCC recursion.
 
         Q_t = (1 − a − b) Q̄ + a (ε_{t-1} ε_{t-1}') + b Q_{t-1}
@@ -176,7 +172,7 @@ class DCCGARCHBaseline:
         scale = 1.0 - a - b
 
         for t in range(1, T):
-            eps = std_residuals[t - 1:t, :]  # (1, n)
+            eps = std_residuals[t - 1 : t, :]  # (1, n)
             Q = scale * Q_bar + a * (eps.T @ eps) + b * Q
 
         # Normalise Q_T → R_T
@@ -227,7 +223,7 @@ class DCCGARCHBaseline:
             return 0.05, 0.93
 
         numerator = np.sum(z_dm[1:] * z_dm[:-1])
-        denominator = np.sum(z_dm ** 2)
+        denominator = np.sum(z_dm**2)
 
         if abs(denominator) < 1e-15:
             return 0.05, 0.93
@@ -288,9 +284,7 @@ class DCCGARCHBaseline:
 
         # Stage 2: DCC parameters via method-of-moments
         self.dcc_a, self.dcc_b = self._estimate_dcc_params_mom(all_std_res)
-        logger.info(
-            f"Stage 2 (DCC) complete: a={self.dcc_a:.4f}, b={self.dcc_b:.4f}"
-        )
+        logger.info(f"Stage 2 (DCC) complete: a={self.dcc_a:.4f}, b={self.dcc_b:.4f}")
 
         self._fitted = True
         return self

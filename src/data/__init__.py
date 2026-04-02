@@ -2,13 +2,9 @@
 
 from .fetcher import MetalDataFetcher
 from .arrow_fetcher import ArrowDataFetcher
-from .processor import (
-    HayashiYoshidaEstimator,
-    DataProcessor,
-    CorrelationMatrix
-)
+from .processor import HayashiYoshidaEstimator, DataProcessor, CorrelationMatrix
 from .dataset import (
-    CorrelationDataset, 
+    CorrelationDataset,
     create_dataloaders,
     StreamingCorrelationDataset,
     create_time_split_dataloaders,
@@ -17,7 +13,7 @@ from .dataset import (
 __all__ = [
     "MetalDataFetcher",
     "ArrowDataFetcher",
-    "HayashiYoshidaEstimator", 
+    "HayashiYoshidaEstimator",
     "DataProcessor",
     "CorrelationMatrix",
     "CorrelationDataset",

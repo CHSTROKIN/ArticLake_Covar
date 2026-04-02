@@ -18,37 +18,39 @@ logger = logging.getLogger(__name__)
 # In-memory dataset (small data path)
 # ---------------------------------------------------------------------------
 
+
 class CorrelationDataset(Dataset):
     """PyTorch dataset for correlation matrix prediction.
-    
+
     Args:
         X: Input tensor of shape (N, window_size, n_assets)
         Y: Target tensor of shape (N, n_assets, n_assets)
     """
-    
+
     def __init__(self, X: np.ndarray, Y: np.ndarray):
         """Initialize dataset.
-        
+
         Args:
             X: Input data (N, window_size, n_assets)
             Y: Target correlation matrices (N, n_assets, n_assets)
         """
         self.X = torch.tensor(X, dtype=torch.float32)
         self.Y = torch.tensor(Y, dtype=torch.float32)
-        
-        assert len(self.X) == len(self.Y), \
-            f"X and Y must have same length: {len(self.X)} vs {len(self.Y)}"
-    
+
+        assert len(self.X) == len(
+            self.Y
+        ), f"X and Y must have same length: {len(self.X)} vs {len(self.Y)}"
+
     def __len__(self) -> int:
         return len(self.X)
-    
+
     def __getitem__(self, idx: int) -> Tuple[torch.Tensor, torch.Tensor]:
         return self.X[idx], self.Y[idx]
-    
+
     @property
     def n_assets(self) -> int:
         return self.X.shape[2]
-    
+
     @property
     def window_size(self) -> int:
         return self.X.shape[1]
@@ -61,45 +63,46 @@ def create_dataloaders(
     Y_test: np.ndarray,
     batch_size: int = 32,
     num_workers: int = 0,
-    pin_memory: bool = True
+    pin_memory: bool = True,
 ) -> Tuple[DataLoader, DataLoader]:
     """Create train and test dataloaders.
-    
+
     Args:
         X_train, Y_train: Training data
         X_test, Y_test: Test data
         batch_size: Batch size
         num_workers: Number of data loading workers
         pin_memory: Pin memory for faster GPU transfer
-        
+
     Returns:
         Tuple of (train_loader, test_loader)
     """
     train_dataset = CorrelationDataset(X_train, Y_train)
     test_dataset = CorrelationDataset(X_test, Y_test)
-    
+
     train_loader = DataLoader(
         train_dataset,
         batch_size=batch_size,
         shuffle=True,
         num_workers=num_workers,
-        pin_memory=pin_memory
+        pin_memory=pin_memory,
     )
-    
+
     test_loader = DataLoader(
         test_dataset,
         batch_size=batch_size,
         shuffle=False,
         num_workers=num_workers,
-        pin_memory=pin_memory
+        pin_memory=pin_memory,
     )
-    
+
     return train_loader, test_loader
 
 
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
+
 
 def _default_cache_dir() -> str:
     """Return the default cache directory.
@@ -122,19 +125,22 @@ def _make_cache_key(
     assets: list,
 ) -> str:
     """Create a deterministic hex digest that uniquely identifies a dataset configuration."""
-    key_str = "|".join([
-        str(data_path),
-        str(bar_size),
-        str(window_size),
-        str(stride),
-        ",".join(sorted(assets)),
-    ])
+    key_str = "|".join(
+        [
+            str(data_path),
+            str(bar_size),
+            str(window_size),
+            str(stride),
+            ",".join(sorted(assets)),
+        ]
+    )
     return hashlib.sha256(key_str.encode()).hexdigest()[:16]
 
 
 # ---------------------------------------------------------------------------
 # Streaming dataset
 # ---------------------------------------------------------------------------
+
 
 class StreamingCorrelationDataset(IterableDataset):
     """PyTorch IterableDataset for out-of-core correlation matrix streaming.
@@ -193,21 +199,20 @@ class StreamingCorrelationDataset(IterableDataset):
     def _iter_streaming(self):
         """Stream from Arrow, yield (x, y) pairs, and handle chunk caching."""
         remainder = pd.DataFrame()
-        
+
         if self.cache_enabled:
             os.makedirs(self.cache_dir_path, exist_ok=True)
 
-        for chunk_idx, price_df in enumerate(self.fetcher.iter_merged_prices(
-            start_date=self.start_date,
-            end_date=self.end_date,
-        )):
+        for chunk_idx, price_df in enumerate(
+            self.fetcher.iter_merged_prices(
+                start_date=self.start_date,
+                end_date=self.end_date,
+            )
+        ):
             # Stitch boundary buffer from the previous chunk
             if not remainder.empty:
                 combined_df = pd.concat([remainder, price_df])
-                combined_df = (
-                    combined_df[~combined_df.index.duplicated(keep="last")]
-                    .sort_index()
-                )
+                combined_df = combined_df[~combined_df.index.duplicated(keep="last")].sort_index()
             else:
                 combined_df = price_df.copy()
 
@@ -222,8 +227,10 @@ class StreamingCorrelationDataset(IterableDataset):
             chunk_len = len(combined_df)
             chunk_sig = f"{chunk_start}_{chunk_end}_{chunk_len}"
             chunk_hash = hashlib.sha256(chunk_sig.encode()).hexdigest()[:12]
-            
-            chunk_file = os.path.join(self.cache_dir_path, f"chunk_{chunk_idx:05d}_{chunk_hash}.npz")
+
+            chunk_file = os.path.join(
+                self.cache_dir_path, f"chunk_{chunk_idx:05d}_{chunk_hash}.npz"
+            )
 
             if self.cache_enabled and os.path.exists(chunk_file):
                 # logger.info(f"Loaded chunk {chunk_idx} from cache: {chunk_file}")
@@ -249,7 +256,9 @@ class StreamingCorrelationDataset(IterableDataset):
                         X=np.array(X_chunk, dtype=np.float32),
                         Y=np.array(Y_chunk, dtype=np.float32),
                     )
-                    logger.info(f"Cached chunk {chunk_idx} ({len(X_chunk)} samples) -> {chunk_file}")
+                    logger.info(
+                        f"Cached chunk {chunk_idx} ({len(X_chunk)} samples) -> {chunk_file}"
+                    )
 
                 for x, y in zip(X_chunk, Y_chunk):
                     assert x.shape == (self.processor.window_size, len(self.available_assets))
@@ -274,6 +283,7 @@ class StreamingCorrelationDataset(IterableDataset):
 # ---------------------------------------------------------------------------
 # Dataloader factories
 # ---------------------------------------------------------------------------
+
 
 def create_time_split_dataloaders(
     fetcher,
@@ -336,7 +346,7 @@ def create_time_split_dataloaders(
 
     # The chosen fold's time boundaries
     val_start = t0 + fold_duration * fold_idx
-    val_end   = t0 + fold_duration * (fold_idx + 1)
+    val_end = t0 + fold_duration * (fold_idx + 1)
 
     # Actual training period: everything in [train_start, val_start)
     # If fold_idx is not 0 there might be a gap (folds before val_start that
@@ -344,7 +354,7 @@ def create_time_split_dataloaders(
     # val_start, which is the correct walk-forward setup.
     actual_train_end = val_start.isoformat()
     actual_val_start = val_start.isoformat()
-    actual_val_end   = val_end.isoformat()
+    actual_val_end = val_end.isoformat()
 
     logger.info(
         f"Time splits  train=[{train_start}, {actual_train_end})  "
@@ -391,10 +401,7 @@ def create_time_split_dataloaders(
     )
 
     train_loader = DataLoader(train_dataset, **loader_kwargs)
-    val_loader   = DataLoader(val_dataset,   **loader_kwargs)
-    test_loader  = DataLoader(test_dataset,  **loader_kwargs)
+    val_loader = DataLoader(val_dataset, **loader_kwargs)
+    test_loader = DataLoader(test_dataset, **loader_kwargs)
 
     return train_loader, val_loader, test_loader
-
-
-

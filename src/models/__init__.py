@@ -8,7 +8,7 @@ from .dcc_garch import DCCGARCHBaseline
 
 __all__ = [
     "BaseModel",
-    "CholeskyDecoder", 
+    "CholeskyDecoder",
     "EWMABaseline",
     "DCCGARCHBaseline",
     "SimpleNN",

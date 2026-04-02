@@ -9,14 +9,14 @@ import numpy as np
 
 class BaseModel(nn.Module, ABC):
     """Abstract base class for all correlation prediction models.
-    
+
     All models must implement the encoding and decoding logic
     to produce correlation matrices from input time series.
     """
-    
+
     def __init__(self, n_assets: int, window_size: int, device: str = "cuda"):
         """Initialize base model.
-        
+
         Args:
             n_assets: Number of assets/metals
             window_size: Input time series window size
@@ -26,45 +26,45 @@ class BaseModel(nn.Module, ABC):
         self.n_assets = n_assets
         self.window_size = window_size
         self.device = device
-        
+
         # Initialize decoder
         self._init_decoder()
-    
+
     @abstractmethod
     def _init_decoder(self):
         """Initialize the decoder that produces correlation matrices."""
         pass
-    
+
     @abstractmethod
     def _encode(self, x: torch.Tensor) -> torch.Tensor:
         """Encode input time series to hidden representation.
-        
+
         Args:
             x: Input tensor of shape (batch, window, n_assets)
-            
+
         Returns:
             Hidden representation tensor
         """
         pass
-    
+
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """Forward pass through the model.
-        
+
         Args:
             x: Input tensor of shape (batch, window, n_assets)
-            
+
         Returns:
             Predicted correlation matrix (batch, n_assets, n_assets)
         """
         hidden = self._encode(x)
         return self.decoder(hidden)
-    
+
     def predict(self, x: np.ndarray) -> np.ndarray:
         """Predict correlation matrices from numpy input.
-        
+
         Args:
             x: Input array of shape (batch, window, n_assets)
-            
+
         Returns:
             Predicted correlation matrices
         """
@@ -73,7 +73,7 @@ class BaseModel(nn.Module, ABC):
             x_tensor = torch.tensor(x, dtype=torch.float32).to(self.device)
             pred = self.forward(x_tensor)
         return pred.cpu().numpy()
-    
+
     def get_config(self) -> Dict[str, Any]:
         """Get model configuration."""
         return {
@@ -85,13 +85,13 @@ class BaseModel(nn.Module, ABC):
 
 class CholeskyDecoder(nn.Module):
     """Decoder that produces valid correlation matrices via Cholesky decomposition.
-    
+
     This ensures the output is always a positive definite correlation matrix.
     """
-    
+
     def __init__(self, n_assets: int, hidden_dim: int):
         """Initialize Cholesky decoder.
-        
+
         Args:
             n_assets: Number of assets
             hidden_dim: Dimension of input hidden vector
@@ -99,106 +99,101 @@ class CholeskyDecoder(nn.Module):
         super().__init__()
         self.n_assets = n_assets
         self.n_params = n_assets * (n_assets + 1) // 2  # Lower triangular params
-        
+
         self.fc = nn.Linear(hidden_dim, self.n_params)
-    
+
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """Generate correlation matrix from hidden representation.
-        
+
         Args:
             x: Hidden representation (batch, hidden_dim)
-            
+
         Returns:
             Correlation matrix (batch, n_assets, n_assets)
         """
         batch_size = x.shape[0]
-        
+
         # Get lower triangular parameters
         params = self.fc(x)
-        
+
         # Build lower triangular matrix L
-        L = torch.zeros(
-            batch_size, self.n_assets, self.n_assets, 
-            device=x.device, dtype=x.dtype
-        )
-        
+        L = torch.zeros(batch_size, self.n_assets, self.n_assets, device=x.device, dtype=x.dtype)
+
         # Fill lower triangular
-        indices = torch.tril_indices(
-            self.n_assets, self.n_assets, device=x.device
-        )
-        
+        indices = torch.tril_indices(self.n_assets, self.n_assets, device=x.device)
+
         L[:, indices[0], indices[1]] = params
-        
+
         # Ensure diagonal is positive (exp for positivity)
         diag_indices = torch.arange(self.n_assets, device=x.device)
         L[:, diag_indices, diag_indices] = torch.exp(L[:, diag_indices, diag_indices])
-        
+
         # Compute covariance: Sigma = L @ L^T
         cov = torch.bmm(L, L.transpose(1, 2))
-        
+
         # Convert to correlation: C_ij = S_ij / sqrt(S_ii * S_jj)
         std = torch.sqrt(torch.diagonal(cov, dim1=1, dim2=2)).unsqueeze(2)
         corr = cov / (torch.bmm(std, std.transpose(1, 2)) + 1e-6)
-        
+
         return corr
 
 
 class EWMABaseline:
     """Exponentially Weighted Moving Average baseline (non-DL).
-    
+
     This provides a classical baseline for comparison.
     """
-    
+
     def __init__(self, alpha: float = 0.94):
         """Initialize EWMA.
-        
+
         Args:
             alpha: Smoothing factor (0 < alpha < 1)
         """
         self.alpha = alpha
-    
+
     def predict(self, x: torch.Tensor) -> torch.Tensor:
         """Predict correlation using EWMA.
-        
+
         Args:
             x: Input tensor (batch, window, n_assets)
-            
+
         Returns:
             Predicted correlation matrices
         """
         original_device = x.device
-        
+
         # Move to CPU for numpy operations
         if x.is_cuda:
             x_np = x.cpu().numpy()
         else:
             x_np = x.numpy()
-        
+
         preds = []
         for i in range(x_np.shape[0]):
             window = x_np[i]
             n = window.shape[1]
-            
+
             # Compute EWMA weights
             t = len(window)
             weights = np.array([self.alpha ** (t - 1 - tau) for tau in range(t)])
             weights /= weights.sum()
-            
+
             # Weighted mean
             mean = np.average(window, axis=0, weights=weights)
             demeaned = window - mean
-            
+
             # Weighted covariance
             cov = (demeaned.T * weights) @ demeaned
-            
+
             # Convert to correlation
             d_inv = np.diag(1.0 / np.sqrt(np.diag(cov) + 1e-6))
             corr = d_inv @ cov @ d_inv
-            
+
             preds.append(corr)
-        
+
         preds = np.array(preds, dtype=np.float32)
         return torch.tensor(preds).to(original_device)
-    
+
     def __repr__(self) -> str:
         return f"EWMABaseline(alpha={self.alpha})"
