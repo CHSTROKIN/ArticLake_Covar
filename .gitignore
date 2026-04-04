@@ -6,3 +6,11 @@ config/__pycache__
 src/training/__pycache__/
 src/models/__pycache__/
 config/__pycache__/
+wandb/
+data_metals/
+model_weights/
+scripts/__pycache__/
+src/visualization/__pycache__
+tests/__pycache__
+nohup.out 
+out.txt 
