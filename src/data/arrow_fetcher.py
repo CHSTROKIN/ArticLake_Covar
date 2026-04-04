@@ -3,7 +3,7 @@ import pandas as pd
 import glob
 from pathlib import Path
 import logging
-
+import re
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
@@ -61,10 +61,8 @@ class ArrowDataFetcher:
         # If data_path is a directory or glob, try to place cache nearby, else in /tmp
         try:
             base_dir = Path(self.data_path).parent
-            if not base_dir.exists() and '*' in self.data_path:
-                base_dir = Path(self.data_path.split('*')[0]).parent
-                if not base_dir.exists():
-                    base_dir = Path('.cache')
+            if not base_dir.exists():
+                base_dir = Path('.cache')
         except Exception:
             base_dir = Path('.cache')
             
@@ -90,7 +88,6 @@ class ArrowDataFetcher:
                 return []
 
         dataset = ds.dataset(file_paths, format="ipc")
-        # Scan only identifier columns to minimize I/O overhead
         scanner = dataset.scanner(columns=["symbol", "contract"])
 
         global_counts = {}
@@ -106,7 +103,6 @@ class ArrowDataFetcher:
         all_assets = []
         for sym, contracts in global_counts.items():
             mapped_name = SYMBOL_MAP[sym]
-            # Select top-N most liquid contracts (tenors) based on row counts
             sorted_contracts = sorted(contracts.items(), key=lambda x: x[1], reverse=True)
             top_contracts = [c[0] for c in sorted_contracts[: self.max_tenors]]
             top_contracts.sort()
@@ -152,39 +148,35 @@ class ArrowDataFetcher:
         valid_data.loc[:, "mid_price"] = (valid_data["bestBid"] + valid_data["bestOffer"]) / 2.0
         valid_data = valid_data[valid_data["mid_price"] > 0]
 
-        df_indexed = valid_data.set_index("time")
-        data_frames = {}
-
-        # Iterate through the global asset list discovered during peek
-        for asset_name in self._discovered_assets:
-            # Reverse-map asset_name back to original symbol and contract
-            target_sym = None
-            target_mapped = None
-            for sym, mapped in SYMBOL_MAP.items():
-                if asset_name.startswith(mapped):
-                    target_sym = sym
-                    target_mapped = mapped
-                    break
-
-            if not target_sym:
-                continue
-
-            contract = asset_name.replace(f"{target_mapped}_", "")
-
-            # Extract and resample specific contract data
-            mask = (df_indexed["symbol"] == target_sym) & (df_indexed["contract"] == contract)
-            asset_chunk = df_indexed[mask]
-
-            if not asset_chunk.empty:
-                resampled = asset_chunk["mid_price"].resample(self.bar_size).last()
-                data_frames[asset_name] = resampled
-
-        if not data_frames:
+        # Map symbols directly instead of reverse-mapping
+        valid_data = valid_data[valid_data["symbol"].isin(SYMBOL_MAP)]
+        if valid_data.empty:
             return pd.DataFrame()
 
-        # Combine into a single DF and force alignment to the global schema
-        # Missing assets for this specific time window are filled with NaN
-        price_df = pd.DataFrame(data_frames)
+        # Construct asset names using vectorized string concatenation
+        valid_data["asset_name"] = valid_data["symbol"].map(SYMBOL_MAP) + "_" + valid_data["contract"].astype(str)
+
+        # Retain only discovered assets to minimize pivot size
+        valid_data = valid_data[valid_data["asset_name"].isin(self._discovered_assets)]
+        if valid_data.empty:
+            return pd.DataFrame()
+
+        # Use pivot_table to organize data by time (rows) and assets (columns)
+        # Using aggfunc='last' safely handles any sub-microsecond duplicate timestamps
+        pivot_df = valid_data.pivot_table(
+            index="time",
+            columns="asset_name",
+            values="mid_price",
+            aggfunc="last"
+        )
+        
+        if pivot_df.empty:
+            return pd.DataFrame()
+
+        # Execute a single heavily-optimized resample operation across all assets
+        price_df = pivot_df.resample(self.bar_size).last()
+
+        # Ensure schema alignment, dropping periods where no asset had data
         price_df = price_df.reindex(columns=self._discovered_assets)
         price_df.dropna(how="all", inplace=True)
 
@@ -212,11 +204,15 @@ class ArrowDataFetcher:
         if self._discovered_assets is None:
             logger.info("Auto-discovering assets before streaming...")
             self.peek_available_assets()
-
+        
+        def extract_date(path):
+            match = re.search(r'(\d{8})', Path(path).name)
+            return match.group(1) if match else Path(path).name
         file_paths = glob.glob(self.data_path)
+        
         if not file_paths:
             file_paths = [self.data_path] if Path(self.data_path).exists() else []
-        file_paths.sort()
+        file_paths.sort(key=extract_date)
 
         logger.info(
             f"Streaming '{self.bar_size}' bars from {len(file_paths)} .arrow files"
@@ -244,7 +240,7 @@ class ArrowDataFetcher:
         if start_date is not None:
             ts_start = pd.Timestamp(start_date).to_datetime64()
             f = pc.field("time") >= ts_start
-            filter_expr = f if filter_expr is None else (filter_expr & f)
+            filter_expr = f if filter_expr is None else (filter_expr & f) # extensible in the future
         if end_date is not None:
             ts_end = pd.Timestamp(end_date).to_datetime64()
             f = pc.field("time") < ts_end
@@ -266,11 +262,7 @@ class ArrowDataFetcher:
                 df = pd.concat([remainder, df], ignore_index=True)
 
             df["time"] = pd.to_datetime(df["time"])
-            # Sorting ensures chronological processing for resampling
-            df = df.sort_values("time").reset_index(drop=True)
 
-            # Boundary handling: keep data at the max timestamp for the next
-            # iteration to prevent cutting a bar midway across chunk barriers.
             max_time = df["time"].max()
             chunk_to_process = df[df["time"] < max_time].copy()
             remainder = df[df["time"] >= max_time].copy()

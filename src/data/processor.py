@@ -157,9 +157,6 @@ class DataProcessor:
         X_data = []
         Y_data = []
 
-        # logger.info(
-        #     f"Creating samples (window={self.window_size}, stride={self.stride})..."
-        # )
 
         for t in range(self.window_size, len(raw_prices), self.stride):
             # Input: past window of returns
