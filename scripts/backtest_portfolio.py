@@ -52,11 +52,20 @@ def compute_portfolio_return(weights: np.ndarray, mean_returns: np.ndarray) -> f
 def get_min_variance_weights(cov_matrix: np.ndarray) -> np.ndarray:
     """Computes the weights for the Global Minimum Variance Portfolio."""
     n = cov_matrix.shape[0]
+    if np.any(np.isnan(cov_matrix)) or np.any(np.isinf(cov_matrix)):
+        return np.ones(n) / n
+
     ridge_penalty = (np.trace(cov_matrix) / n) * 1e-4
-    inv_cov = np.linalg.pinv(cov_matrix + np.eye(n) * max(ridge_penalty, 1e-12))
-    ones = np.ones(n)
-    weights = inv_cov @ ones
-    return weights / (ones.T @ inv_cov @ ones)
+    try:
+        inv_cov = np.linalg.pinv(cov_matrix + np.eye(n) * max(ridge_penalty, 1e-12))
+        ones = np.ones(n)
+        weights = inv_cov @ ones
+        w_sum = ones.T @ inv_cov @ ones
+        if w_sum == 0 or np.isnan(w_sum):
+            return np.ones(n) / n
+        return weights / w_sum
+    except np.linalg.LinAlgError:
+        return np.ones(n) / n
 
 
 def get_equal_weights(n: int) -> np.ndarray:
@@ -75,59 +84,48 @@ def main(args):
         data_path=args.arrow_path, bar_size=args.bar_size, max_tenors=args.n_tenors
     )
 
-    price_chunks = []
-    # If using arrow dataset and backtesting, we strictly use the dates provided to restrict what we load into memory backtest.
-    for chunk in fetcher.iter_merged_prices(start_date=args.train_start, end_date=args.test_end):
-        price_chunks.append(chunk)
+    processor = DataProcessor(window_size=args.window_size, stride=args.stride)
 
-    if not price_chunks:
-        logger.error("No data produced from streaming. Exiting.")
-        return
+    # ------------------ Train Data Fetching (For baselines) ------------------
+    logger.info(f"Fetching train data from {args.train_start} to {args.train_end}...")
+    train_chunks = []
+    for chunk in fetcher.iter_merged_prices(start_date=args.train_start, end_date=args.train_end):
+        train_chunks.append(chunk)
 
-    prices = pd.concat(price_chunks)
-    prices = prices[~prices.index.duplicated(keep="last")].sort_index()
-    logger.info(f"Concatenated resampled prices: {prices.shape}")
+    if not train_chunks:
+        raise ValueError("No train data produced from streaming.")
 
-    available_assets = [col for col in args.assets if col in prices.columns]
+    train_prices = pd.concat(train_chunks)
+    train_prices = train_prices[~train_prices.index.duplicated(keep="last")].sort_index()
 
+    available_assets = [col for col in args.assets if col in train_prices.columns]
     if not available_assets:
         for asset in args.assets:
-            matched_cols = [c for c in prices.columns if c.startswith(f"{asset}_")]
+            matched_cols = [c for c in train_prices.columns if c.startswith(f"{asset}_")]
             available_assets.extend(matched_cols)
-
     if not available_assets:
-        available_assets = list(prices.columns)
+        available_assets = list(train_prices.columns)
 
     n_assets = len(available_assets)
     logger.info(f"Using {n_assets} assets for backtest.")
 
-    # Process data — walk-forward needs indexed access so we use the concatenated DF
-    processor = DataProcessor(window_size=args.window_size, stride=args.stride)
-    filled_prices, raw_prices = processor.prepare_data(prices, available_assets)
-    X, Y = processor.create_samples(filled_prices, raw_prices, available_assets)
-    split_idx = int(len(X) * 0.8)
+    filled_prices_train, _ = processor.prepare_data(train_prices, available_assets)
 
-    X_train, X_test = X[:split_idx], X[split_idx:]
-    Y_train, Y_test = Y[:split_idx], Y[split_idx:]
+    # ------------------ Test Data Fetching (For evaluation) ------------------
+    logger.info(f"Fetching test data from {args.test_start} to {args.test_end}...")
+    test_chunks = []
+    for chunk in fetcher.iter_merged_prices(start_date=args.test_start, end_date=args.test_end):
+        test_chunks.append(chunk)
 
-    # Use streaming dataloaders for training the model (memory efficient)
-    if not all([args.train_start, args.train_end, args.test_start, args.test_end]):
-        raise ValueError(
-            "time dates are required for streaming dataloaders: --train_start, --train_end, --test_start, --test_end"
-        )
+    if not test_chunks:
+        raise ValueError("No test data produced from streaming.")
 
-    train_loader, val_loader, test_loader = create_time_split_dataloaders(
-        fetcher=fetcher,
-        processor=processor,
-        available_assets=available_assets,
-        train_start=args.train_start,
-        train_end=args.train_end,
-        test_start=args.test_start,
-        test_end=args.test_end,
-        n_splits=args.n_splits,
-        fold_idx=args.fold_idx,
-        batch_size=args.batch_size,
-    )
+    test_prices = pd.concat(test_chunks)
+    test_prices = test_prices[~test_prices.index.duplicated(keep="last")].sort_index()
+
+    filled_prices_test, raw_prices_test = processor.prepare_data(test_prices, available_assets)
+    X_test, Y_test = processor.create_samples(filled_prices_test, raw_prices_test, available_assets)
+    logger.info(f"Generated {len(X_test)} evaluation samples for the test set.")
 
     # Define Model
     n_metals = args.n_metals
@@ -174,6 +172,7 @@ def main(args):
         model.load_state_dict(checkpoint["model_state_dict"])
     else:
         model.load_state_dict(checkpoint)
+    model.to(device)
     logger.info("Model weights loaded successfully.")
 
     # Initialize EWMA Baseline
@@ -181,8 +180,8 @@ def main(args):
 
     # Initialize and fit DCC-GARCH Baseline on training returns
     dcc_baseline = DCCGARCHBaseline()
-    clean_returns_all = processor.compute_log_returns(filled_prices)
-    train_returns_np = clean_returns_all.iloc[: split_idx + args.window_size].values
+    clean_returns_train = processor.compute_log_returns(filled_prices_train)
+    train_returns_np = clean_returns_train.values
     dcc_baseline.fit(train_returns_np)
     logger.info(f"DCC-GARCH baseline fitted: {dcc_baseline}")
 
@@ -221,8 +220,8 @@ def main(args):
     logger.info("Starting Backtest over Test Set...")
 
     # Walk over the exact same strides for the test set
-    clean_returns = processor.compute_log_returns(filled_prices)
-    test_start_t = args.window_size + split_idx * args.stride
+    clean_returns_test = processor.compute_log_returns(filled_prices_test)
+    test_start_t = args.window_size
 
     t_idx = test_start_t
     for i in range(len(X_test)):
@@ -233,8 +232,8 @@ def main(args):
         hist_vol = np.clip(hist_vol, 1e-8, None)
 
         # 2. Future exact covariance and return (for realization and ground truth)
-        target_raw = raw_prices.iloc[t_idx : t_idx + args.window_size]
-        target_clean = clean_returns.iloc[t_idx : t_idx + args.window_size]
+        target_raw = raw_prices_test.iloc[t_idx : t_idx + args.window_size]
+        target_clean = clean_returns_test.iloc[t_idx : t_idx + args.window_size]
 
         # HY Covariance over the actual future period
         true_cov = HayashiYoshidaEstimator.compute_covariance(target_raw)
@@ -509,29 +508,100 @@ def main(args):
     logger.info(f"Saved backtest plots to {plot_path}")
 
     # Plot Portfolio Weights
-    fig_w, axes_w = plt.subplots(2, 2, figsize=(16, 12))
+    fig_w, axes_w = plt.subplots(3, 2, figsize=(16, 18))
     axes_w = axes_w.flatten()
 
     for idx, strategy in enumerate(metrics.keys()):
         weights_array = np.array(metrics[strategy]["weights"])  # shape: (test_steps, n_assets)
         ax = axes_w[idx]
 
-        for asset_idx in range(n_assets):
-            ax.plot(weights_array[:, asset_idx], label=available_assets[asset_idx], alpha=0.7)
+        # Let's use stackplot for weights if they are roughly non-negative, else line plots
+        if np.all(weights_array >= -1e-5):
+            fixed_weights = np.clip(weights_array, 0, None)
+            # normalize just in case to 1.0 for perfect stackplot representation
+            row_sums = fixed_weights.sum(axis=1, keepdims=True)
+            row_sums[row_sums == 0] = 1
+            fixed_weights = fixed_weights / row_sums
+            ax.stackplot(range(len(fixed_weights)), fixed_weights.T, labels=available_assets, alpha=0.8)
+        else:
+            for asset_idx in range(n_assets):
+                ax.plot(weights_array[:, asset_idx], label=available_assets[asset_idx], alpha=0.7)
 
         ax.set_title(f"Portfolio Allocation Over Time: {strategy}")
         ax.set_ylabel("Weight")
         ax.set_xlabel("Test Steps")
         ax.grid(True, alpha=0.3)
+        ax.set_xlim(0, len(weights_array))
 
-    fig_w.legend(available_assets, loc="lower center", ncol=5, bbox_to_anchor=(0.5, -0.05))
+    # Hide the 6th empty subplot
+    fig_w.delaxes(axes_w[5])
+
+    fig_w.legend(available_assets, loc="lower center", ncol=min(10, n_assets), bbox_to_anchor=(0.5, 0.02))
     plt.tight_layout()
     # Adjust layout to make room for the bottom legend
-    fig_w.subplots_adjust(bottom=0.1)
+    fig_w.subplots_adjust(bottom=0.08)
 
     plot_weights_path = out_dir / "portfolio_weights.png"
     plt.savefig(plot_weights_path)
     logger.info(f"Saved portfolio weights plots to {plot_weights_path}")
+
+    # -------------------------------------------------------------
+    # 3. New Plots: Risk-Return Scatter, Drawdowns, Rolling Sharpe
+    # -------------------------------------------------------------
+    fig_extra, axes_extra = plt.subplots(3, 1, figsize=(12, 16))
+
+    # a) Risk-Return Scatter
+    for strategy in metrics.keys():
+        mean_var = np.mean(metrics[strategy]["vars"])
+        mean_ret = np.mean(metrics[strategy]["rets"])
+        axes_extra[0].scatter(mean_var, mean_ret, label=strategy, color=colors.get(strategy, "black"), s=100)
+        axes_extra[0].text(mean_var, mean_ret * 1.05, f" {strategy}", fontsize=10, verticalalignment='bottom')
+
+    axes_extra[0].set_title("Risk-Return Trade-off")
+    axes_extra[0].set_xlabel("Mean Variance (Risk)")
+    axes_extra[0].set_ylabel("Mean Return")
+    axes_extra[0].grid(True, alpha=0.3)
+
+    # b) Drawdowns
+    for strategy in metrics.keys():
+        cum_rets = np.cumsum(metrics[strategy]["rets"])
+        # convert log returns to simple cumulative returns equivalent
+        wealth = np.exp(cum_rets)
+        peak = np.maximum.accumulate(wealth)
+        drawdown = (wealth - peak) / peak
+        axes_extra[1].plot(drawdown, label=strategy, color=colors.get(strategy, "black"), alpha=0.7)
+
+    axes_extra[1].set_title("Portfolio Drawdowns Over Time")
+    axes_extra[1].set_ylabel("Drawdown")
+    axes_extra[1].set_xlabel("Test Steps")
+    axes_extra[1].legend()
+    axes_extra[1].grid(True, alpha=0.3)
+
+    # c) Rolling Sharpe Ratio (approximate using 50 steps)
+    rolling_window = min(50, len(metrics["model"]["rets"]) // 2 + 1)
+    if rolling_window > 2:
+        for strategy in metrics.keys():
+            rets = np.array(metrics[strategy]["rets"])
+            rolling_rets = pd.Series(rets).rolling(window=rolling_window).mean()
+            rolling_std = pd.Series(rets).rolling(window=rolling_window).std()
+            rolling_sharpe = np.zeros_like(rolling_rets)
+            valid = (rolling_std > 1e-8)
+            rolling_sharpe[valid] = rolling_rets[valid] / rolling_std[valid]
+            axes_extra[2].plot(rolling_sharpe, label=strategy, color=colors.get(strategy, "black"), alpha=0.7)
+
+        axes_extra[2].set_title(f"Rolling Sharpe Ratio ({rolling_window} steps)")
+        axes_extra[2].set_ylabel("Sharpe Ratio")
+        axes_extra[2].set_xlabel("Test Steps")
+        axes_extra[2].legend()
+        axes_extra[2].grid(True, alpha=0.3)
+    else:
+        axes_extra[2].text(0.5, 0.5, "Not enough data for rolling Sharpe", ha='center', va='center')
+
+    plt.tight_layout()
+    plot_extra_path = out_dir / "extra_analytics.png"
+    plt.savefig(plot_extra_path)
+    logger.info(f"Saved extra analytics plots to {plot_extra_path}")
+
 
 
 if __name__ == "__main__":
@@ -545,19 +615,19 @@ if __name__ == "__main__":
     parser.add_argument("--arrow_path", type=str, default="dataset/*.arrow")
     parser.add_argument("--bar_size", type=str, default="1min")
     parser.add_argument("--train_start", type=str, default="2025-01-01")
-    parser.add_argument("--train_end", type=str, default="2025-03-01")
-    parser.add_argument("--test_start", type=str, default="2026-01-01")
-    parser.add_argument("--test_end", type=str, default="2026-02-01")
+    parser.add_argument("--train_end", type=str, default="2025-02-01")
+    parser.add_argument("--test_start", type=str, default="2025-02-02")
+    parser.add_argument("--test_end", type=str, default="2025-02-10")
     parser.add_argument("--model", type=str, default="Transformer", choices=["Transformer", "GraphTransformer", "SimpleNN"] )
-    parser.add_argument("--n_metals", type=int, default=2)
-    parser.add_argument("--n_tenors", type=int, default=3)
-    parser.add_argument("--window_size", type=int, default=100)
+    parser.add_argument("--n_metals", type=int, default=5)
+    parser.add_argument("--n_tenors", type=int, default=10)
+    parser.add_argument("--window_size", type=int, default=1024)
     parser.add_argument("--stride", type=int, default=10)
-    parser.add_argument("--batch_size", type=int, default=32)
+    parser.add_argument("--batch_size", type=int, default=1024)
     parser.add_argument(
         "--checkpoint_path",
         type=str,
-        default='model_weights/TimeSeriesTransformer_20260402_002120_best_model.pt',
+        default='/rds/general/user/hq122/home/ArticLake_Covar/model_weights/TimeSeriesTransformer_20260402_144922_best_model.pt',
         help="Required path to the pre-trained model checkpoint.",
     )
     parser.add_argument("--epochs", type=int, default=10)
