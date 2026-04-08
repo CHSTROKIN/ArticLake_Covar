@@ -36,6 +36,28 @@ from config.settings import (
     TransformerConfig,
     GraphTransformerConfig,
 )
+from config.constants import (
+    DEFAULT_ASSETS,
+    DEFAULT_ARROW_PATH,
+    DEFAULT_BAR_SIZE_TRAIN,
+    DEFAULT_OUTPUT_DIR,
+    TRAIN_START,
+    TRAIN_END,
+    TRAIN_TEST_START,
+    TRAIN_TEST_END,
+    DEFAULT_N_SPLITS,
+    DEFAULT_MODEL,
+    DEFAULT_N_METALS,
+    DEFAULT_N_TENORS,
+    DEFAULT_WINDOW_SIZE,
+    DEFAULT_STRIDE,
+    DEFAULT_BATCH_SIZE_TRAIN,
+    DEFAULT_EPOCHS,
+    DEFAULT_LR,
+    DEFAULT_SEED,
+    DEFAULT_CHECKPOINT_DIR,
+    DEFAULT_CACHE_DIR,
+)
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -267,42 +289,42 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Train ArticLake correlation model")
 
     # Data args
-    parser.add_argument("--interval", type=str, default="5m")
-    parser.add_argument("--period", type=str, default="1mo")
-    parser.add_argument("--output_dir", type=str, default="data_metals")
+    parser.add_argument("--interval", type=str, default=DataFetcherConfig().interval)
+    parser.add_argument("--period", type=str, default=DataFetcherConfig().period)
+    parser.add_argument("--output_dir", type=str, default=DEFAULT_OUTPUT_DIR)
     parser.add_argument(
         "--assets",
         type=str,
         nargs="+",
-        default=["Copper (Cu)", "Aluminum (Al)", "Nickel (Ni)", "Lead (Pb)", "Zinc (Zn)"],
+        default=DEFAULT_ASSETS,
     )
     parser.add_argument("--dataset", type=str, default="arrow", choices=["arrow"])
-    parser.add_argument("--arrow_path", type=str, default="dataset/*.arrow")
-    parser.add_argument("--bar_size", type=str, default="1s")
+    parser.add_argument("--arrow_path", type=str, default=DEFAULT_ARROW_PATH)
+    parser.add_argument("--bar_size", type=str, default=DEFAULT_BAR_SIZE_TRAIN)
 
     # Time-based split args (arrow dataset only)
     parser.add_argument(
         "--train_start",
         type=str,
-        default="2025-01-01",
+        default=TRAIN_START,
         help="Inclusive start of training window, e.g. '2020-01-01'",
     )
     parser.add_argument(
         "--train_end",
         type=str,
-        default="2025-03-01",
+        default=TRAIN_END,
         help="Exclusive end of training window, e.g. '2024-01-01'",
     )
     parser.add_argument(
         "--test_start",
         type=str,
-        default="2025-03-02",
+        default=TRAIN_TEST_START,
         help="Inclusive start of test window, e.g. '2024-01-01'",
     )
     parser.add_argument(
         "--test_end",
         type=str,
-        default="2025-03-10",
+        default=TRAIN_TEST_END,
         help="Exclusive end of test window, e.g. '2025-01-01'",
     )
     parser.add_argument(
@@ -319,7 +341,7 @@ if __name__ == "__main__":
     parser.add_argument(
         "--cache_dir",
         type=str,
-        default="/rds/general/user/hq122/ephemeral/cache",
+        default=DEFAULT_CACHE_DIR,
         help="Cache directory for processed .npz files "
         "(default: /rds/general/user/hq122/ephemeral/cache or ./cache)",
     )
@@ -334,28 +356,28 @@ if __name__ == "__main__":
     parser.add_argument(
         "--model",
         type=str,
-        default="Transformer",
+        default=DEFAULT_MODEL,
         choices=["SimpleNN", "Transformer", "GraphTransformer"],
     )
-    parser.add_argument("--n_metals", type=int, default=5)
-    parser.add_argument("--n_tenors", type=int, default=10)
+    parser.add_argument("--n_metals", type=int, default=DEFAULT_N_METALS)
+    parser.add_argument("--n_tenors", type=int, default=DEFAULT_N_TENORS)
 
     # Training args
-    parser.add_argument("--window_size", type=int, default=1024)
-    parser.add_argument("--stride", type=int, default=10)
-    parser.add_argument("--batch_size", type=int, default=1024)
-    parser.add_argument("--epochs", type=int, default=10)
-    parser.add_argument("--lr", type=float, default=1e-3)
+    parser.add_argument("--window_size", type=int, default=DEFAULT_WINDOW_SIZE)
+    parser.add_argument("--stride", type=int, default=DEFAULT_STRIDE)
+    parser.add_argument("--batch_size", type=int, default=DEFAULT_BATCH_SIZE_TRAIN)
+    parser.add_argument("--epochs", type=int, default=DEFAULT_EPOCHS)
+    parser.add_argument("--lr", type=float, default=DEFAULT_LR)
     parser.add_argument("--weight_decay", type=float, default=0.0)
     parser.add_argument("--patience", type=int, default=10)
-    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--seed", type=int, default=DEFAULT_SEED)
 
     # Options
     parser.add_argument("--wandb", action="store_true", default=True)
     parser.add_argument("--compare_baseline", action="store_true", default=True)
     parser.add_argument("--compare_dcc_garch", action="store_true", default=True)
     parser.add_argument("--plot", action="store_true", default=True)
-    parser.add_argument("--checkpoint_dir", type=str, default="model_weights")
+    parser.add_argument("--checkpoint_dir", type=str, default=DEFAULT_CHECKPOINT_DIR)
 
     args = parser.parse_args()
     main(args)

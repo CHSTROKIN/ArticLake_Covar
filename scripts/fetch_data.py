@@ -11,6 +11,7 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 from src.data import MetalDataFetcher, HayashiYoshidaEstimator, CorrelationMatrix
 from config.settings import DataFetcherConfig
 from src.visualization import CorrelationPlotter, plot_subplot_prices
+from config.constants import DEFAULT_OUTPUT_DIR
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -86,9 +87,9 @@ def main(args):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Fetch metal price data")
 
-    parser.add_argument("--interval", type=str, default="5m")
-    parser.add_argument("--period", type=str, default="1mo")
-    parser.add_argument("--output_dir", type=str, default="data_metals")
+    parser.add_argument("--interval", type=str, default=DataFetcherConfig().interval)
+    parser.add_argument("--period", type=str, default=DataFetcherConfig().period)
+    parser.add_argument("--output_dir", type=str, default=DEFAULT_OUTPUT_DIR)
     parser.add_argument("--plot", action="store_true", default=True)
 
     args = parser.parse_args()

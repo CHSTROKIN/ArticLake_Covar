@@ -24,6 +24,23 @@ from src.data import (
 from src.models import SimpleNN, TimeSeriesTransformer, GraphTransformer
 from src.training import Trainer
 from config.settings import DataFetcherConfig
+from config.constants import (
+    DEFAULT_ASSETS,
+    DEFAULT_ARROW_PATH,
+    DEFAULT_BAR_SIZE_TRAIN,
+    DEFAULT_OUTPUT_DIR,
+    TRAIN_START,
+    TRAIN_END,
+    TRAIN_TEST_START,
+    TRAIN_TEST_END,
+    DEFAULT_MODEL,
+    DEFAULT_N_METALS,
+    DEFAULT_N_TENORS,
+    DEFAULT_WINDOW_SIZE,
+    DEFAULT_STRIDE,
+    DEFAULT_EPOCHS,
+    DEFAULT_SEED,
+)
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -292,24 +309,24 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Tune ArticLake correlation model")
 
     # Data args
-    parser.add_argument("--interval", type=str, default="5m")
-    parser.add_argument("--period", type=str, default="1mo")
-    parser.add_argument("--output_dir", type=str, default="data_metals")
+    parser.add_argument("--interval", type=str, default=DataFetcherConfig().interval)
+    parser.add_argument("--period", type=str, default=DataFetcherConfig().period)
+    parser.add_argument("--output_dir", type=str, default=DEFAULT_OUTPUT_DIR)
     parser.add_argument(
         "--assets",
         type=str,
         nargs="+",
-        default=["Copper (Cu)", "Aluminum (Al)", "Nickel (Ni)", "Lead (Pb)", "Zinc (Zn)"],
+        default=DEFAULT_ASSETS,
     )
     parser.add_argument("--dataset", type=str, default="arrow", choices=["yahoo", "arrow"])
-    parser.add_argument("--arrow_path", type=str, default="dataset/*.arrow")
-    parser.add_argument("--bar_size", type=str, default="1s")
+    parser.add_argument("--arrow_path", type=str, default=DEFAULT_ARROW_PATH)
+    parser.add_argument("--bar_size", type=str, default=DEFAULT_BAR_SIZE_TRAIN)
 
     # Time-based split args (arrow dataset only)
-    parser.add_argument("--train_start", type=str, default=None)
-    parser.add_argument("--train_end", type=str, default=None)
-    parser.add_argument("--test_start", type=str, default=None)
-    parser.add_argument("--test_end", type=str, default=None)
+    parser.add_argument("--train_start", type=str, default=TRAIN_START)
+    parser.add_argument("--train_end", type=str, default=TRAIN_END)
+    parser.add_argument("--test_start", type=str, default=TRAIN_TEST_START)
+    parser.add_argument("--test_end", type=str, default=TRAIN_TEST_END)
 
     # Model args
     parser.add_argument(
@@ -318,15 +335,15 @@ if __name__ == "__main__":
         default="SimpleNN",
         choices=["SimpleNN", "TimeSeriesTransformer", "GraphTransformer"],
     )
-    parser.add_argument("--n_metals", type=int, default=2)
-    parser.add_argument("--n_tenors", type=int, default=3)
+    parser.add_argument("--n_metals", type=int, default=DEFAULT_N_METALS)
+    parser.add_argument("--n_tenors", type=int, default=DEFAULT_N_TENORS)
 
     # Tuning args
     parser.add_argument("--n_trials", type=int, default=50)
-    parser.add_argument("--window_size", type=int, default=100)
-    parser.add_argument("--stride", type=int, default=10)
-    parser.add_argument("--epochs", type=int, default=50)
-    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--window_size", type=int, default=DEFAULT_WINDOW_SIZE)
+    parser.add_argument("--stride", type=int, default=DEFAULT_STRIDE)
+    parser.add_argument("--epochs", type=int, default=DEFAULT_EPOCHS)
+    parser.add_argument("--seed", type=int, default=DEFAULT_SEED)
 
     # Options
     parser.add_argument(
