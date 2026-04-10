@@ -128,67 +128,109 @@ def generate_k_min_bar_charts(df, targets, k_min=5, output_dir="data_metals/asse
     logger.info(f"Bar charts saved to {output_dir}")
 
 
-def generate_hy_correlation_heatmaps(raw_prices, targets, k_min=5, stride_minutes=1, 
-                                      output_dir="data_metals/heatmaps_hy"):
-    """Generate Hayashi-Yoshida correlation matrix heatmaps over sliding windows."""
+def calculate_figure_size(num_assets, font_scale=1.0, is_combined=True):
+    """Automatically calculate suitable figure dimensions based on number of assets."""
+    if is_combined:
+        # Combined plots need to be wider to accommodate two subplots
+        base_width = max(24, num_assets * 1.5 * font_scale)
+        base_height = max(18, num_assets * 1.0 * font_scale)
+    else:
+        # Single heatmap
+        base_width = max(14, num_assets * 0.8 * font_scale)
+        base_height = max(12, num_assets * 0.7 * font_scale)
+    return (base_width, base_height)
+
+def calculate_font_sizes(num_assets, font_scale=1.0):
+    """Automatically calculate font sizes based on number of assets."""
+    tick_fontsize = max(6, 12 - num_assets // 10) * font_scale
+    title_fontsize = max(10, 14 - num_assets // 20) * font_scale
+    label_fontsize = max(8, 12 - num_assets // 15) * font_scale
+    return tick_fontsize, title_fontsize, label_fontsize
+
+def select_indices_to_plot(hy_matrices, args):
+    """Select time indices to plot based on the heatmap_mode."""
+    n = len(hy_matrices)
+    if n == 0:
+        return []
+        
+    if args.heatmap_mode == 'all':
+        logger.info(f"Generating all {n} paired heatmaps")
+        return list(range(n))
+        
+    elif args.heatmap_mode == 'active_window':
+        activities = []
+        for hy in hy_matrices:
+            # Exclude diagonal elements for activity calculation
+            mask = ~np.eye(hy.shape[0], dtype=bool)
+            off_diag = np.abs(hy[mask])
+            if len(off_diag) > 0:
+                activity = np.sum(off_diag) + np.max(off_diag)
+            else:
+                activity = 0.0
+            activities.append(activity)
+            
+        most_active_idx = np.argmax(activities)
+        k = args.active_window_k
+        start_idx = max(0, most_active_idx - k)
+        end_idx = min(n, most_active_idx + k + 1)
+        
+        selected = list(range(start_idx, end_idx))
+        logger.info(f"Selected {len(selected)} time windows around most active index {most_active_idx} (k={k})")
+        return selected
+        
+    return []
+
+def generate_paired_heatmaps(hy_matrices, cov_matrices, timestamps, 
+                             asset_names, output_dir, args):
+    """
+    Generate paired heatmaps of HY correlation matrix and predicted covariance matrix.
+    
+    Args:
+    - hy_matrices: List of HY correlation matrices (ground truth)
+    - cov_matrices: List of predicted covariance matrices (prediction)
+    - timestamps: List of corresponding timestamps
+    - asset_names: List of asset names
+    - output_dir: Output directory
+    - args: Command line arguments
+    """
     import matplotlib.pyplot as plt
     import seaborn as sns
     
-    if raw_prices is None or targets is None or len(targets) == 0:
-        logger.warning("No raw prices or targets available for HY correlation heatmaps.")
+    if not hy_matrices or not cov_matrices:
+        logger.warning("No HY matrices or covariance matrices available for paired heatmaps.")
         return []
     
-    logger.info(f"Generating HY correlation heatmaps with {k_min}m window, {stride_minutes}m stride...")
+    if len(hy_matrices) != len(cov_matrices):
+        logger.warning(f"Mismatch in matrix counts: HY={len(hy_matrices)}, Cov={len(cov_matrices)}")
+        return []
+    
     os.makedirs(output_dir, exist_ok=True)
     
-    num_assets = len(targets)
-    fig_size_w = max(12, num_assets * 0.4)
-    fig_size_h = max(10, num_assets * 0.35)
-    show_annot = True if num_assets <= 20 else False
-    tick_fontsize = max(6, 12 - num_assets // 15)
+    # Calculate automatically adjusted figure sizes and fonts
+    num_assets = len(asset_names)
+    fig_width, fig_height = calculate_figure_size(num_assets, args.heatmap_font_scale, is_combined=True)
+    tick_fontsize, title_fontsize, label_fontsize = calculate_font_sizes(num_assets, args.heatmap_font_scale)
     
-    # Build HY correlation matrices over sliding time windows
-    window_delta = pd.Timedelta(minutes=k_min)
-    stride_delta = pd.Timedelta(minutes=stride_minutes)
-    start_time = raw_prices.index.min()
-    end_time = raw_prices.index.max()
+    # Determine whether to show annotations
+    show_annot = True if num_assets <= 15 else False
     
-    current_start = start_time
-    step_idx = 0
+    # Select indices to plot
+    indices_to_plot = select_indices_to_plot(hy_matrices, args)
+    
     image_paths = []
     
-    while current_start + window_delta <= end_time:
-        current_end = current_start + window_delta
+    for idx in indices_to_plot:
+        hy_matrix = hy_matrices[idx]
+        cov_matrix = cov_matrices[idx]
+        timestamp = timestamps[idx]
         
-        # Slice raw prices for this window
-        window_prices = raw_prices.loc[current_start:current_end - pd.Timedelta(nanoseconds=1)]
+        # Create a combined plot (2x1 subplots)
+        fig, axes = plt.subplots(2, 1, figsize=(fig_width, fig_height))
         
-        if len(window_prices) < 2:
-            current_start += stride_delta
-            step_idx += 1
-            continue
-        
-        # Compute HY correlation matrix
-        try:
-            hy_corr = HayashiYoshidaEstimator.compute_correlation(window_prices[targets])
-        except Exception as e:
-            logger.warning(f"Failed to compute HY correlation at step {step_idx}: {e}")
-            current_start += stride_delta
-            step_idx += 1
-            continue
-        
-        # Check for NaN/Inf
-        if np.any(np.isnan(hy_corr)) or np.any(np.isinf(hy_corr)):
-            current_start += stride_delta
-            step_idx += 1
-            continue
-        
-        # Create heatmap
-        fig, ax = plt.subplots(figsize=(fig_size_w, fig_size_h))
-        ax.set_facecolor('#e0e0e0')
-        
+        # Top subplot: HY correlation matrix (ground truth)
+        ax1 = axes[0]
         sns.heatmap(
-            hy_corr,
+            hy_matrix,
             annot=show_annot,
             fmt=".2f",
             cmap='coolwarm',
@@ -196,29 +238,311 @@ def generate_hy_correlation_heatmaps(raw_prices, targets, k_min=5, stride_minute
             vmax=1,
             center=0,
             square=True,
-            cbar_kws={'label': 'HY Correlation', 'shrink': 0.8},
-            ax=ax
+            cbar_kws={'label': 'Correlation', 'shrink': 0.8, 'location': 'right'},
+            ax=ax1
         )
         
-        time_str = current_end.strftime('%Y-%m-%d %H:%M:%S')
-        ax.set_title(f"HY Correlation Matrix\nTime: {time_str}", fontsize=14)
+        time_str = timestamp.strftime('%Y-%m-%d %H:%M:%S') if hasattr(timestamp, 'strftime') else str(timestamp)
+        ax1.set_title(f"HY Correlation Matrix (Ground Truth)\nTime: {time_str}", 
+                     fontsize=title_fontsize, fontweight='bold')
         
-        ax.set_xticks(np.arange(num_assets) + 0.5)
-        ax.set_xticklabels(targets, rotation=45, ha='center', fontsize=tick_fontsize)
-        ax.set_yticks(np.arange(num_assets) + 0.5)
-        ax.set_yticklabels(targets, rotation=0, fontsize=tick_fontsize)
+        # Set axis labels
+        ax1.set_xticks(np.arange(num_assets) + 0.5)
+        ax1.set_xticklabels(asset_names, rotation=45, ha='center', fontsize=tick_fontsize)
+        ax1.set_yticks(np.arange(num_assets) + 0.5)
+        ax1.set_yticklabels(asset_names, rotation=0, fontsize=tick_fontsize)
         
-        plt.tight_layout()
-        img_path = os.path.join(output_dir, f"hy_correlation_step_{step_idx:04d}.png")
-        plt.savefig(img_path, dpi=100)
+        # Bottom subplot: Model predicted covariance matrix (prediction)
+        ax2 = axes[1]
+        
+        # Calculate color range for covariance matrix
+        cov_vmin = np.min(cov_matrix)
+        cov_vmax = np.max(cov_matrix)
+        cov_center = (cov_vmin + cov_vmax) / 2
+        
+        sns.heatmap(
+            cov_matrix,
+            annot=show_annot,
+            fmt=".2f",
+            cmap='coolwarm',
+            vmin=cov_vmin,
+            vmax=cov_vmax,
+            center=cov_center,
+            square=True,
+            cbar_kws={'label': 'Covariance', 'shrink': 0.8, 'location': 'right'},
+            ax=ax2
+        )
+        
+        ax2.set_title(f"Model Predicted Covariance Matrix\nTime: {time_str}", 
+                     fontsize=title_fontsize, fontweight='bold')
+        
+        ax2.set_xticks(np.arange(num_assets) + 0.5)
+        ax2.set_xticklabels(asset_names, rotation=45, ha='center', fontsize=tick_fontsize)
+        ax2.set_yticks(np.arange(num_assets) + 0.5)
+        ax2.set_yticklabels(asset_names, rotation=0, fontsize=tick_fontsize)
+        
+        # Adjust layout
+        plt.tight_layout(h_pad=3.0)
+        
+        # Save image
+        if hasattr(timestamp, 'strftime'):
+            safe_time = timestamp.strftime('%Y%m%d_%H%M%S')
+        else:
+            safe_time = f"step_{idx:04d}"
+        
+        img_path = os.path.join(output_dir, f"paired_heatmap_{safe_time}.png")
+        plt.savefig(img_path, dpi=150, bbox_inches='tight')
         image_paths.append(img_path)
         plt.close(fig)
-        
-        current_start += stride_delta
-        step_idx += 1
     
-    logger.info(f"Generated {len(image_paths)} HY correlation heatmaps in {output_dir}")
+    logger.info(f"Generated {len(image_paths)} paired heatmaps in {output_dir}")
     return image_paths
+
+
+
+
+def plot_error_metrics(metrics, out_dir, args):
+    import matplotlib.pyplot as plt
+    model_frob_errs = np.array(metrics["model"]["frob_err"])
+    if len(model_frob_errs) == 0:
+        logger.warning("No test samples available. Skipping error plots.")
+        return
+
+    best_idx = np.argmin(model_frob_errs)
+    worst_idx = np.argmax(model_frob_errs)
+
+    print(f"\nBest Model Covariance Prediction at step {best_idx} (Frob Err: {model_frob_errs[best_idx]:.6f})")
+    print(f"Worst Model Covariance Prediction at step {worst_idx} (Frob Err: {model_frob_errs[worst_idx]:.6f})")
+
+    if args.plot_errors:
+        fig_err, axes_err = plt.subplots(2, 1, figsize=(12, 10))
+        colors_err = {"model": "blue", "ewma": "orange", "dcc_garch": "purple"}
+        for strat in ["model", "ewma", "dcc_garch"]:
+            axes_err[0].plot(metrics[strat]["frob_err"], label=strat, color=colors_err[strat], alpha=0.8)
+            axes_err[1].plot(metrics[strat]["rmse_err"], label=strat, color=colors_err[strat], alpha=0.8)
+
+        axes_err[0].set_title("Covariance Prediction Frobenius Error Over Time")
+        axes_err[0].set_ylabel("Frobenius Norm")
+        axes_err[0].set_xlabel("Test Steps")
+        axes_err[0].legend()
+        axes_err[0].grid(True, alpha=0.3)
+
+        axes_err[1].set_title("Covariance Prediction Off-Diagonal RMSE Over Time")
+        axes_err[1].set_ylabel("RMSE")
+        axes_err[1].set_xlabel("Test Steps")
+        axes_err[1].legend()
+        axes_err[1].grid(True, alpha=0.3)
+
+        plt.tight_layout()
+        plot_err_path = out_dir / "covariance_errors.png"
+        plt.savefig(plot_err_path)
+        logger.info(f"Saved covariance errors plot to {plot_err_path}")
+        plt.close(fig_err)
+
+def plot_returns_and_variance(metrics, out_dir, args, n_test_samples):
+    import matplotlib.pyplot as plt
+    if not args.plot_returns:
+        return
+    if n_test_samples <= 0:
+        logger.warning("Skipping returns and portfolio plots - no data available.")
+        return
+
+    fig, axes = plt.subplots(2, 1, figsize=(12, 10))
+    colors = {
+        "ground_truth": "green",
+        "model": "blue",
+        "ewma": "orange",
+        "dcc_garch": "purple",
+        "equal_weight": "red",
+    }
+
+    for strategy in metrics.keys():
+        cum_rets = np.cumsum(metrics[strategy]["rets"])
+        axes[0].plot(cum_rets, label=strategy, color=colors[strategy])
+
+    axes[0].set_title("Cumulative Portfolio Log Returns Out-of-Sample")
+    axes[0].set_ylabel("Cumulative Return")
+    axes[0].set_xlabel("Test Steps")
+    axes[0].legend()
+    axes[0].grid(True, alpha=0.3)
+
+    for strategy in metrics.keys():
+        vars_array = metrics[strategy]["vars"]
+        axes[1].plot(vars_array, label=strategy, color=colors[strategy], alpha=0.7)
+
+    axes[1].set_title("Portfolio Variance (Risk) Out-of-Sample")
+    axes[1].set_ylabel("Variance")
+    axes[1].set_xlabel("Test Steps")
+    axes[1].legend()
+    axes[1].grid(True, alpha=0.3)
+
+    plt.tight_layout()
+    plot_path = out_dir / "backtest_results.png"
+    plt.savefig(plot_path)
+    logger.info(f"Saved backtest plots to {plot_path}")
+    plt.close(fig)
+
+def plot_portfolio_weights(metrics, out_dir, args, n_test_samples, available_assets, n_assets):
+    import matplotlib.pyplot as plt
+    if not args.plot_weights:
+        return
+    if n_test_samples <= 0:
+        logger.warning("Skipping portfolio weights plots - no data available.")
+        return
+
+    for strategy in metrics.keys():
+        weights_array = np.array(metrics[strategy]["weights"])
+        fig_w, ax_w = plt.subplots(1, 1, figsize=(14, 8))
+
+        for asset_idx in range(n_assets):
+            ax_w.plot(
+                weights_array[:, asset_idx],
+                label=available_assets[asset_idx],
+                alpha=0.8,
+                linewidth=1.5,
+            )
+
+        ax_w.set_title(f"Portfolio Weights Over Time: {strategy}", fontsize=14, fontweight="bold")
+        ax_w.set_ylabel("Weight", fontsize=12)
+        ax_w.set_xlabel("Test Steps", fontsize=12)
+        ax_w.legend(loc="upper left", bbox_to_anchor=(1.02, 1), fontsize=9, framealpha=0.9)
+        ax_w.grid(True, alpha=0.3)
+        ax_w.set_xlim(0, len(weights_array))
+        ax_w.axhline(y=0, color="black", linestyle="-", linewidth=0.5, alpha=0.3)
+
+        plt.tight_layout()
+        fig_w.subplots_adjust(right=0.75)
+
+        safe_strategy_name = strategy.replace(" ", "_").replace("/", "_")
+        plot_weights_path = out_dir / f"portfolio_weights_{safe_strategy_name}.png"
+        plt.savefig(plot_weights_path, dpi=100, bbox_inches="tight")
+        logger.info(f"Saved portfolio weights plot for '{strategy}' to {plot_weights_path}")
+        plt.close(fig_w)
+
+def plot_extra_analytics(metrics, out_dir, args, n_test_samples):
+    import matplotlib.pyplot as plt
+    import pandas as pd
+    if not args.plot_analytics:
+        return
+    if n_test_samples <= 0:
+        logger.warning("Skipping extra analytics plots - no data available.")
+        return
+
+    fig_extra, axes_extra = plt.subplots(3, 1, figsize=(12, 16))
+    colors = {
+        "ground_truth": "green",
+        "model": "blue",
+        "ewma": "orange",
+        "dcc_garch": "purple",
+        "equal_weight": "red",
+    }
+
+    # a) Risk-Return Scatter
+    for strategy in metrics.keys():
+        mean_var = np.mean(metrics[strategy]["vars"])
+        mean_ret = np.mean(metrics[strategy]["rets"])
+        axes_extra[0].scatter(mean_var, mean_ret, label=strategy, color=colors.get(strategy, "black"), s=100)
+        axes_extra[0].text(mean_var, mean_ret * 1.05, f" {strategy}", fontsize=10, verticalalignment="bottom")
+
+    axes_extra[0].set_title("Risk-Return Trade-off")
+    axes_extra[0].set_xlabel("Mean Variance (Risk)")
+    axes_extra[0].set_ylabel("Mean Return")
+    axes_extra[0].grid(True, alpha=0.3)
+
+    # b) Drawdowns
+    for strategy in metrics.keys():
+        cum_rets = np.cumsum(metrics[strategy]["rets"])
+        wealth = np.exp(cum_rets)
+        peak = np.maximum.accumulate(wealth)
+        drawdown = (wealth - peak) / peak
+        axes_extra[1].plot(drawdown, label=strategy, color=colors.get(strategy, "black"), alpha=0.7)
+
+    axes_extra[1].set_title("Portfolio Drawdowns Over Time")
+    axes_extra[1].set_ylabel("Drawdown")
+    axes_extra[1].set_xlabel("Test Steps")
+    axes_extra[1].legend()
+    axes_extra[1].grid(True, alpha=0.3)
+
+    # c) Rolling Sharpe Ratio
+    rolling_window = min(50, len(metrics["model"]["rets"]) // 2 + 1)
+    if rolling_window > 2:
+        for strategy in metrics.keys():
+            rets = np.array(metrics[strategy]["rets"])
+            rolling_rets = pd.Series(rets).rolling(window=rolling_window).mean()
+            rolling_std = pd.Series(rets).rolling(window=rolling_window).std()
+            rolling_sharpe = np.zeros_like(rolling_rets)
+            valid = rolling_std > 1e-8
+            rolling_sharpe[valid] = rolling_rets[valid] / rolling_std[valid]
+            axes_extra[2].plot(rolling_sharpe, label=strategy, color=colors.get(strategy, "black"), alpha=0.7)
+
+        axes_extra[2].set_title(f"Rolling Sharpe Ratio ({rolling_window} steps)")
+        axes_extra[2].set_ylabel("Sharpe Ratio")
+        axes_extra[2].set_xlabel("Test Steps")
+        axes_extra[2].legend()
+        axes_extra[2].grid(True, alpha=0.3)
+    else:
+        axes_extra[2].text(0.5, 0.5, "Not enough data for rolling Sharpe", ha="center", va="center")
+
+    plt.tight_layout()
+    plot_extra_path = out_dir / "extra_analytics.png"
+    plt.savefig(plot_extra_path)
+    logger.info(f"Saved extra analytics plots to {plot_extra_path}")
+    plt.close(fig_extra)
+
+
+
+def prepare_and_plot_paired_heatmaps(metrics, out_dir, args, n_test_samples, available_assets, has_raw_prices, raw_prices_test, filled_prices_test):
+    # Prepare data for paired heatmaps
+    if not has_raw_prices or raw_prices_test is None:
+        return
+        
+    # Generate paired heatmaps if requested
+    if args.plot_paired_heatmaps and n_test_samples > 0:
+        logger.info("Preparing data for paired heatmaps...")
+        
+        predicted_covs = metrics["model"]["predicted_covs"]
+        hy_matrices = []
+        timestamps = []
+        
+        for sample_idx in range(min(n_test_samples, len(predicted_covs))):
+            start_idx = sample_idx * args.stride
+            end_idx = start_idx + args.window_size
+            
+            if end_idx <= len(filled_prices_test):
+                target_start_time = filled_prices_test.index[start_idx]
+                target_end_time = filled_prices_test.index[end_idx - 1]
+                
+                target_raw = raw_prices_test.loc[target_start_time:target_end_time]
+                
+                if len(target_raw) >= 2:
+                    try:
+                        hy_corr = HayashiYoshidaEstimator.compute_correlation(target_raw[available_assets])
+                        if not np.any(np.isnan(hy_corr)) and not np.any(np.isinf(hy_corr)):
+                            hy_matrices.append(hy_corr)
+                            timestamps.append(target_end_time)
+                    except Exception as e:
+                        logger.warning(f"Failed to compute HY correlation for sample {sample_idx}: {e}")
+        
+        min_count = min(len(hy_matrices), len(predicted_covs))
+        if min_count > 0:
+            hy_matrices = hy_matrices[:min_count]
+            predicted_covs = predicted_covs[:min_count]
+            timestamps = timestamps[:min_count]
+            
+            logger.info(f"Prepared {min_count} time-aligned HY and covariance matrices for paired heatmaps")
+            
+            paired_heatmap_dir = out_dir / "paired_heatmaps"
+            generate_paired_heatmaps(
+                hy_matrices=hy_matrices,
+                cov_matrices=predicted_covs,
+                timestamps=timestamps,
+                asset_names=available_assets,
+                output_dir=str(paired_heatmap_dir),
+                args=args
+            )
+        else:
+            logger.warning("No time-aligned HY and covariance matrices available for paired heatmaps")
+
 
 def main(args):
     set_seed(args.seed)
@@ -527,16 +851,13 @@ def main(args):
     print("Conclusion: A lower Mean Variance means the correlation matrix")
     print("successfully guided the portfolio to spread out risk optimally.")
 
-    # -------------------------------------------------------------
+        # -------------------------------------------------------------
     # Plotting
     # -------------------------------------------------------------
-    import matplotlib.pyplot as plt
-    import seaborn as sns
-
     out_dir = Path("data_metals")
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    if test_chunks_tick:
+    if args.plot_bar_charts and test_chunks_tick:
         generate_k_min_bar_charts(
             test_prices_raw, 
             available_assets, 
@@ -544,266 +865,11 @@ def main(args):
             output_dir=str(out_dir / "asset_picture")
         )
 
-    # -------------------------------------------------------------
-    # 1. Error plots and matrices for covariance predictions
-    # -------------------------------------------------------------
-    model_frob_errs = np.array(metrics["model"]["frob_err"])
-    if len(model_frob_errs) == 0:
-        logger.warning("No test samples available. Skipping error plots.")
-    else:
-        best_idx = np.argmin(model_frob_errs)
-        worst_idx = np.argmax(model_frob_errs)
-
-        print(
-            f"\nBest Model Covariance Prediction at step {best_idx} (Frob Err: {model_frob_errs[best_idx]:.6f})"
-        )
-        print(
-            f"Worst Model Covariance Prediction at step {worst_idx} (Frob Err: {model_frob_errs[worst_idx]:.6f})"
-        )
-
-    if len(model_frob_errs) > 0:
-        # Error Tracking Plot
-        fig_err, axes_err = plt.subplots(2, 1, figsize=(12, 10))
-        colors_err = {"model": "blue", "ewma": "orange", "dcc_garch": "purple"}
-        for strat in ["model", "ewma", "dcc_garch"]:
-            axes_err[0].plot(
-                metrics[strat]["frob_err"], label=strat, color=colors_err[strat], alpha=0.8
-            )
-            axes_err[1].plot(
-                metrics[strat]["rmse_err"], label=strat, color=colors_err[strat], alpha=0.8
-            )
-
-        axes_err[0].set_title("Covariance Prediction Frobenius Error Over Time")
-        axes_err[0].set_ylabel("Frobenius Norm")
-        axes_err[0].set_xlabel("Test Steps")
-        axes_err[0].legend()
-        axes_err[0].grid(True, alpha=0.3)
-
-        axes_err[1].set_title("Covariance Prediction Off-Diagonal RMSE Over Time")
-        axes_err[1].set_ylabel("RMSE")
-        axes_err[1].set_xlabel("Test Steps")
-        axes_err[1].legend()
-        axes_err[1].grid(True, alpha=0.3)
-
-        plt.tight_layout()
-        plot_err_path = out_dir / "covariance_errors.png"
-        plt.savefig(plot_err_path)
-        logger.info(f"Saved covariance errors plot to {plot_err_path}")
-    else:
-        logger.warning("Skipping error tracking plot - no data available.")
-
-
-    # -------------------------------------------------------------
-    # 2. Plotting Returns and Portfolios
-    # -------------------------------------------------------------
-    if n_test_samples > 0:
-        fig, axes = plt.subplots(2, 1, figsize=(12, 10))
-
-        colors = {
-            "ground_truth": "green",
-            "model": "blue",
-            "ewma": "orange",
-            "dcc_garch": "purple",
-            "equal_weight": "red",
-        }
-
-        # Plot Cumulative Returns
-        for strategy in metrics.keys():
-            cum_rets = np.cumsum(metrics[strategy]["rets"])
-            axes[0].plot(cum_rets, label=strategy, color=colors[strategy])
-
-        axes[0].set_title("Cumulative Portfolio Log Returns Out-of-Sample")
-        axes[0].set_ylabel("Cumulative Return")
-        axes[0].set_xlabel("Test Steps")
-        axes[0].legend()
-        axes[0].grid(True, alpha=0.3)
-
-        # Plot Variance Over Time
-        for strategy in metrics.keys():
-            vars_array = metrics[strategy]["vars"]
-            axes[1].plot(vars_array, label=strategy, color=colors[strategy], alpha=0.7)
-
-        axes[1].set_title("Portfolio Variance (Risk) Out-of-Sample")
-        axes[1].set_ylabel("Variance")
-        axes[1].set_xlabel("Test Steps")
-        axes[1].legend()
-        axes[1].grid(True, alpha=0.3)
-
-        plt.tight_layout()
-        plot_path = out_dir / "backtest_results.png"
-        plt.savefig(plot_path)
-        logger.info(f"Saved backtest plots to {plot_path}")
-    else:
-        logger.warning("Skipping returns and portfolio plots - no data available.")
-
-    # -------------------------------------------------------------
-    # 3. Portfolio Weights - Separate line chart for each strategy
-    # -------------------------------------------------------------
-    if n_test_samples > 0:
-        for strategy in metrics.keys():
-            weights_array = np.array(metrics[strategy]["weights"])
-
-            fig_w, ax_w = plt.subplots(1, 1, figsize=(14, 8))
-
-            for asset_idx in range(n_assets):
-                ax_w.plot(
-                    weights_array[:, asset_idx],
-                    label=available_assets[asset_idx],
-                    alpha=0.8,
-                    linewidth=1.5,
-                )
-
-            ax_w.set_title(f"Portfolio Weights Over Time: {strategy}", fontsize=14, fontweight="bold")
-            ax_w.set_ylabel("Weight", fontsize=12)
-            ax_w.set_xlabel("Test Steps", fontsize=12)
-            ax_w.legend(loc="upper left", bbox_to_anchor=(1.02, 1), fontsize=9, framealpha=0.9)
-            ax_w.grid(True, alpha=0.3)
-            ax_w.set_xlim(0, len(weights_array))
-            ax_w.axhline(y=0, color="black", linestyle="-", linewidth=0.5, alpha=0.3)
-
-            plt.tight_layout()
-            fig_w.subplots_adjust(right=0.75)
-
-            safe_strategy_name = strategy.replace(" ", "_").replace("/", "_")
-            plot_weights_path = out_dir / f"portfolio_weights_{safe_strategy_name}.png"
-            plt.savefig(plot_weights_path, dpi=100, bbox_inches="tight")
-            logger.info(f"Saved portfolio weights plot for '{strategy}' to {plot_weights_path}")
-            plt.close(fig_w)
-    else:
-        logger.warning("Skipping portfolio weights plots - no data available.")
-
-    # -------------------------------------------------------------
-    # 4. Extra Analytics: Risk-Return, Drawdowns, Rolling Sharpe
-    # -------------------------------------------------------------
-    if n_test_samples > 0:
-        fig_extra, axes_extra = plt.subplots(3, 1, figsize=(12, 16))
-
-        # a) Risk-Return Scatter
-        for strategy in metrics.keys():
-            mean_var = np.mean(metrics[strategy]["vars"])
-            mean_ret = np.mean(metrics[strategy]["rets"])
-            axes_extra[0].scatter(
-                mean_var, mean_ret, label=strategy, color=colors.get(strategy, "black"), s=100
-            )
-            axes_extra[0].text(
-                mean_var, mean_ret * 1.05, f" {strategy}", fontsize=10, verticalalignment="bottom"
-            )
-
-        axes_extra[0].set_title("Risk-Return Trade-off")
-        axes_extra[0].set_xlabel("Mean Variance (Risk)")
-        axes_extra[0].set_ylabel("Mean Return")
-        axes_extra[0].grid(True, alpha=0.3)
-
-        # b) Drawdowns
-        for strategy in metrics.keys():
-            cum_rets = np.cumsum(metrics[strategy]["rets"])
-            wealth = np.exp(cum_rets)
-            peak = np.maximum.accumulate(wealth)
-            drawdown = (wealth - peak) / peak
-            axes_extra[1].plot(drawdown, label=strategy, color=colors.get(strategy, "black"), alpha=0.7)
-
-        axes_extra[1].set_title("Portfolio Drawdowns Over Time")
-        axes_extra[1].set_ylabel("Drawdown")
-        axes_extra[1].set_xlabel("Test Steps")
-        axes_extra[1].legend()
-        axes_extra[1].grid(True, alpha=0.3)
-
-        # c) Rolling Sharpe Ratio
-        rolling_window = min(50, len(metrics["model"]["rets"]) // 2 + 1)
-        if rolling_window > 2:
-            for strategy in metrics.keys():
-                rets = np.array(metrics[strategy]["rets"])
-                rolling_rets = pd.Series(rets).rolling(window=rolling_window).mean()
-                rolling_std = pd.Series(rets).rolling(window=rolling_window).std()
-                rolling_sharpe = np.zeros_like(rolling_rets)
-                valid = rolling_std > 1e-8
-                rolling_sharpe[valid] = rolling_rets[valid] / rolling_std[valid]
-                axes_extra[2].plot(
-                    rolling_sharpe, label=strategy, color=colors.get(strategy, "black"), alpha=0.7
-                )
-
-            axes_extra[2].set_title(f"Rolling Sharpe Ratio ({rolling_window} steps)")
-            axes_extra[2].set_ylabel("Sharpe Ratio")
-            axes_extra[2].set_xlabel("Test Steps")
-            axes_extra[2].legend()
-            axes_extra[2].grid(True, alpha=0.3)
-        else:
-            axes_extra[2].text(
-                0.5, 0.5, "Not enough data for rolling Sharpe", ha="center", va="center"
-            )
-
-        plt.tight_layout()
-        plot_extra_path = out_dir / "extra_analytics.png"
-        plt.savefig(plot_extra_path)
-        logger.info(f"Saved extra analytics plots to {plot_extra_path}")
-    else:
-        logger.warning("Skipping extra analytics plots - no data available.")
-
-    # -------------------------------------------------------------
-    # -------------------------------------------------------------
-    # 5. Covariance Matrix Frame-by-Frame Heatmaps
-    # -------------------------------------------------------------
-    if n_test_samples > 0:
-        logger.info("Generating frame-by-frame covariance matrix heatmaps...")
-        heatmap_dir = out_dir / "heatmaps"
-        heatmap_dir.mkdir(parents=True, exist_ok=True)
-        
-        all_covs = np.array(metrics["model"]["predicted_covs"])
-        global_vmax = np.max(all_covs)
-        global_vmin = np.min(all_covs)
-        
-        n_steps = len(all_covs)
-        num_assets = len(available_assets)
-        fig_size_w = max(12, num_assets * 0.4)
-        fig_size_h = max(10, num_assets * 0.35)
-        show_annot = True if num_assets <= 20 else False
-        tick_fontsize = max(6, 12 - num_assets // 15)
-
-        for step_idx in range(n_steps):
-            fig_hm, ax_hm = plt.subplots(figsize=(fig_size_w, fig_size_h))
-            ax_hm.set_facecolor('#e0e0e0') 
-            
-            import seaborn as sns
-            sns.heatmap(
-                all_covs[step_idx],
-                annot=show_annot,
-                fmt=".2f",
-                cmap="coolwarm",
-                ax=ax_hm,
-                center=0,
-                vmin=global_vmin,
-                vmax=global_vmax,
-                cbar_kws={'label': 'Covariance', 'shrink': 0.8},
-                square=True,
-            )
-            
-            ax_hm.set_title(f"Model Predicted Covariance - Step {step_idx}", fontsize=14, fontweight="bold")
-            ax_hm.set_xticks(np.arange(num_assets) + 0.5)
-            ax_hm.set_xticklabels(available_assets, rotation=45, ha='center', fontsize=tick_fontsize)
-            ax_hm.set_yticks(np.arange(num_assets) + 0.5)
-            ax_hm.set_yticklabels(available_assets, rotation=0, fontsize=tick_fontsize)
-            
-            plt.tight_layout()
-            hm_path = heatmap_dir / f"heatmap_step_{step_idx:04d}.png"
-            plt.savefig(hm_path, dpi=100)
-            plt.close(fig_hm)
-            
-        logger.info(f"Saved {n_steps} frame-by-frame heatmaps to {heatmap_dir}")
-    else:
-        logger.warning("Skipping covariance matrix heatmaps - no data available.")
-
-    # -------------------------------------------------------------
-    # 6. HY Correlation Matrix Heatmaps
-    # -------------------------------------------------------------
-    if has_raw_prices and raw_prices_test is not None:
-        hy_heatmap_dir = out_dir / "heatmaps_hy"
-        generate_hy_correlation_heatmaps(
-            raw_prices=raw_prices_test,
-            targets=available_assets,
-            k_min=args.k_minutes,
-            stride_minutes=args.heatmap_stride_minutes,
-            output_dir=str(hy_heatmap_dir)
-        )
+    plot_error_metrics(metrics, out_dir, args)
+    plot_returns_and_variance(metrics, out_dir, args, n_test_samples)
+    plot_portfolio_weights(metrics, out_dir, args, n_test_samples, available_assets, n_assets)
+    plot_extra_analytics(metrics, out_dir, args, n_test_samples)
+    prepare_and_plot_paired_heatmaps(metrics, out_dir, args, n_test_samples, available_assets, has_raw_prices, raw_prices_test if has_raw_prices else None, filled_prices_test)
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
@@ -853,6 +919,63 @@ if __name__ == "__main__":
         type=int,
         default=1,
         help="Stride in minutes for HY correlation heatmap sliding window",
+    )
+    # Plot control arguments
+    parser.add_argument(
+        "--plot_bar_charts",
+        action="store_true",
+        default=True,
+        help="Generate K-minute bar charts for assets",
+    )
+    parser.add_argument(
+        "--plot_errors",
+        action="store_true",
+        default=True,
+        help="Generate error plots for covariance predictions",
+    )
+    parser.add_argument(
+        "--plot_returns",
+        action="store_true",
+        default=True,
+        help="Generate returns and portfolio plots",
+    )
+    parser.add_argument(
+        "--plot_weights",
+        action="store_true",
+        default=True,
+        help="Generate portfolio weights plots",
+    )
+    parser.add_argument(
+        "--plot_analytics",
+        action="store_true",
+        default=True,
+        help="Generate extra analytics plots (risk-return, drawdowns, Sharpe)",
+    )
+
+    parser.add_argument(
+        "--plot_paired_heatmaps",
+        action="store_true",
+        default=True,
+        help="Generate paired heatmaps (HY correlation vs predicted covariance)",
+    )
+    parser.add_argument(
+        "--heatmap_mode",
+        type=str,
+        default="active_window",
+        choices=["all", "active_window"],
+        help="Mode for paired heatmaps: 'all' or 'active_window'",
+    )
+    parser.add_argument(
+        "--active_window_k",
+        type=int,
+        default=5,
+        help="Number of steps before and after most active window to show",
+    )
+    parser.add_argument(
+        "--heatmap_font_scale",
+        type=float,
+        default=1.0,
+        help="Font scale factor for heatmap text (adjusts based on number of assets)",
     )
     args = parser.parse_args()
     main(args)
