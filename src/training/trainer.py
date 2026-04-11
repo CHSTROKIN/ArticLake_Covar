@@ -10,6 +10,8 @@ from pathlib import Path
 from tqdm import tqdm
 from datetime import datetime
 
+from src.training.losses import OffDiagonalLoss
+
 try:
     import wandb
 
@@ -63,7 +65,12 @@ class Trainer:
             lr=self.config.get("learning_rate", 1e-3),
             weight_decay=self.config.get("weight_decay", 0.0),
         )
-        self.criterion = criterion if criterion is not None else nn.MSELoss()
+        if criterion is None:
+            logger.info("We are using defualt criterion: OffDiagonalLoss")
+        else:
+            logger.info(f"We are using: {criterion} as loss")
+        self.criterion = criterion if criterion is not None else OffDiagonalLoss()
+
 
         self.use_wandb = use_wandb and WANDB_AVAILABLE
         if self.use_wandb:
@@ -88,20 +95,66 @@ class Trainer:
 
         self.run_timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
 
+    def _prepare_input(self, X: torch.Tensor) -> torch.Tensor:
+        """Handle multi-feature input for different model architectures.
+
+        If the input is 4D (batch, window, n_assets, n_features) and the model
+        does NOT natively support multi-feature input (i.e. lacks `n_features`
+        attribute — Transformer, SimpleNN), slice to use only feature 0
+        (mid_price log returns).
+
+        GraphTransformer has `n_features` and accepts 4D input directly.
+        """
+        if X.dim() == 4:
+            if hasattr(self.model, 'n_features'):
+                # GraphTransformer: pass 4D input directly
+                return X
+            else:
+                # Transformer / SimpleNN: use only price returns (feature 0)
+                return X[..., 0]
+        return X
+
     def train_epoch(self) -> float:
         self.model.train()
         total_loss = 0.0
         n_batches = 0
-
-        for X, Y in tqdm(self.train_loader):
+        pbar = tqdm(self.train_loader, desc="Training")
+        for X, Y in pbar:
             X, Y = X.to(self.device), Y.to(self.device)
+            X_prepared = self._prepare_input(X)
             self.optimizer.zero_grad()
-            pred = self.model(X)
+            pred = self.model(X_prepared)
             loss = self.criterion(pred, Y)
+            if torch.isnan(loss):
+                logger.error("NaN loss detected! Saving debug state...")
+                save_dir = self.checkpoint_dir if self.checkpoint_dir else Path(".")
+                save_path = save_dir / f"nan_debug_state_{self.run_timestamp}.pt"
+                debug_state = {
+                    "X_raw": X.cpu(),                      
+                    "X_prepared": X_prepared.cpu(),        
+                    "Y": Y.cpu(),                         
+                    "pred": pred.detach().cpu(),           
+                    "model_state_dict": self.model.state_dict(),
+                    "optimizer_state_dict": self.optimizer.state_dict(),
+                }
+                torch.save(debug_state, save_path)
+                logger.error(f"Debug state successfully saved to: {save_path}")
+                raise ValueError(f"Training aborted due to NaN loss. Debug state saved at {save_path}")
             loss.backward()
             self.optimizer.step()
             total_loss += loss.item()
             n_batches += 1
+            avg_loss = total_loss / n_batches
+            with torch.no_grad():
+                full_rmse = torch.sqrt(torch.mean((pred - Y) ** 2)).item()
+                off_diag_rmse = torch.sqrt(
+                    torch.mean((pred[:, self.off_diag_mask] - Y[:, self.off_diag_mask]) ** 2)
+                ).item()
+            pbar.set_postfix(
+                avg_loss=f"{avg_loss:.4f}", 
+                full_rmse=f"{full_rmse:.4f}", 
+                off_diag_rmse=f"{off_diag_rmse:.4f}"
+            )
 
         return total_loss / n_batches
 
@@ -114,6 +167,7 @@ class Trainer:
 
         for X, Y in self.test_loader:
             X, Y = X.to(self.device), Y.to(self.device)
+            X = self._prepare_input(X)
             pred = self.model(X)
             loss = self.criterion(pred, Y)
             total_loss += loss.item()
@@ -133,7 +187,7 @@ class Trainer:
     def train(self, epochs: Optional[int] = None, early_stopping: bool = False) -> Dict[str, Any]:
         epochs = epochs or self.config.get("epochs", 50)
         patience = self.config.get("patience", 1000)
-        min_delta = self.config.get("min_delta", 1e-4)
+        # min_delta = self.config.get("min_delta", 1e-4)
 
         logger.info(f"Starting training for {epochs} epochs...")
 
@@ -153,7 +207,7 @@ class Trainer:
                 {"epoch": self.epoch, "train_loss": train_loss, **eval_metrics}
             )
 
-            if eval_metrics["test_loss"] < self.best_loss - min_delta:
+            if eval_metrics["test_loss"] < self.best_loss:
                 self.best_loss = eval_metrics["test_loss"]
                 self.patience_counter = 0
                 if self.checkpoint_dir:
@@ -219,7 +273,11 @@ def compare_with_baseline(
     with torch.no_grad():
         for X, Y in test_loader:
             X, Y = X.to(device), Y.to(device)
-            all_model_preds.append(model(X))
+            # Handle multi-feature input for models that expect 3D
+            X_model = X
+            if X.dim() == 4 and not hasattr(model, 'n_features'):
+                X_model = X[..., 0]
+            all_model_preds.append(model(X_model))
             all_baseline_preds.append(baseline.predict(X))
             all_targets.append(Y)
 

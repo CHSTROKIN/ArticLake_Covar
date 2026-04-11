@@ -1,6 +1,6 @@
 """Models module for ArticLake project."""
 
-from .base import BaseModel, CholeskyDecoder, EWMABaseline
+from .base import BaseModel, PSDDecoder, EWMABaseline
 from .simple_nn import SimpleNN
 from .transformer import TimeSeriesTransformer
 from .graph_transformer import GraphTransformer
@@ -9,7 +9,7 @@ from .neural_cov_cleaner import NeuralCovarianceCleaner, NeuralCovPredictor
 
 __all__ = [
     "BaseModel",
-    "CholeskyDecoder",
+    "PSDDecoder",
     "EWMABaseline",
     "DCCGARCHBaseline",
     "SimpleNN",

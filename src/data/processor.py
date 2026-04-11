@@ -678,11 +678,15 @@ class DataProcessor:
             - For 'drop': rows with any NaN are removed
         """
         # Select relevant columns
-        data = price_df[asset_cols].copy()
-
-        # Convert to numeric
-        for col in asset_cols:
-            data[col] = pd.to_numeric(data[col], errors="coerce")
+        if isinstance(price_df.columns, pd.MultiIndex):
+            # Select all features for the specified assets
+            data = price_df.loc[:, (slice(None), asset_cols)].copy()
+            for col in data.columns:
+                data[col] = pd.to_numeric(data[col], errors="coerce")
+        else:
+            data = price_df[asset_cols].copy()
+            for col in asset_cols:
+                data[col] = pd.to_numeric(data[col], errors="coerce")
 
         # Fill prices for input features
         if self.fill_method == "ffill":
@@ -752,8 +756,19 @@ class DataProcessor:
             - NaN values in input result in NaN returns, then filled with 0
             - Assumes prices are positive (log of negative or zero is undefined)
         """
-        returns = np.log(price_df / price_df.shift(1)).fillna(0)
-        return returns
+        if isinstance(price_df.columns, pd.MultiIndex):
+            returns = pd.DataFrame(index=price_df.index, columns=price_df.columns)
+            features = price_df.columns.levels[0]
+            if "mid_price" in features:
+                returns["mid_price"] = np.log(price_df["mid_price"] / price_df["mid_price"].shift(1)).fillna(0)
+            if "bestBidSize" in features:
+                returns["bestBidSize"] = np.log(price_df["bestBidSize"].fillna(0) + 1)
+            if "bestOfferSize" in features:
+                returns["bestOfferSize"] = np.log(price_df["bestOfferSize"].fillna(0) + 1)
+            return returns
+        else:
+            returns = np.log(price_df / price_df.shift(1)).fillna(0)
+            return returns
 
     def create_samples(
         self, filled_prices: pd.DataFrame, raw_tick_df: pd.DataFrame, asset_cols: List[str]
@@ -851,7 +866,24 @@ class DataProcessor:
 
         for t in range(self.window_size, total_sampled, self.stride):
             # Input: past window of returns
-            x_window = clean_returns.iloc[t - self.window_size : t].values
+            if isinstance(clean_returns.columns, pd.MultiIndex):
+                # values is (window, n_features * n_assets)
+                # Reshape and transpose to (window, n_assets, n_features)
+                n_features = len(clean_returns.columns.levels[0])
+                n_assets = len(asset_cols)
+                x_val = clean_returns.iloc[t - self.window_size : t].values
+                x_window = x_val.reshape(self.window_size, n_features, n_assets).transpose(0, 2, 1)
+
+                # Global constant scaling to bring all features into O(0.1-1.0):
+                # Feature 0 (mid_price log returns): O(1e-5) * 10000 → O(0.1-1.0) bps
+                # Features 1+ (log(bidSize+1), log(offerSize+1)): O(5-15) / 10 → O(0.5-1.5)
+                # Using fixed constants preserves absolute volatility information
+                # across windows while preventing gradient domination by large features.
+                x_window[:, :, 0] = x_window[:, :, 0] * 10000.0
+                for f_idx in range(1, n_features):
+                    x_window[:, :, f_idx] = x_window[:, :, f_idx] / 10.0
+            else:
+                x_window = clean_returns.iloc[t - self.window_size : t].values
 
             # Target: HY correlation for next window (using raw prices with NaN)
             if t + self.window_size - 1 >= total_sampled:

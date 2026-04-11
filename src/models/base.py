@@ -138,6 +138,63 @@ class CholeskyDecoder(nn.Module):
         return corr
 
 
+class PSDDecoder(nn.Module):
+    """Decoder that produces valid correlation matrices using Positive Semi-Definite low-rank factorization.
+    """
+    def __init__(self, n_assets: int, hidden_dim: int, rank: int = 4):
+        """Initialize PSD decoder.
+        
+        Args:
+            n_assets: Number of assets
+            hidden_dim: Output dimension of node embeddings
+            rank: Rank of factor loading matrix
+        """
+        super().__init__()
+        self.n_assets = n_assets
+        self.rank = rank
+        
+        # Predict factor loadings
+        self.W_proj = nn.Linear(hidden_dim, rank)
+        # Initialize W_proj with Xavier normal to break symmetry and prevent vanishing gradients
+        nn.init.xavier_normal_(self.W_proj.weight, gain=1.0)
+        
+        # Predict idiosyncratic risk (diagonal elements) to ensure strictly positive variance
+        self.sigma_sq_proj = nn.Linear(hidden_dim, 1)
+        # Initialize idiosyncratic risk bias negatively so softplus output starts smaller
+        nn.init.constant_(self.sigma_sq_proj.bias, -2.0)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """Generate correlation matrix from node embeddings.
+        
+        Args:
+            x: Node embeddings (batch, n_assets, hidden_dim)
+            
+        Returns:
+            Correlation matrix (batch, n_assets, n_assets)
+        """
+        batch_size = x.shape[0]
+        
+        # W -> [batch, n_assets, rank]
+        W = self.W_proj(x)
+        
+        # sigma_sq -> [batch, n_assets] (Using softplus to ensure strictly positive diagonal added value)
+        import torch.nn.functional as F
+        sigma_sq = F.softplus(self.sigma_sq_proj(x).squeeze(-1)) + 1e-6
+        
+        # Sigma = W * W^T + diag(sigma_sq)
+        cov = torch.bmm(W, W.transpose(1, 2))
+        
+        # Add sigma_sq to diagonal
+        diag_indices = torch.arange(self.n_assets, device=x.device)
+        cov[:, diag_indices, diag_indices] = cov[:, diag_indices, diag_indices] + sigma_sq
+        
+        # Convert to correlation matrix
+        std = torch.sqrt(torch.diagonal(cov, dim1=1, dim2=2)).unsqueeze(2)
+        corr = cov / (torch.bmm(std, std.transpose(1, 2)) + 1e-6)
+        
+        return corr
+
+
 class EWMABaseline:
     """Exponentially Weighted Moving Average baseline (non-DL).
 
@@ -168,6 +225,10 @@ class EWMABaseline:
             x_np = x.cpu().numpy()
         else:
             x_np = x.numpy()
+            
+        # Extract price return feature if there are multiple features
+        if len(x_np.shape) == 4:
+            x_np = x_np[..., 0]
 
         preds = []
         for i in range(x_np.shape[0]):

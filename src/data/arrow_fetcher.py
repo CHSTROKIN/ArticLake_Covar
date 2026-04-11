@@ -562,10 +562,10 @@ class ArrowDataFetcher:
         pivot_df = valid_data.pivot_table(
             index="time",
             columns="asset_name",
-            values="mid_price",
+            values=["mid_price", "bestBidSize", "bestOfferSize"],
             aggfunc="last"
         )
-        
+
         if pivot_df.empty:
             return pd.DataFrame(), pd.DataFrame()
 
@@ -573,11 +573,16 @@ class ArrowDataFetcher:
         price_df = pivot_df.resample(self.bar_size).last()
 
         # Ensure schema alignment, dropping periods where no asset had data
-        price_df = price_df.reindex(columns=self._discovered_assets)
+        # We need to reindex across all features
+        features = ["mid_price", "bestBidSize", "bestOfferSize"]
+        # Make a MultiIndex of (features, assets)
+        mi = pd.MultiIndex.from_product([features, self._discovered_assets])
+        price_df = price_df.reindex(columns=mi)
         price_df.dropna(how="all", inplace=True)
 
         # Align tick data to the schema for downstream exact estimation
-        tick_df = pivot_df.reindex(columns=self._discovered_assets)
+        # tick_df only uses mid_price for Hayashi-Yoshida
+        tick_df = pivot_df["mid_price"].reindex(columns=self._discovered_assets)
 
         return price_df, tick_df
 
@@ -718,8 +723,6 @@ class ArrowDataFetcher:
             # Combine current batch with the carry-over from the previous batch
             if not remainder.empty:
                 df = pd.concat([remainder, df], ignore_index=True)
-
-            df["time"] = pd.to_datetime(df["time"])
 
             max_time = df["time"].max()
             chunk_to_process = df[df["time"] < max_time].copy()

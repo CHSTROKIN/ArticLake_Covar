@@ -192,3 +192,82 @@ class FrobeniusCovarianceLoss(nn.Module):
             Scalar loss value
         """
         return F.mse_loss(pred_cov, true_cov)
+
+
+
+class OffDiagonalLoss(torch.nn.Module):
+    def __init__(self, penalty_weight=10.0):
+        super().__init__()
+        self.penalty_weight = penalty_weight
+
+    def forward(self, pred, target):
+        n_assets = pred.shape[-1]
+        off_diag_mask = ~torch.eye(n_assets, dtype=torch.bool, device=pred.device)
+        
+        pred_off_diag = pred[:, off_diag_mask]
+        target_off_diag = target[:, off_diag_mask]
+        
+        loss = self.penalty_weight * F.mse_loss(pred_off_diag, target_off_diag)
+        
+        return loss
+
+
+class FisherZHuberLoss(nn.Module):
+    def __init__(self, delta=1.0, penalty_weight=10.0):
+        super().__init__()
+        self.delta = delta
+        self.penalty_weight = penalty_weight
+
+    def forward(self, pred, target):
+        n_assets = pred.shape[-1]
+        off_diag_mask = ~torch.eye(n_assets, dtype=torch.bool, device=pred.device)
+        
+        pred_off_diag = pred[:, off_diag_mask]
+        target_off_diag = target[:, off_diag_mask]
+        
+        # Clamp to prevent inf/nan from arctanh (e.g. at -1.0 or 1.0)
+        pred_clamped = torch.clamp(pred_off_diag, min=-0.99, max=0.99)
+        target_clamped = torch.clamp(target_off_diag, min=-0.99, max=0.99)
+        
+        # Fisher Z transformation
+        pred_z = torch.arctanh(pred_clamped)
+        target_z = torch.arctanh(target_clamped)
+        
+        loss = self.penalty_weight * F.huber_loss(pred_z, target_z, delta=self.delta)
+        
+        return loss
+
+
+class SteinLoss(nn.Module):
+    def __init__(self, eps=1e-4):
+        super().__init__()
+        self.eps = eps
+
+    def forward(self, pred, target):
+        """
+        Stein's loss (Log-Det Divergence):
+        L = tr(Sigma^{-1} \hat{Sigma}) - logdet(\hat{Sigma}) + logdet(Sigma) - N
+        """
+        batch_size, n_assets, _ = pred.shape
+        device = pred.device
+        
+        # Add epsilon to diagonal for numerical stability
+        eye = torch.eye(n_assets, dtype=pred.dtype, device=device).expand(batch_size, -1, -1)
+        pred_reg = pred + self.eps * eye
+        target_reg = target + self.eps * eye
+        
+        # Inverse of target
+        target_inv = torch.inverse(target_reg)
+        
+        # Matrix multiplication target^{-1} \hat{Sigma}
+        # tr(A @ B) = sum(A * B.T) in an element-wise fashion
+        trace_term = torch.sum(target_inv * pred_reg.transpose(-1, -2), dim=(-1, -2))
+        
+        # Log Determinant
+        _, logdet_pred = torch.linalg.slogdet(pred_reg)
+        _, logdet_target = torch.linalg.slogdet(target_reg)
+        
+        loss_batch = trace_term - logdet_pred + logdet_target - n_assets
+        loss = torch.mean(loss_batch)
+        
+        return loss

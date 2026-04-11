@@ -2,23 +2,21 @@
 
 import torch
 import torch.nn as nn
+import math 
+import torch_geometric.nn as pyg_nn
 
-from .base import BaseModel, CholeskyDecoder
+from .base import BaseModel, PSDDecoder
 
 
 class GraphTransformer(BaseModel):
     """Graph-aware Transformer that encodes metal-tenor structure.
 
     Architecture:
-        - LSTM time encoder per asset
+        - LSTM time encoder per asset (now multi-feature compatible)
         - Learnable metal and tenor embeddings
-        - Graph attention layer with structure-aware masking
-        - Cholesky decoder
-
-    The model explicitly encodes the prior that:
-        - Same metal, different tenors -> high correlation
-        - Same tenor, different metals -> medium correlation
-        - Different metal and tenor -> lower correlation
+        - Lag-Aware Lead-Lag Alignment
+        - Graph-Aware Aggregation layer with structure-aware masking
+        - PSD Decoder for robust correlation formulation
     """
 
     def __init__(
@@ -26,8 +24,11 @@ class GraphTransformer(BaseModel):
         n_metals: int,
         n_tenors: int,
         window_size: int,
-        d_model: int = 32,
+        d_model: int = 128,
         n_head: int = 4,
+        rank: int = 4,
+        l_max: int = 12,
+        n_features: int = 3,
         device: str = "cuda",
     ):
         """Initialize Graph Transformer model.
@@ -37,7 +38,10 @@ class GraphTransformer(BaseModel):
             n_tenors: Number of tenors per metal
             window_size: Input window size
             d_model: Model dimension
-            n_head: Number of attention heads
+            n_head: Number of attention heads (unused in lag attention but preserved for compat)
+            rank: Rank of factor loading matrix for PSD decoder
+            l_max: Maximum lag frames for lead-lag alignment
+            n_features: Number of features per asset
             device: Device for computation
         """
         self.n_metals = n_metals
@@ -45,28 +49,40 @@ class GraphTransformer(BaseModel):
         self.n_assets = n_metals * n_tenors
         self.d_model = d_model
         self.n_head = n_head
+        self.rank = rank
+        self.l_max = l_max
+        self.n_features = n_features
 
         super().__init__(self.n_assets, window_size, device)
 
     def _init_decoder(self):
         """Initialize encoder components and decoder."""
         # LSTM for time encoding per asset
-        self.time_encoder = nn.LSTM(input_size=1, hidden_size=self.d_model, batch_first=True)
+        self.time_encoder = nn.LSTM(input_size=self.n_features, hidden_size=self.d_model, batch_first=True)
 
         # Learnable embeddings for metal and tenor
         self.metal_emb = nn.Embedding(self.n_metals, self.d_model)
         self.tenor_emb = nn.Embedding(self.n_tenors, self.d_model)
 
-        # Graph attention layer
-        self.graph_attention = nn.MultiheadAttention(
-            embed_dim=self.d_model, num_heads=self.n_head, batch_first=True
-        )
-
         # Build adjacency mask for graph attention and make it a trainable parameter
         self.adj_mask = nn.Parameter(self._build_adjacency_mask())
+        
+        # Non-linear MLP for aggregation
+        self.agg_mlp = nn.Sequential(
+            nn.Linear(self.d_model, self.d_model),
+            nn.ReLU(),
+            nn.Linear(self.d_model, self.d_model)
+        )
 
-        # Decoder: processes all node features concatenated
-        self.decoder = CholeskyDecoder(self.n_assets, self.d_model * self.n_assets)
+        self.gat = pyg_nn.GATConv(
+            in_channels=self.d_model, 
+            out_channels=self.d_model, 
+            heads=self.n_head, 
+            concat=False 
+        )
+
+        # Decoder: processes node embeddings to yield valid correlation matrix
+        self.decoder = PSDDecoder(self.n_assets, self.d_model, self.rank)
 
     def _build_adjacency_mask(self) -> torch.Tensor:
         """Build adjacency-based attention mask.
@@ -86,13 +102,13 @@ class GraphTransformer(BaseModel):
                 m_j, t_j = j // self.n_tenors, j % self.n_tenors
 
                 if m_i == m_j and t_i == t_j:
-                    mask[i, j] = 1.0  # Self
+                    mask[i, j] = 0.5 # Self
                 elif m_i == m_j:
                     mask[i, j] = 0.0  # Same metal, different tenor (strong)
                 elif t_i == t_j:
-                    mask[i, j] = -1.0  # Same tenor, different metal (medium)
+                    mask[i, j] = -0.5  # Same tenor, different metal (medium)
                 else:
-                    mask[i, j] = -5.0  # Different metal and tenor (weak)
+                    mask[i, j] = -1 # Different metal and tenor (weak)
 
         return mask
 
@@ -100,19 +116,21 @@ class GraphTransformer(BaseModel):
         """Encode input with graph-aware transformer.
 
         Args:
-            x: Input tensor (batch, window, n_assets)
+            x: Input tensor (batch, window, n_assets) or (batch, window, n_assets, n_features)
 
         Returns:
-            Encoded representation (batch, n_assets * d_model)
+            Encoded representation (batch, n_assets, d_model)
         """
-        b, t, n = x.shape
+            
+        b, t_win, n, f = x.shape
 
         # Encode each asset time series with LSTM
-        # Reshape: (batch, window, n_assets) -> (batch * n_assets, window, 1)
-        x_reshaped = x.permute(0, 2, 1).reshape(b * n, t, 1)
+        # Reshape: (batch, window, n_assets, features) -> (batch * n_assets, window, features)
+        x_reshaped = x.permute(0, 2, 1, 3).reshape(b * n, t_win, f)
 
-        _, (h_n, _) = self.time_encoder(x_reshaped)
-        node_features = h_n.squeeze(0).reshape(b, n, self.d_model)
+        # H_all shape [B*N, L, D]
+        H_all, _ = self.time_encoder(x_reshaped)
+        H = H_all.reshape(b, n, t_win, self.d_model)
 
         # Add metal and tenor embeddings
         metal_ids = torch.arange(n, device=x.device) // self.n_tenors
@@ -120,21 +138,39 @@ class GraphTransformer(BaseModel):
 
         m_emb = self.metal_emb(metal_ids)
         t_emb = self.tenor_emb(tenor_ids)
+        node_emb = m_emb + t_emb # [N, D]
 
-        node_features = node_features + m_emb + t_emb
+        # Add to H: [B, N, L, D] + [1, N, 1, D]
+        H = H + node_emb.unsqueeze(0).unsqueeze(2)
 
-        # Apply graph attention
-        nodes_out, _ = self.graph_attention(
-            node_features,
-            node_features,
-            node_features,
-            attn_mask=self.adj_mask[:n, :n] if n != self.n_assets else self.adj_mask,
-        )
+        # Lag-Aware Alignment
+        actual_l_max = min(self.l_max, t_win)
+        Q = H[:, :, -1:, :] # [b, n, 1, D]
+        K = H[:, :, -actual_l_max:, :] # [b, n, l_max, D]
 
-        # Flatten for decoder
-        nodes_flat = nodes_out.reshape(b, -1)
+        # Lead-Lag Attention score between Q_i and K_j
+        Q_sq = Q.squeeze(2) # [b, n, d_model]
+        
+        # A_{i, j, \tau} = Q_i \cdot K_{j, \tau}
+        A = torch.einsum('b i d, b j l d -> b i j l', Q_sq, K) / math.sqrt(self.d_model)
+        
+        # Softmax over l_max to find best lag alignment
+        W = torch.softmax(A, dim=-1) # [b, n, n, actual_l_max]
+        
+        # Aligned Features: sum_tau W_{i, j, \tau} K_{j, \tau}
+        Aligned = torch.einsum('b i j l, b j l d -> b i j d', W, K)
 
-        return nodes_flat
+        # Non-linear projection
+        Aligned_proj = self.agg_mlp(Aligned)
+
+        # Graph-Aware Aggregation 
+        mask = self.adj_mask[:n, :n] if n != self.n_assets else self.adj_mask
+        adj_weights = torch.softmax(mask, dim=-1) # [N, N]
+        
+        # Node embeddings
+        node_embeds = torch.einsum('i j, b i j d -> b i d', adj_weights, Aligned_proj)
+
+        return node_embeds
 
     def __repr__(self) -> str:
         return (
@@ -143,5 +179,6 @@ class GraphTransformer(BaseModel):
             f"n_tenors={self.n_tenors}, "
             f"window_size={self.window_size}, "
             f"d_model={self.d_model}, "
-            f"n_head={self.n_head})"
+            f"rank={self.rank}, "
+            f"l_max={self.l_max})"
         )

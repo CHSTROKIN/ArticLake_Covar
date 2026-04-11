@@ -27,6 +27,7 @@ from src.models import (
     DCCGARCHBaseline,
 )
 from src.training import Trainer, compare_with_baseline
+from src.training.losses import OffDiagonalLoss, FisherZHuberLoss, SteinLoss
 from src.visualization import CorrelationPlotter
 from config.settings import (
     DataFetcherConfig,
@@ -142,6 +143,13 @@ def main(args):
 
     # Model
     n_assets = len(available_assets)
+    
+    # Peek at the data to determine the number of features dynamically
+    try:
+        first_batch_x, _ = next(iter(train_loader))
+        n_features = first_batch_x.shape[-1] if first_batch_x.dim() == 4 else 1
+    except StopIteration:
+        n_features = 1
 
     if args.model == "SimpleNN":
         model = SimpleNN(
@@ -177,6 +185,7 @@ def main(args):
             window_size=args.window_size,
             d_model=32,
             n_head=4,
+            n_features=n_features,
             device=device,
         )
     else:
@@ -193,6 +202,14 @@ def main(args):
         "patience": args.patience,
     }
 
+    # Criterion
+    if args.loss == "FisherZHuber":
+        criterion = FisherZHuberLoss(delta=args.loss_delta)
+    elif args.loss == "Stein":
+        criterion = SteinLoss(eps=args.loss_eps)
+    else:
+        criterion = OffDiagonalLoss()
+
     # Trainer
     trainer = Trainer(
         model=model,
@@ -202,6 +219,7 @@ def main(args):
         use_wandb=args.wandb,
         device=device,
         checkpoint_dir=Path(args.checkpoint_dir) if args.checkpoint_dir else None,
+        criterion=criterion,
     )
 
     # Train
@@ -260,7 +278,11 @@ def main(args):
         if X_test_sample is not None:
             model.eval()
             with torch.no_grad():
-                pred = model(torch.tensor(X_test_sample[:1], dtype=torch.float32).to(device))
+                x_input = torch.tensor(X_test_sample[:1], dtype=torch.float32).to(device)
+                # Handle multi-feature input for models that expect 3D
+                if x_input.dim() == 4 and not hasattr(model, 'n_features'):
+                    x_input = x_input[..., 0]
+                pred = model(x_input)
                 true_corr = Y_test_sample[0]
                 pred_corr = pred.cpu().numpy()[0]
 
@@ -371,6 +393,11 @@ if __name__ == "__main__":
     parser.add_argument("--weight_decay", type=float, default=0.0)
     parser.add_argument("--patience", type=int, default=10)
     parser.add_argument("--seed", type=int, default=DEFAULT_SEED)
+
+    # Loss args
+    parser.add_argument("--loss", type=str, default="FisherZHuber", choices=["OffDiagonal", "FisherZHuber", "Stein"])
+    parser.add_argument("--loss_eps", type=float, default=1e-4, help="Epsilon for Stein loss regularization")
+    parser.add_argument("--loss_delta", type=float, default=1.0, help="Delta for Huber loss in FisherZHuber")
 
     # Options
     parser.add_argument("--wandb", action="store_true", default=True)

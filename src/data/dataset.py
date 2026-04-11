@@ -592,7 +592,7 @@ class StreamingCorrelationDataset(IterableDataset):
                     )
 
                 for x, y in zip(X_chunk, Y_chunk):
-                    assert x.shape == (self.processor.window_size, len(self.available_assets))
+                    assert x.shape[:2] == (self.processor.window_size, len(self.available_assets))
                     yield torch.tensor(x, dtype=torch.float32), torch.tensor(y, dtype=torch.float32)
 
             # Keep the tail of the window to bridge the next chunk

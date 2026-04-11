@@ -252,28 +252,23 @@ def generate_paired_heatmaps(hy_matrices, cov_matrices, timestamps,
         ax1.set_yticks(np.arange(num_assets) + 0.5)
         ax1.set_yticklabels(asset_names, rotation=0, fontsize=tick_fontsize)
         
-        # Bottom subplot: Model predicted covariance matrix (prediction)
+        # Bottom subplot: Model predicted correlation matrix (prediction)
         ax2 = axes[1]
-        
-        # Calculate color range for covariance matrix
-        cov_vmin = np.min(cov_matrix)
-        cov_vmax = np.max(cov_matrix)
-        cov_center = (cov_vmin + cov_vmax) / 2
         
         sns.heatmap(
             cov_matrix,
             annot=show_annot,
             fmt=".2f",
             cmap='coolwarm',
-            vmin=cov_vmin,
-            vmax=cov_vmax,
-            center=cov_center,
+            vmin=-1,
+            vmax=1,
+            center=0,
             square=True,
-            cbar_kws={'label': 'Covariance', 'shrink': 0.8, 'location': 'right'},
+            cbar_kws={'label': 'Correlation', 'shrink': 0.8, 'location': 'right'},
             ax=ax2
         )
         
-        ax2.set_title(f"Model Predicted Covariance Matrix\nTime: {time_str}", 
+        ax2.set_title(f"Model Predicted Correlation Matrix\nTime: {time_str}", 
                      fontsize=title_fontsize, fontweight='bold')
         
         ax2.set_xticks(np.arange(num_assets) + 0.5)
@@ -316,8 +311,8 @@ def plot_error_metrics(metrics, out_dir, args):
 
     if args.plot_errors:
         fig_err, axes_err = plt.subplots(2, 1, figsize=(12, 10))
-        colors_err = {"model": "blue", "ewma": "orange", "dcc_garch": "purple"}
-        for strat in ["model", "ewma", "dcc_garch"]:
+        colors_err = {"model": "blue", "ewma": "orange"}
+        for strat in ["model", "ewma"]:
             axes_err[0].plot(metrics[strat]["frob_err"], label=strat, color=colors_err[strat], alpha=0.8)
             axes_err[1].plot(metrics[strat]["rmse_err"], label=strat, color=colors_err[strat], alpha=0.8)
 
@@ -352,7 +347,6 @@ def plot_returns_and_variance(metrics, out_dir, args, n_test_samples):
         "ground_truth": "green",
         "model": "blue",
         "ewma": "orange",
-        "dcc_garch": "purple",
         "equal_weight": "red",
     }
 
@@ -433,7 +427,6 @@ def plot_extra_analytics(metrics, out_dir, args, n_test_samples):
         "ground_truth": "green",
         "model": "blue",
         "ewma": "orange",
-        "dcc_garch": "purple",
         "equal_weight": "red",
     }
 
@@ -500,11 +493,11 @@ def prepare_and_plot_paired_heatmaps(metrics, out_dir, args, n_test_samples, ava
     if args.plot_paired_heatmaps and n_test_samples > 0:
         logger.info("Preparing data for paired heatmaps...")
         
-        predicted_covs = metrics["model"]["predicted_covs"]
+        predicted_corrs = metrics["model"]["predicted_corrs"]
         hy_matrices = []
         timestamps = []
         
-        for sample_idx in range(min(n_test_samples, len(predicted_covs))):
+        for sample_idx in range(min(n_test_samples, len(predicted_corrs))):
             start_idx = sample_idx * args.stride
             end_idx = start_idx + args.window_size
             
@@ -523,25 +516,25 @@ def prepare_and_plot_paired_heatmaps(metrics, out_dir, args, n_test_samples, ava
                     except Exception as e:
                         logger.warning(f"Failed to compute HY correlation for sample {sample_idx}: {e}")
         
-        min_count = min(len(hy_matrices), len(predicted_covs))
+        min_count = min(len(hy_matrices), len(predicted_corrs))
         if min_count > 0:
             hy_matrices = hy_matrices[:min_count]
-            predicted_covs = predicted_covs[:min_count]
+            predicted_corrs = predicted_corrs[:min_count]
             timestamps = timestamps[:min_count]
             
-            logger.info(f"Prepared {min_count} time-aligned HY and covariance matrices for paired heatmaps")
+            logger.info(f"Prepared {min_count} time-aligned HY and correlation matrices for paired heatmaps")
             
             paired_heatmap_dir = out_dir / "paired_heatmaps"
             generate_paired_heatmaps(
                 hy_matrices=hy_matrices,
-                cov_matrices=predicted_covs,
+                cov_matrices=predicted_corrs,
                 timestamps=timestamps,
                 asset_names=available_assets,
                 output_dir=str(paired_heatmap_dir),
                 args=args
             )
         else:
-            logger.warning("No time-aligned HY and covariance matrices available for paired heatmaps")
+            logger.warning("No time-aligned HY and correlation matrices available for paired heatmaps")
 
 
 def main(args):
@@ -588,6 +581,17 @@ def main(args):
         cache_enabled=False,
     )
 
+    # Load existing model weights first to infer dimensions
+    if not args.checkpoint_path or not Path(args.checkpoint_path).exists():
+        raise FileNotFoundError(
+            f"Checkpoint path '{args.checkpoint_path}' does not exist or was not provided. "
+            "A pretrained model is required to run backtests."
+        )
+
+    logger.info(f"Loading {args.model} weights from {args.checkpoint_path}...")
+    checkpoint = torch.load(args.checkpoint_path, map_location=device)
+    state_dict = checkpoint["model_state_dict"] if "model_state_dict" in checkpoint else checkpoint
+
     # Define Model
     n_metals = args.n_metals
     n_tenors = args.n_tenors
@@ -596,12 +600,18 @@ def main(args):
         n_tenors = 1
 
     if args.model == "GraphTransformer":
+        # Infer n_features from checkpoint to ensure compatibility
+        n_features = 3
+        if "time_encoder.weight_ih_l0" in state_dict:
+            n_features = state_dict["time_encoder.weight_ih_l0"].shape[1]
+
         model = GraphTransformer(
             n_metals=n_metals,
             n_tenors=n_tenors,
             window_size=args.window_size,
             d_model=32,
             n_head=4,
+            n_features=n_features,
             device=device,
         )
     elif args.model == "Transformer":
@@ -621,19 +631,8 @@ def main(args):
             device=device,
         )
 
-    # Load existing model weights
-    if not args.checkpoint_path or not Path(args.checkpoint_path).exists():
-        raise FileNotFoundError(
-            f"Checkpoint path '{args.checkpoint_path}' does not exist or was not provided. "
-            "A pretrained model is required to run backtests."
-        )
-
-    logger.info(f"Loading {args.model} weights from {args.checkpoint_path}...")
-    checkpoint = torch.load(args.checkpoint_path, map_location=device)
-    if "model_state_dict" in checkpoint:
-        model.load_state_dict(checkpoint["model_state_dict"])
-    else:
-        model.load_state_dict(checkpoint)
+    # Now load state dict into initialized model
+    model.load_state_dict(state_dict)
     model.to(device)
     logger.info("Model weights loaded successfully.")
 
@@ -647,8 +646,8 @@ def main(args):
     for batch_x, _ in train_loader:
         train_returns.append(batch_x.numpy())
     if train_returns:
-        train_returns_np = np.concatenate(train_returns, axis=0).reshape(-1, n_assets)
-        dcc_baseline.fit(train_returns_np)
+        # train_returns_np = np.concatenate(train_returns, axis=0).reshape(-1, n_assets)
+        # dcc_baseline.fit(train_returns_np)
         logger.info(f"DCC-GARCH baseline fitted: {dcc_baseline}")
     else:
         logger.warning("No training returns available. DCC-GARCH will use default parameters.")
@@ -686,6 +685,7 @@ def main(args):
             "frob_err": [],
             "rmse_err": [],
             "predicted_covs": [],
+            "predicted_corrs": [],
         },
         "ewma": {
             "vars": [],
@@ -694,15 +694,16 @@ def main(args):
             "frob_err": [],
             "rmse_err": [],
             "predicted_covs": [],
+            "predicted_corrs": [],
         },
-        "dcc_garch": {
-            "vars": [],
-            "rets": [],
-            "weights": [],
-            "frob_err": [],
-            "rmse_err": [],
-            "predicted_covs": [],
-        },
+        # "dcc_garch": {
+        #     "vars": [],
+        #     "rets": [],
+        #     "weights": [],
+        #     "frob_err": [],
+        #     "rmse_err": [],
+        #     "predicted_covs": [],
+        # },
         "equal_weight": {"vars": [], "rets": [], "weights": []},
     }
     true_covs_history = []
@@ -722,13 +723,14 @@ def main(args):
     # Iterate over test samples using DataLoader
     sample_idx = 0
     for batch_x, batch_y in test_loader:
-        # batch_x: (1, window_size, n_assets)
+        # batch_x: (1, window_size, n_assets) or (1, window_size, n_assets, n_features)
         # batch_y: (1, n_assets, n_assets) target correlation
-        x_window = batch_x[0].numpy()  # (window_size, n_assets)
+        x_window = batch_x[0].numpy()  # (window_size, n_assets) or (window_size, n_assets, n_features)
         true_corr = batch_y[0].numpy()  # (n_assets, n_assets)
 
-        # 1. Historical volatility from input window
-        hist_vol = np.std(x_window, axis=0)
+        # 1. Historical volatility from input window (use only price returns)
+        price_returns = x_window[..., 0] if x_window.ndim == 3 else x_window
+        hist_vol = np.std(price_returns, axis=0)
         hist_vol = np.clip(hist_vol, 1e-8, None)
 
         # 2. Compute true covariance
@@ -743,51 +745,73 @@ def main(args):
                 target_raw = raw_prices_test.loc[target_start_time:target_end_time]
                 target_clean = clean_returns_test.iloc[start_idx:end_idx]
                 true_cov = HayashiYoshidaEstimator.compute_covariance(target_raw)
-                true_mean_ret = target_clean.mean().values
+                if isinstance(target_clean.columns, pd.MultiIndex):
+                    if "mid_price" in target_clean.columns.levels[0]:
+                        true_mean_ret = target_clean["mid_price"].mean().values
+                    else:
+                        true_mean_ret = target_clean.mean().values
+                else:
+                    true_mean_ret = target_clean.mean().values
             else:
                 # Fallback to constructed covariance
                 D = np.diag(hist_vol)
                 true_cov = D @ true_corr @ D
-                true_mean_ret = x_window.mean(axis=0)
+                true_mean_ret = price_returns.mean(axis=0)
         else:
             # Fallback: construct covariance from DataLoader Y and hist_vol
             D = np.diag(hist_vol)
             true_cov = D @ true_corr @ D
-            true_mean_ret = x_window.mean(axis=0)
+            true_mean_ret = price_returns.mean(axis=0)
 
         # 3. Model Predictions (Correlation)
-        x_tensor = torch.tensor(x_window[np.newaxis, :, :], dtype=torch.float32).to(device)
+        x_tensor = torch.tensor(x_window[np.newaxis, ...], dtype=torch.float32).to(device)
+        
+        # Ensure dimension compatibility
+        if args.model == "GraphTransformer" and x_tensor.dim() == 4:
+            # Slice features down to model-expected size if dataloader provided more
+            if x_tensor.shape[-1] > model.n_features:
+                x_tensor_model = x_tensor[..., :model.n_features]
+            else:
+                x_tensor_model = x_tensor
+        elif x_tensor.dim() == 4:
+            # other models (Transformer, SimpleNN) expect 3D inputs (batch, window, n_assets)
+            x_tensor_model = x_tensor[..., 0]
+        else:
+            x_tensor_model = x_tensor
+            
         with torch.no_grad():
-            pred_corr = model(x_tensor).cpu().numpy()[0]
+            pred_corr = model(x_tensor_model).cpu().numpy()[0]
 
         ewma_corr = ewma_baseline.predict(x_tensor).cpu().numpy()[0]
-        dcc_corr = dcc_baseline.predict(x_tensor).cpu().numpy()[0]
+        # dcc_corr = dcc_baseline.predict(x_tensor).cpu().numpy()[0]
 
         # 4. Construct Predicted Covariances
         D = np.diag(hist_vol)
         pred_cov = D @ pred_corr @ D
         ewma_cov = D @ ewma_corr @ D
-        dcc_cov = D @ dcc_corr @ D
+        # dcc_cov = D @ dcc_corr @ D
 
         true_covs_history.append(true_cov)
 
         metrics["model"]["frob_err"].append(get_frob_err(pred_cov, true_cov))
         metrics["model"]["rmse_err"].append(get_rmse_err(pred_cov, true_cov))
         metrics["model"]["predicted_covs"].append(pred_cov)
+        metrics["model"]["predicted_corrs"].append(pred_corr)
 
         metrics["ewma"]["frob_err"].append(get_frob_err(ewma_cov, true_cov))
         metrics["ewma"]["rmse_err"].append(get_rmse_err(ewma_cov, true_cov))
         metrics["ewma"]["predicted_covs"].append(ewma_cov)
+        metrics["ewma"]["predicted_corrs"].append(ewma_corr)
 
-        metrics["dcc_garch"]["frob_err"].append(get_frob_err(dcc_cov, true_cov))
-        metrics["dcc_garch"]["rmse_err"].append(get_rmse_err(dcc_cov, true_cov))
-        metrics["dcc_garch"]["predicted_covs"].append(dcc_cov)
+        # metrics["dcc_garch"]["frob_err"].append(-1)
+        # metrics["dcc_garch"]["rmse_err"].append(-1)
+        # metrics["dcc_garch"]["predicted_covs"].append(-1)
 
         # 5. Get Portfolio Allocations
         w_true = get_min_variance_weights(true_cov)
         w_model = get_min_variance_weights(pred_cov)
         w_ewma = get_min_variance_weights(ewma_cov)
-        w_dcc = get_min_variance_weights(dcc_cov)
+        # w_dcc = get_min_variance_weights(dcc_cov)
         w_eq = get_equal_weights(n_assets)
 
         # 6. Evaluate Realizations using true_cov and true_mean_ret
@@ -795,14 +819,14 @@ def main(args):
             "ground_truth": compute_portfolio_variance(w_true, true_cov),
             "model": compute_portfolio_variance(w_model, true_cov),
             "ewma": compute_portfolio_variance(w_ewma, true_cov),
-            "dcc_garch": compute_portfolio_variance(w_dcc, true_cov),
+            # "dcc_garch": compute_portfolio_variance(w_dcc, true_cov),
             "equal_weight": compute_portfolio_variance(w_eq, true_cov),
         }
         rets_res = {
             "ground_truth": compute_portfolio_return(w_true, true_mean_ret),
             "model": compute_portfolio_return(w_model, true_mean_ret),
             "ewma": compute_portfolio_return(w_ewma, true_mean_ret),
-            "dcc_garch": compute_portfolio_return(w_dcc, true_mean_ret),
+            # "dcc_garch": compute_portfolio_return(w_dcc, true_mean_ret),
             "equal_weight": compute_portfolio_return(w_eq, true_mean_ret),
         }
 
@@ -813,7 +837,7 @@ def main(args):
         metrics["ground_truth"]["weights"].append(w_true)
         metrics["model"]["weights"].append(w_model)
         metrics["ewma"]["weights"].append(w_ewma)
-        metrics["dcc_garch"]["weights"].append(w_dcc)
+        # metrics["dcc_garch"]["weights"].append(w_dcc)
         metrics["equal_weight"]["weights"].append(w_eq)
 
         sample_idx += 1
@@ -899,7 +923,7 @@ if __name__ == "__main__":
     parser.add_argument(
         "--checkpoint_path",
         type=str,
-        default="/rds/general/user/hq122/home/ArticLake_Covar/model_weights/GraphTransformer_20260405_010925_best_model.pt",
+        default="/rds/general/user/hq122/home/ArticLake_Covar/model_weights/GraphTransformer_20260411_114031_best_model.pt",
         help="Required path to the pre-trained model checkpoint.",
     )
     parser.add_argument("--epochs", type=int, default=10)
