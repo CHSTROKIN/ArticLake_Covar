@@ -328,7 +328,7 @@ class HayashiYoshidaEstimator:
     """
 
     @staticmethod
-    def compute_covariance(price_df: pd.DataFrame) -> np.ndarray:
+    def compute_covariance(price_df: pd.DataFrame, assets: List[str]) -> np.ndarray:
         """Compute Hayashi-Yoshida covariance matrix for asynchronous tick data.
 
         Computes the covariance matrix using the Hayashi-Yoshida estimator, which
@@ -385,36 +385,41 @@ class HayashiYoshidaEstimator:
         if not isinstance(price_df, pd.DataFrame):
             raise TypeError("Input must be a pandas DataFrame")
             
-        assets = price_df.columns
         n = len(assets)
         
+        # 如果切片为空，或者资产数不足，直接返回 0 矩阵
         if price_df.empty or n < 2:
-            raise ValueError("Input DataFrame is empty or has insufficient assets")
+            return np.zeros((n, n), dtype=np.float64)
 
         valid_series = []
         max_len = 0
         
-        # 1. Extract valid data and find maximum length for padding
+        # 1. 从长表中提取各资产的独立异步事件流，并寻找最大长度用于矩阵填充
         for col in assets:
-            series = price_df[col].dropna()
+            # 利用布尔索引直接抽出该资产的纯异步 tick 流
+            series = price_df[price_df["asset_name"] == col]["mid_price"].dropna()
+            series = series[series > 0.0]
+            
+            # 计算 returns 需要至少 2 个点
             length = len(series) - 1 if len(series) >= 2 else 0
             valid_series.append((series, length))
             if length > max_len:
                 max_len = length
                 
+        # 如果没有任何一个资产有足够的 tick 计算收益，直接返回 0 矩阵
         if max_len == 0:
             return np.zeros((n, n), dtype=np.float64)
             
-        # 2. Pre-allocate continuous numpy arrays for Numba
+        # 2. 预分配连续的 numpy 内存块供 Numba 高效计算
         starts = np.zeros((n, max_len), dtype=np.int64)
         ends = np.zeros((n, max_len), dtype=np.int64)
         returns = np.zeros((n, max_len), dtype=np.float64)
         lengths = np.zeros(n, dtype=np.int64)
         
-        # 3. Populate arrays
+        # 3. 填充 Numba 数组
         for i, (series, length) in enumerate(valid_series):
             if length > 0:
-                # Convert datetime64 to int64 for efficient Numba processing
+                # 提取底层 numpy 数组，时间戳转为 int64 以极速计算重叠区间
                 times = series.index.values.astype(np.int64) 
                 rets = np.log(series.values[1:] / series.values[:-1])
                 
@@ -423,7 +428,8 @@ class HayashiYoshidaEstimator:
                 returns[i, :length] = rets
                 lengths[i] = length
                 
-        # 4. Execute parallel JIT compiled calculation
+        # 4. 执行 Numba 并行 JIT 编译计算
+        # 注意：外部的 _compute_hy_matrix_numba 函数无需任何修改
         return _compute_hy_matrix_numba(starts, ends, returns, lengths)
 
     @staticmethod
@@ -478,12 +484,10 @@ class HayashiYoshidaEstimator:
             - Small regularization is applied to avoid division by zero
             - The transformation is: corr_ij = cov_ij / (std_i * std_j)
         """
-        if cov_mat.shape[0] != cov_mat.shape[1]:
-            raise ValueError("Covariance matrix must be square")
-            
         diag = np.diag(cov_mat)
+        
         if np.all(diag == 0):
-            raise ValueError("All diagonal elements are zero (no variance)")
+            return np.eye(len(cov_mat), dtype=np.float64)
 
         with np.errstate(divide="ignore", invalid="ignore"):
             inv_std = 1.0 / np.sqrt(diag)
@@ -492,10 +496,20 @@ class HayashiYoshidaEstimator:
         inv_std[np.isnan(inv_std)] = 0
 
         D_inv = np.diag(inv_std)
-        return D_inv @ cov_mat @ D_inv
-
+        corr = D_inv @ cov_mat @ D_inv
+        np.fill_diagonal(corr, 1.0)
+        return np.clip(corr, -0.9999, 0.9999)
+    
+    @staticmethod
+    def make_psd(cov_mat: np.ndarray, epsilon: float = 1e-8) -> np.ndarray:
+        cov_mat = (cov_mat + cov_mat.T) / 2.0
+        eigenvalues, eigenvectors = np.linalg.eigh(cov_mat)
+        eigenvalues = np.maximum(eigenvalues, epsilon)
+        psd_cov = eigenvectors @ np.diag(eigenvalues) @ eigenvectors.T
+        return psd_cov
+    
     @classmethod
-    def compute_correlation(cls, price_df: pd.DataFrame) -> np.ndarray:
+    def compute_correlation(cls, price_df: pd.DataFrame, assets: List[str]) -> np.ndarray:
         """Compute Hayashi-Yoshida correlation matrix from price data.
 
         End-to-end computation of correlation matrix using the Hayashi-Yoshida
@@ -549,11 +563,8 @@ class HayashiYoshidaEstimator:
             - Suitable for asynchronous high-frequency data
             - Returns are computed as log returns
         """
-        cov_mat = cls.compute_covariance(price_df)
-
-        # Add small regularization for numerical stability
-        cov_mat += np.eye(len(cov_mat)) * 1e-6
-
+        cov_mat = cls.compute_covariance(price_df, assets)
+        cov_mat = cls.make_psd(cov_mat)
         return cls.covariance_to_correlation(cov_mat)
     
     
@@ -677,9 +688,7 @@ class DataProcessor:
             - For 'bfill': backward fill only
             - For 'drop': rows with any NaN are removed
         """
-        # Select relevant columns
         if isinstance(price_df.columns, pd.MultiIndex):
-            # Select all features for the specified assets
             data = price_df.loc[:, (slice(None), asset_cols)].copy()
             for col in data.columns:
                 data[col] = pd.to_numeric(data[col], errors="coerce")
@@ -688,11 +697,15 @@ class DataProcessor:
             for col in asset_cols:
                 data[col] = pd.to_numeric(data[col], errors="coerce")
 
-        # Fill prices for input features
+        # 【核心终极修复】：在做任何填充之前，把所有小于等于 0 的物理脏价格全部变成 NaN！
+        # 这样它们就会被后续的 ffill/bfill 当作缺失数据，用前后相邻的正常价格覆盖掉。
+        data[data <= 0.0] = np.nan
+
+        # 此时数据中只有正数和 NaN，安全进行前后填补
         if self.fill_method == "ffill":
             filled_prices = data.ffill().bfill()
-        elif self.fill_method == "bfill":  # never use iff
-            filled_prices = data.bfill()
+            # 兜底：如果整列全是无效数据，设为 1.0，使其对数收益率为 0
+            filled_prices = filled_prices.fillna(1.0)
         else:
             filled_prices = data.dropna()
 
@@ -874,14 +887,12 @@ class DataProcessor:
                 x_val = clean_returns.iloc[t - self.window_size : t].values
                 x_window = x_val.reshape(self.window_size, n_features, n_assets).transpose(0, 2, 1)
 
-                # Global constant scaling to bring all features into O(0.1-1.0):
-                # Feature 0 (mid_price log returns): O(1e-5) * 10000 → O(0.1-1.0) bps
-                # Features 1+ (log(bidSize+1), log(offerSize+1)): O(5-15) / 10 → O(0.5-1.5)
-                # Using fixed constants preserves absolute volatility information
-                # across windows while preventing gradient domination by large features.
-                x_window[:, :, 0] = x_window[:, :, 0] * 10000.0
-                for f_idx in range(1, n_features):
-                    x_window[:, :, f_idx] = x_window[:, :, f_idx] / 10.0
+                # NOTE: Raw feature values are passed through without manual
+                # scaling.  The model's per-window z-score normalization
+                # (BaseModel._zscore_normalize) automatically brings all
+                # features to O(1), balancing mid_price log-returns (~1e-5)
+                # against log(size+1) features (~5-15) without hardcoded
+                # constants that previously caused Cholesky exp() overflow.
             else:
                 x_window = clean_returns.iloc[t - self.window_size : t].values
 
@@ -898,7 +909,7 @@ class DataProcessor:
                 continue
 
             # Compute HY correlation matrix
-            hy_corr = HayashiYoshidaEstimator.compute_correlation(target_window)
+            hy_corr = HayashiYoshidaEstimator.compute_correlation(target_window, assets=asset_cols)
 
             X_data.append(x_window)
             Y_data.append(hy_corr)

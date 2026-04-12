@@ -215,6 +215,7 @@ def main(args):
         model=model,
         train_loader=train_loader,
         test_loader=test_loader,
+        n_assets=len(available_assets),
         config=train_config,
         use_wandb=args.wandb,
         device=device,

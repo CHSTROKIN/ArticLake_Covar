@@ -282,15 +282,61 @@ def main(args):
 
     if args.plot_paired_heatmaps and n_test_samples > 0:
         paired_heatmap_dir = out_dir / "paired_heatmaps"
+        
         predicted_corrs = metrics["model"]["predicted_corrs"]
-        hy_matrices = [batch_y[i].cpu().numpy()           # 直接用 DataLoader 给的 Y
-                       for _ in [None]                    # 占位，实际在循环里已收集
-                       for i in range(len(predicted_corrs))]
-        logger.info(
-            "Paired heatmaps: using correlation matrices already collected from DataLoader. "
-            "No raw price refetch needed."
-        )
-
+        hy_matrices = metrics.get("ground_truth_corrs", [])
+        
+        # 造一些伪造的时间戳（因为 streaming dataset 目前没返回绝对时间）
+        # 或者直接用步数作为 title
+        fake_timestamps = [f"Step_{i}" for i in range(len(predicted_corrs))]
+        
+        if len(hy_matrices) == len(predicted_corrs):
+            logger.info("Generating Paired Heatmaps from DataLoader ground truth...")
+            generate_paired_heatmaps(
+                hy_matrices=hy_matrices,
+                cov_matrices=predicted_corrs,
+                timestamps=fake_timestamps,
+                asset_names=available_assets,
+                output_dir=str(paired_heatmap_dir),
+                args=args
+            )
+        else:
+            logger.error(f"Length mismatch: HY matrices ({len(hy_matrices)}) vs Predictions ({len(predicted_corrs)})")
+    # === 在 main() 最后加上这段，专门为画 K 线图开个“小灶” ===
+    if args.plot_bar_charts:
+        logger.info(f"Fetching raw price data to generate {args.k_minutes}m Bar Charts for Test Set...")
+        try:
+            # 1. 直接通过 fetcher 获取 test 阶段的数据流
+            test_price_chunks = []
+            for price_df, _ in fetcher.iter_merged_prices(
+                start_date=args.test_start, 
+                end_date=args.test_end
+            ):
+                if not price_df.empty:
+                    # 我们只需要 mid_price 的部分
+                    if isinstance(price_df.columns, pd.MultiIndex):
+                        mid_prices = price_df["mid_price"]
+                    else:
+                        mid_prices = price_df
+                    test_price_chunks.append(mid_prices)
+            
+            # 2. 拼接成一个完整的 DataFrame (因为只是 test set，通常内存撑得住)
+            if test_price_chunks:
+                full_test_prices = pd.concat(test_price_chunks)
+                # 去重并排序以防万一
+                full_test_prices = full_test_prices[~full_test_prices.index.duplicated()].sort_index()
+                
+                # 3. 调用你的画图函数
+                generate_k_min_bar_charts(
+                    df=full_test_prices, 
+                    targets=available_assets, 
+                    k_min=args.k_minutes, 
+                    output_dir=str(out_dir / "asset_picture")
+                )
+            else:
+                logger.warning("No price data found in test period for bar charts.")
+        except Exception as e:
+            logger.error(f"Failed to generate bar charts: {e}")
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()

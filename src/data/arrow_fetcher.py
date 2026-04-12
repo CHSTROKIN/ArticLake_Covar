@@ -536,13 +536,17 @@ class ArrowDataFetcher:
             return pd.DataFrame(), pd.DataFrame()
 
         # Filter valid market data and compute mid price
-        valid_data = df[(df["bestBidSize"] > 0) & (df["bestOfferSize"] > 0)].copy()
-        valid_data = valid_data.dropna(subset=["bestBid", "bestOffer"])
+        # Instead of filtering out the rows entirely:
+        valid_data = df.copy()
+        
         if valid_data.empty:
             return pd.DataFrame(), pd.DataFrame()
 
-        valid_data.loc[:, "mid_price"] = (valid_data["bestBid"] + valid_data["bestOffer"]) / 2.0
-        valid_data = valid_data[valid_data["mid_price"] > 0]
+        # Carry forward the last valid mid-price for periods where the book is empty
+        # But keep the sizes as 0 so the model knows it's an empty book!
+        valid_data['mid_price'] = (valid_data['bestBid'] + valid_data['bestOffer']) / 2.0
+        valid_data['mid_price'] = valid_data.groupby('asset_name')['mid_price'].ffill()
+
 
         # Map symbols directly instead of reverse-mapping
         valid_data = valid_data[valid_data["symbol"].isin(SYMBOL_MAP)]

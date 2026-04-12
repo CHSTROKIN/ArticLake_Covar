@@ -23,6 +23,18 @@ from src.models.base import EWMABaseline
 
 logger = logging.getLogger(__name__)
 
+def _warmup_numba(n_assets: int = 3):
+    """JIT compile"""
+    import numpy as np
+    from src.data.processor import _compute_hy_matrix_numba
+    logger.info("Warming up Numba JIT (one-time compilation)...")
+    dummy_len = 10
+    starts  = np.zeros((n_assets, dummy_len), dtype=np.int64)
+    ends    = np.ones((n_assets, dummy_len),  dtype=np.int64)
+    returns = np.random.randn(n_assets, dummy_len)
+    lengths = np.full(n_assets, dummy_len,    dtype=np.int64)
+    _compute_hy_matrix_numba(starts, ends, returns, lengths)
+    logger.info("Numba JIT warmup complete.")
 
 class Trainer:
     """Trainer class for correlation prediction models.
@@ -38,6 +50,7 @@ class Trainer:
         model: nn.Module,
         train_loader: DataLoader,
         test_loader: DataLoader,
+        n_assets: int,
         config: Optional[Dict[str, Any]] = None,
         use_wandb: bool = True,
         wandb_project: str = "artic_lake",
@@ -86,12 +99,14 @@ class Trainer:
         self.patience_counter = 0
         self.loss_history = []
 
-        sample_batch = next(iter(train_loader))
-        self.n_assets = sample_batch[1].shape[-1]
+        self.n_assets = n_assets
 
         self.off_diag_mask = torch.tril(
             torch.ones(self.n_assets, self.n_assets, device=device), diagonal=-1
         ).bool()
+        logger.info("start to compile numba!")
+        _warmup_numba(n_assets=self.n_assets)
+        logger.info("numba compiled!")
 
         self.run_timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
 
@@ -141,6 +156,7 @@ class Trainer:
                 logger.error(f"Debug state successfully saved to: {save_path}")
                 raise ValueError(f"Training aborted due to NaN loss. Debug state saved at {save_path}")
             loss.backward()
+            torch.nn.utils.clip_grad_norm_(self.model.parameters(), max_norm=1.0)
             self.optimizer.step()
             total_loss += loss.item()
             n_batches += 1

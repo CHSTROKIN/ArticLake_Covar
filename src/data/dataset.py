@@ -541,7 +541,6 @@ class StreamingCorrelationDataset(IterableDataset):
 
             if not remainder_tick.empty:
                 combined_tick = pd.concat([remainder_tick, tick_df])
-                combined_tick = combined_tick[~combined_tick.index.duplicated(keep="last")].sort_index()
             else:
                 combined_tick = tick_df.copy()
 
