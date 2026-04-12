@@ -1,12 +1,9 @@
-"""Graph-aware Transformer model for structured correlation prediction."""
-
 import torch
 import torch.nn as nn
 import math 
 import torch_geometric.nn as pyg_nn
 
 from .base import BaseModel, PSDDecoder
-
 
 class GraphTransformer(BaseModel):
     """Graph-aware Transformer that encodes metal-tenor structure.
@@ -15,7 +12,7 @@ class GraphTransformer(BaseModel):
         - LSTM time encoder per asset (now multi-feature compatible)
         - Learnable metal and tenor embeddings
         - Lag-Aware Lead-Lag Alignment
-        - Graph-Aware Aggregation layer with structure-aware masking
+        - Graph Attention Network (GAT) layer with sparse structural connectivity
         - PSD Decoder for robust correlation formulation
     """
 
@@ -38,7 +35,7 @@ class GraphTransformer(BaseModel):
             n_tenors: Number of tenors per metal
             window_size: Input window size
             d_model: Model dimension
-            n_head: Number of attention heads (unused in lag attention but preserved for compat)
+            n_head: Number of attention heads for GAT
             rank: Rank of factor loading matrix for PSD decoder
             l_max: Maximum lag frames for lead-lag alignment
             n_features: Number of features per asset
@@ -58,15 +55,12 @@ class GraphTransformer(BaseModel):
     def _init_decoder(self):
         """Initialize encoder components and decoder."""
         # LSTM for time encoding per asset
-        self.time_encoder = nn.LSTM(input_size=self.n_features, hidden_size=self.d_model, batch_first=True)
+        self.time_encoder = nn.LSTM(input_size=self.n_features, hidden_size=self.d_model, batch_first=True, num_layers=2, dropout=0.2)
 
         # Learnable embeddings for metal and tenor
         self.metal_emb = nn.Embedding(self.n_metals, self.d_model)
         self.tenor_emb = nn.Embedding(self.n_tenors, self.d_model)
 
-        # Build adjacency mask for graph attention and make it a trainable parameter
-        self.adj_mask = nn.Parameter(self._build_adjacency_mask())
-        
         # Non-linear MLP for aggregation
         self.agg_mlp = nn.Sequential(
             nn.Linear(self.d_model, self.d_model),
@@ -74,54 +68,65 @@ class GraphTransformer(BaseModel):
             nn.Linear(self.d_model, self.d_model)
         )
 
-        self.gat = pyg_nn.GATConv(
+        # Graph Attention Network (GAT) to replace dense adjacency matrix
+        # concat=False averages the multi-head attention to maintain d_model dimension
+        edge_index, edge_type = self._build_dense_graph()
+        self.register_buffer('edge_index', edge_index)
+        self.register_buffer('edge_type', edge_type)
+
+        self.edge_emb = nn.Embedding(4, self.d_model)
+
+        self.gat = pyg_nn.GATv2Conv(
             in_channels=self.d_model, 
             out_channels=self.d_model, 
             heads=self.n_head, 
-            concat=False 
+            concat=False,
+            edge_dim=self.d_model
         )
 
         # Decoder: processes node embeddings to yield valid correlation matrix
         self.decoder = PSDDecoder(self.n_assets, self.d_model, self.rank)
+        
+        self.alpha_net = nn.Sequential(
+            nn.Linear(self.d_model, self.d_model // 2),
+            nn.ReLU(),
+            nn.Linear(self.d_model // 2, 1),
+            nn.Sigmoid()
+        )
 
-    def _build_adjacency_mask(self) -> torch.Tensor:
-        """Build adjacency-based attention mask.
-
-        Returns:
-            Attention mask where:
-                - 0: same metal, same tenor (self)
-                - 0: same metal, different tenors (strong connection)
-                - -inf: different metals, same tenor (medium connection)
-                - -inf: different metals, different tenors (weak connection)
-        """
-        mask = torch.zeros(self.n_assets, self.n_assets)
-
+    def _build_dense_graph(self):
+        edges = []
+        edge_types = []
+        
         for i in range(self.n_assets):
             for j in range(self.n_assets):
                 m_i, t_i = i // self.n_tenors, i % self.n_tenors
                 m_j, t_j = j // self.n_tenors, j % self.n_tenors
 
+                edges.append([i, j])
+                
                 if m_i == m_j and t_i == t_j:
-                    mask[i, j] = 0.5 # Self
+                    edge_types.append(0)
                 elif m_i == m_j:
-                    mask[i, j] = 0.0  # Same metal, different tenor (strong)
+                    edge_types.append(1) 
                 elif t_i == t_j:
-                    mask[i, j] = -0.5  # Same tenor, different metal (medium)
+                    edge_types.append(2)
                 else:
-                    mask[i, j] = -1 # Different metal and tenor (weak)
+                    edge_types.append(3) 
 
-        return mask
+        edge_index = torch.tensor(edges, dtype=torch.long).t().contiguous()
+        edge_type = torch.tensor(edge_types, dtype=torch.long)
+        return edge_index, edge_type
 
     def _encode(self, x: torch.Tensor) -> torch.Tensor:
         """Encode input with graph-aware transformer.
 
         Args:
-            x: Input tensor (batch, window, n_assets) or (batch, window, n_assets, n_features)
+            x: Input tensor (batch, window, n_assets, n_features)
 
         Returns:
             Encoded representation (batch, n_assets, d_model)
         """
-            
         b, t_win, n, f = x.shape
 
         # Encode each asset time series with LSTM
@@ -143,15 +148,13 @@ class GraphTransformer(BaseModel):
         # Add to H: [B, N, L, D] + [1, N, 1, D]
         H = H + node_emb.unsqueeze(0).unsqueeze(2)
 
-        # Lag-Aware Alignment
+        # --- Lag-Aware Alignment ---
         actual_l_max = min(self.l_max, t_win)
         Q = H[:, :, -1:, :] # [b, n, 1, D]
         K = H[:, :, -actual_l_max:, :] # [b, n, l_max, D]
 
         # Lead-Lag Attention score between Q_i and K_j
         Q_sq = Q.squeeze(2) # [b, n, d_model]
-        
-        # A_{i, j, \tau} = Q_i \cdot K_{j, \tau}
         A = torch.einsum('b i d, b j l d -> b i j l', Q_sq, K) / math.sqrt(self.d_model)
         
         # Softmax over l_max to find best lag alignment
@@ -161,17 +164,50 @@ class GraphTransformer(BaseModel):
         Aligned = torch.einsum('b i j l, b j l d -> b i j d', W, K)
 
         # Non-linear projection
-        Aligned_proj = self.agg_mlp(Aligned)
+        Aligned_proj = self.agg_mlp(Aligned) # [B, N, N, D]
 
-        # Graph-Aware Aggregation 
-        mask = self.adj_mask[:n, :n] if n != self.n_assets else self.adj_mask
-        adj_weights = torch.softmax(mask, dim=-1) # [N, N]
+        # --- PyG GATv2 with Edge Attributes ---
+        node_features = Aligned_proj.mean(dim=2) 
+        x_gnn = node_features.reshape(b * n, self.d_model)
+
+        # Batch expanding edge_index
+        num_edges = self.edge_index.size(1)
+        edge_index_batched = self.edge_index.repeat(1, b) 
+        offset = (torch.arange(b, device=x.device).repeat_interleave(num_edges)) * n
+        edge_index_batched = edge_index_batched + offset
         
-        # Node embeddings
-        node_embeds = torch.einsum('i j, b i j d -> b i d', adj_weights, Aligned_proj)
+        # Get edge feature embeddings and repeat for Batch
+        # Map categorical labels (0,1,2,3) to d_model dimensional feature vectors
+        edge_attr_batched = self.edge_emb(self.edge_type.repeat(b))
+
+        # Pass x, edge_index and edge_attr
+        node_embeds_gnn = self.gat(x_gnn, edge_index_batched, edge_attr=edge_attr_batched)
+        
+        node_embeds_gnn = node_embeds_gnn + x_gnn
+
+        node_embeds = node_embeds_gnn.reshape(b, n, self.d_model)
 
         return node_embeds
 
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        x = self._zscore_normalize(x)
+        
+        node_embeds = self._encode(x) # [B, N, D]
+        
+        raw_corr = self.decoder(node_embeds) # [B, N, N]
+        
+        b, n, _ = node_embeds.shape
+        global_state = node_embeds.mean(dim=1) # [B, D]
+        alpha = self.alpha_net(global_state).unsqueeze(-1) # [B, 1, 1]
+        
+        I = torch.eye(n, device=x.device).unsqueeze(0).expand(b, n, n)
+        
+        final_corr = (1.0 - alpha) * raw_corr + alpha * I
+        
+        final_corr = final_corr * (1 - I) + I
+        
+        return final_corr
+    
     def __repr__(self) -> str:
         return (
             f"GraphTransformer("
@@ -179,6 +215,7 @@ class GraphTransformer(BaseModel):
             f"n_tenors={self.n_tenors}, "
             f"window_size={self.window_size}, "
             f"d_model={self.d_model}, "
+            f"n_head={self.n_head}, "
             f"rank={self.rank}, "
             f"l_max={self.l_max})"
         )
