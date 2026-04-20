@@ -346,6 +346,84 @@ class CorrelationPlotter:
 
         return fig
 
+    def plot_learned_graph_transformer(
+        self,
+        attention_matrix: torch.Tensor, # 参数名改为 attention_matrix
+        asset_names: List[str],
+        title: str = "Learned Lead-Lag Attention Graph",
+        save_path: Optional[Path] = None,
+    ):
+        import networkx as nx
+        import matplotlib.pyplot as plt
+        import seaborn as sns
+        import numpy as np
+
+        fig, axes = plt.subplots(1, 2, figsize=(16, 7))
+
+        # 【修改点 1】：直接使用传入的概率矩阵，不需要 exp 转换了
+        weights = attention_matrix.detach().cpu().numpy()
+
+        # --- Left Subplot: Heatmap of Weights ---
+        sns.heatmap(
+            weights,
+            annot=True,
+            fmt=".2f",
+            cmap="viridis",
+            xticklabels=asset_names,
+            yticklabels=asset_names,
+            ax=axes[0],
+        )
+        axes[0].set_title("Lead-Lag Attention Heatmap", fontsize=12, fontweight="bold")
+
+        # --- Right Subplot: Network Graph ---
+        ax_graph = axes[1]
+        # Attention 通常是不对称的（A看B 不等于 B看A），所以用有向图 DiGraph
+        G = nx.DiGraph() 
+
+        n_assets = len(asset_names)
+        for i in range(n_assets):
+            G.add_node(i, label=asset_names[i])
+
+        # 【修改点 2】：阈值调整。因为 Softmax 会把权重分散，0.05 可能不够过滤噪声
+        # 可以根据资产数量动态算一个基础阈值 (比如平均权重的 1.5 倍)
+        threshold = (1.0 / n_assets) * 1.5 
+        for i in range(n_assets):
+            for j in range(n_assets):
+                if i != j and weights[i, j] > threshold:  
+                    G.add_edge(i, j, weight=weights[i, j])
+
+        # Draw graph
+        pos = nx.spring_layout(G, seed=42)
+
+        # Edge widths based on weight
+        edges = G.edges()
+        if edges:
+            # 放大线宽让视觉更明显
+            edge_widths = [G[u][v]["weight"] * 10 for u, v in edges] 
+            nx.draw_networkx_edges(
+                G, pos, ax=ax_graph, edgelist=edges, 
+                width=edge_widths, alpha=0.6, edge_color="gray", 
+                arrows=True, arrowsize=20, connectionstyle="arc3,rad=0.1" # 加点弧度防止双向边重叠
+            )
+
+            edge_labels = {(u, v): f"{G[u][v]['weight']:.2f}" for u, v in edges}
+            nx.draw_networkx_edge_labels(G, pos, edge_labels=edge_labels, ax=ax_graph, font_size=8)
+
+        nx.draw_networkx_nodes(G, pos, ax=ax_graph, node_color="skyblue", node_size=3000, alpha=0.9)
+        labels = nx.get_node_attributes(G, "label")
+        nx.draw_networkx_labels(G, pos, labels=labels, ax=ax_graph, font_size=10, font_weight="bold")
+
+        ax_graph.set_title("Directed Lead-Lag Network", fontsize=12, fontweight="bold")
+        ax_graph.axis("off")
+
+        fig.suptitle(title, fontsize=16, fontweight="bold")
+        plt.tight_layout()
+
+        if save_path:
+            plt.savefig(save_path, dpi=150, bbox_inches="tight")
+        plt.close(fig)
+        return fig
+
 
 def plot_subplot_prices(
     prices: pd.DataFrame, n_cols: int = 2, save_path: Optional[Path] = None

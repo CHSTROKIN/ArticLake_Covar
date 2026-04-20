@@ -271,3 +271,39 @@ class SteinLoss(nn.Module):
         loss = torch.mean(loss_batch)
         
         return loss
+        
+class WeightedOffDiagonalLoss(torch.nn.Module):
+    """
+    加权非对角线损失函数。
+    针对极度稀疏的相关性矩阵设计：当真实的非对角线相关性较大（处于活跃期）时，
+    给予极高的惩罚权重，逼迫模型学习动态突变，而不是原地输出单位矩阵。
+    """
+    def __init__(self, threshold=0.15, active_weight=20.0, base_weight=1.0):
+        super().__init__()
+        self.threshold = threshold          # 判定为"活跃"的阈值
+        self.active_weight = active_weight  # 预测错"活跃"相关性的惩罚倍数
+        self.base_weight = base_weight      # 预测错"死水(0)"的惩罚倍数
+
+    def forward(self, pred, target):
+        n_assets = pred.shape[-1]
+        # 只取非对角线
+        off_diag_mask = ~torch.eye(n_assets, dtype=torch.bool, device=pred.device)
+        
+        pred_off_diag = pred[:, off_diag_mask]
+        target_off_diag = target[:, off_diag_mask]
+        
+        # 计算基础的 MSE (逐元素)
+        element_mse = (pred_off_diag - target_off_diag) ** 2
+        
+        # 核心逻辑：动态生成权重矩阵
+        # 如果真实相关性的绝对值 > 0.15，赋予 20 倍的 Loss 权重
+        weights = torch.where(
+            torch.abs(target_off_diag) > self.threshold,
+            torch.tensor(self.active_weight, dtype=pred.dtype, device=pred.device),
+            torch.tensor(self.base_weight, dtype=pred.dtype, device=pred.device)
+        )
+        
+        # 将权重乘到 MSE 上
+        weighted_loss = (element_mse * weights).mean()
+        
+        return weighted_loss

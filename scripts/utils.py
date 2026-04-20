@@ -1,4 +1,4 @@
-"""Backtest script for Markowitz Minimum Variance Portfolio evaluation."""
+"""Utilities for Markowitz Minimum Variance Portfolio evaluation."""
 
 import random
 import numpy as np
@@ -9,13 +9,9 @@ import matplotlib.dates as mdates
 from pathlib import Path
 import logging
 
-# Add parent directory to path
-sys.path.insert(0, str(Path(__file__).parent.parent))
-
-from src.data.processor import HayashiYoshidaEstimator
-
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
+
 
 def set_seed(seed: int = 42):
     random.seed(seed)
@@ -62,36 +58,43 @@ def generate_k_min_bar_charts(df, targets, k_min=5, output_dir="data_metals/asse
     import matplotlib.pyplot as plt
     logger.info(f"Generating {k_min} minute Bar Charts...")
     os.makedirs(output_dir, exist_ok=True)
-    
+
+    # Debug: log actual column names to diagnose mismatches
+    logger.info(f"generate_k_min_bar_charts: df.columns = {list(df.columns)}")
+    logger.info(f"generate_k_min_bar_charts: targets = {targets}")
+
     for target in targets:
         if target not in df.columns:
+            logger.warning(f"generate_k_min_bar_charts: target '{target}' NOT found in df.columns, skipping.")
             continue
-            
+
         mid_price = df[target].dropna()
         if mid_price.empty:
+            logger.warning(f"generate_k_min_bar_charts: no data for '{target}' after dropna, skipping.")
             continue
-        
+
         # Resample to K-minute OHLC
-        ohlc = mid_price.resample(f'{k_min}T').ohlc().dropna()
+        ohlc = mid_price.resample(f'{k_min}min').ohlc().dropna()
         if ohlc.empty:
+            logger.warning(f"generate_k_min_bar_charts: no OHLC data for '{target}' after resample, skipping.")
             continue
-            
+
         fig, ax = plt.subplots(figsize=(10, 6))
-        colors = ['green' if close >= open else 'red' for open, close in zip(ohlc['open'], ohlc['close'])]
-        
+        colors = ['green' if close >= open_ else 'red' for open_, close in zip(ohlc['open'], ohlc['close'])]
+
         ax.vlines(ohlc.index, ohlc['low'], ohlc['high'], color=colors, linewidth=1)
         ax.vlines(ohlc.index, ohlc['open'], ohlc['close'], color=colors, linewidth=4)
-        
+
         ax.set_title(f"Bar Chart ({k_min}m) | {target}")
         ax.set_ylabel("Mid Price")
         ax.xaxis.set_major_formatter(mdates.DateFormatter('%m-%d %H:%M'))
         fig.autofmt_xdate()
-        
+
         safe_name = target.replace(" - ", "_").replace(" ", "_")
         plt.tight_layout()
         plt.savefig(os.path.join(output_dir, f"BarChart_{safe_name}_{k_min}m.png"))
         plt.close(fig)
-    
+
     logger.info(f"Bar charts saved to {output_dir}")
 
 
@@ -107,6 +110,7 @@ def calculate_figure_size(num_assets, font_scale=1.0, is_combined=True):
         base_height = max(12, num_assets * 0.7 * font_scale)
     return (base_width, base_height)
 
+
 def calculate_font_sizes(num_assets, font_scale=1.0):
     """Automatically calculate font sizes based on number of assets."""
     tick_fontsize = max(6, 12 - num_assets // 10) * font_scale
@@ -114,20 +118,20 @@ def calculate_font_sizes(num_assets, font_scale=1.0):
     label_fontsize = max(8, 12 - num_assets // 15) * font_scale
     return tick_fontsize, title_fontsize, label_fontsize
 
+
 def select_indices_to_plot(hy_matrices, args):
     """Select time indices to plot based on the heatmap_mode."""
     n = len(hy_matrices)
     if n == 0:
         return []
-        
+
     if args.heatmap_mode == 'all':
         logger.info(f"Generating all {n} paired heatmaps")
         return list(range(n))
-        
+
     elif args.heatmap_mode == 'active_window':
         activities = []
         for hy in hy_matrices:
-            # Exclude diagonal elements for activity calculation
             mask = ~np.eye(hy.shape[0], dtype=bool)
             off_diag = np.abs(hy[mask])
             if len(off_diag) > 0:
@@ -135,128 +139,93 @@ def select_indices_to_plot(hy_matrices, args):
             else:
                 activity = 0.0
             activities.append(activity)
-            
+
         most_active_idx = np.argmax(activities)
         k = args.active_window_k
         start_idx = max(0, most_active_idx - k)
         end_idx = min(n, most_active_idx + k + 1)
-        
+
         selected = list(range(start_idx, end_idx))
         logger.info(f"Selected {len(selected)} time windows around most active index {most_active_idx} (k={k})")
         return selected
-        
+
     return []
 
-def generate_paired_heatmaps(hy_matrices, cov_matrices, timestamps, 
+
+def generate_paired_heatmaps(hy_matrices, cov_matrices, timestamps,
                              asset_names, output_dir, args):
     """
     Generate paired heatmaps of HY correlation matrix and predicted covariance matrix.
-    
-    Args:
-    - hy_matrices: List of HY correlation matrices (ground truth)
-    - cov_matrices: List of predicted covariance matrices (prediction)
-    - timestamps: List of corresponding timestamps
-    - asset_names: List of asset names
-    - output_dir: Output directory
-    - args: Command line arguments
     """
     import matplotlib.pyplot as plt
     import seaborn as sns
-    
+
     if not hy_matrices or not cov_matrices:
         logger.warning("No HY matrices or covariance matrices available for paired heatmaps.")
         return []
-    
+
     if len(hy_matrices) != len(cov_matrices):
         logger.warning(f"Mismatch in matrix counts: HY={len(hy_matrices)}, Cov={len(cov_matrices)}")
         return []
-    
+
     os.makedirs(output_dir, exist_ok=True)
-    
-    # Calculate automatically adjusted figure sizes and fonts
+
     num_assets = len(asset_names)
     fig_width, fig_height = calculate_figure_size(num_assets, args.heatmap_font_scale, is_combined=True)
     tick_fontsize, title_fontsize, label_fontsize = calculate_font_sizes(num_assets, args.heatmap_font_scale)
-    
-    # Determine whether to show annotations
     show_annot = True if num_assets <= 15 else False
-    
-    # Select indices to plot
+
     indices_to_plot = select_indices_to_plot(hy_matrices, args)
-    
     image_paths = []
-    
+
     for idx in indices_to_plot:
         hy_matrix = hy_matrices[idx]
         cov_matrix = cov_matrices[idx]
         timestamp = timestamps[idx]
-        
-        # Create a combined plot (2x1 subplots)
+
         fig, axes = plt.subplots(2, 1, figsize=(fig_width, fig_height))
-        
-        # Top subplot: HY correlation matrix (ground truth)
+
         ax1 = axes[0]
         sns.heatmap(
-            hy_matrix,
-            annot=show_annot,
-            fmt=".2f",
-            cmap='coolwarm',
-            vmin=-1,
-            vmax=1,
-            center=0,
-            square=True,
+            hy_matrix, annot=show_annot, fmt=".2f", cmap='coolwarm',
+            vmin=-1, vmax=1, center=0, square=True,
             cbar_kws={'label': 'Correlation', 'shrink': 0.8, 'location': 'right'},
-            ax=ax1
+            ax=ax1,
         )
-        
         time_str = timestamp.strftime('%Y-%m-%d %H:%M:%S') if hasattr(timestamp, 'strftime') else str(timestamp)
-        ax1.set_title(f"HY Correlation Matrix (Ground Truth)\nTime: {time_str}", 
-                     fontsize=title_fontsize, fontweight='bold')
-        
-        # Set axis labels
+        ax1.set_title(f"HY Correlation Matrix (Ground Truth)\nTime: {time_str}",
+                      fontsize=title_fontsize, fontweight='bold')
         ax1.set_xticks(np.arange(num_assets) + 0.5)
         ax1.set_xticklabels(asset_names, rotation=45, ha='center', fontsize=tick_fontsize)
         ax1.set_yticks(np.arange(num_assets) + 0.5)
         ax1.set_yticklabels(asset_names, rotation=0, fontsize=tick_fontsize)
-        
-        # Bottom subplot: Model predicted correlation matrix (prediction)
+
         ax2 = axes[1]
-        
         sns.heatmap(
-            cov_matrix,
-            annot=show_annot,
-            fmt=".2f",
-            cmap='coolwarm',
-            vmin=-1,
-            vmax=1,
-            center=0,
-            square=True,
+            cov_matrix, annot=show_annot, fmt=".2f", cmap='coolwarm',
+            vmin=-1, vmax=1, center=0, square=True,
             cbar_kws={'label': 'Correlation', 'shrink': 0.8, 'location': 'right'},
-            ax=ax2
+            ax=ax2,
         )
-        
-        ax2.set_title(f"Model Predicted Correlation Matrix\nTime: {time_str}", 
-                     fontsize=title_fontsize, fontweight='bold')
-        
+        ax2.set_title(f"Model Predicted Correlation Matrix\nTime: {time_str}",
+                      fontsize=title_fontsize, fontweight='bold')
         ax2.set_xticks(np.arange(num_assets) + 0.5)
         ax2.set_xticklabels(asset_names, rotation=45, ha='center', fontsize=tick_fontsize)
         ax2.set_yticks(np.arange(num_assets) + 0.5)
         ax2.set_yticklabels(asset_names, rotation=0, fontsize=tick_fontsize)
-        
-        # Adjust layout
+
         plt.tight_layout(h_pad=3.0)
-        
-        # Save image
+
         if hasattr(timestamp, 'strftime'):
             safe_time = timestamp.strftime('%Y%m%d_%H%M%S')
         else:
             safe_time = f"step_{idx:04d}"
-        
+
         img_path = os.path.join(output_dir, f"paired_heatmap_{safe_time}.png")
         plt.savefig(img_path, dpi=150, bbox_inches='tight')
         image_paths.append(img_path)
         plt.close(fig)
-    
+
     logger.info(f"Generated {len(image_paths)} paired heatmaps in {output_dir}")
     return image_paths
 
@@ -299,6 +268,7 @@ def plot_error_metrics(metrics, out_dir, args):
         logger.info(f"Saved covariance errors plot to {plot_err_path}")
         plt.close(fig_err)
 
+
 def plot_returns_and_variance(metrics, out_dir, args, n_test_samples):
     import matplotlib.pyplot as plt
     if not args.plot_returns:
@@ -315,9 +285,12 @@ def plot_returns_and_variance(metrics, out_dir, args, n_test_samples):
         "equal_weight": "red",
     }
 
-    for strategy in metrics.keys():
+    valid_strategies = [k for k in ["ground_truth", "model", "ewma", "equal_weight"]
+                        if k in metrics and isinstance(metrics[k], dict) and "rets" in metrics[k]]
+
+    for strategy in valid_strategies:
         cum_rets = np.cumsum(metrics[strategy]["rets"])
-        axes[0].plot(cum_rets, label=strategy, color=colors[strategy])
+        axes[0].plot(cum_rets, label=strategy, color=colors.get(strategy, "black"))
 
     axes[0].set_title("Cumulative Portfolio Log Returns Out-of-Sample")
     axes[0].set_ylabel("Cumulative Return")
@@ -325,9 +298,9 @@ def plot_returns_and_variance(metrics, out_dir, args, n_test_samples):
     axes[0].legend()
     axes[0].grid(True, alpha=0.3)
 
-    for strategy in metrics.keys():
+    for strategy in valid_strategies:
         vars_array = metrics[strategy]["vars"]
-        axes[1].plot(vars_array, label=strategy, color=colors[strategy], alpha=0.7)
+        axes[1].plot(vars_array, label=strategy, color=colors.get(strategy, "black"), alpha=0.7)
 
     axes[1].set_title("Portfolio Variance (Risk) Out-of-Sample")
     axes[1].set_ylabel("Variance")
@@ -341,6 +314,7 @@ def plot_returns_and_variance(metrics, out_dir, args, n_test_samples):
     logger.info(f"Saved backtest plots to {plot_path}")
     plt.close(fig)
 
+
 def plot_portfolio_weights(metrics, out_dir, args, n_test_samples, available_assets, n_assets):
     import matplotlib.pyplot as plt
     if not args.plot_weights:
@@ -349,7 +323,10 @@ def plot_portfolio_weights(metrics, out_dir, args, n_test_samples, available_ass
         logger.warning("Skipping portfolio weights plots - no data available.")
         return
 
-    for strategy in metrics.keys():
+    valid_strategies = [k for k in ["ground_truth", "model", "ewma", "equal_weight"]
+                        if k in metrics and isinstance(metrics[k], dict) and "weights" in metrics[k]]
+
+    for strategy in valid_strategies:
         weights_array = np.array(metrics[strategy]["weights"])
         fig_w, ax_w = plt.subplots(1, 1, figsize=(14, 8))
 
@@ -378,6 +355,7 @@ def plot_portfolio_weights(metrics, out_dir, args, n_test_samples, available_ass
         logger.info(f"Saved portfolio weights plot for '{strategy}' to {plot_weights_path}")
         plt.close(fig_w)
 
+
 def plot_extra_analytics(metrics, out_dir, args, n_test_samples):
     import matplotlib.pyplot as plt
     import pandas as pd
@@ -395,25 +373,29 @@ def plot_extra_analytics(metrics, out_dir, args, n_test_samples):
         "equal_weight": "red",
     }
 
-    # a) Risk-Return Scatter
-    for strategy in metrics.keys():
+    valid_strategies = [k for k in ["ground_truth", "model", "ewma", "equal_weight"]
+                        if k in metrics and isinstance(metrics[k], dict) and "rets" in metrics[k]]
+
+    for strategy in valid_strategies:
         mean_var = np.mean(metrics[strategy]["vars"])
         mean_ret = np.mean(metrics[strategy]["rets"])
-        axes_extra[0].scatter(mean_var, mean_ret, label=strategy, color=colors.get(strategy, "black"), s=100)
-        axes_extra[0].text(mean_var, mean_ret * 1.05, f" {strategy}", fontsize=10, verticalalignment="bottom")
+        axes_extra[0].scatter(mean_var, mean_ret, label=strategy,
+                              color=colors.get(strategy, "black"), s=100)
+        axes_extra[0].text(mean_var, mean_ret * 1.05, f" {strategy}",
+                           fontsize=10, verticalalignment="bottom")
 
     axes_extra[0].set_title("Risk-Return Trade-off")
     axes_extra[0].set_xlabel("Mean Variance (Risk)")
     axes_extra[0].set_ylabel("Mean Return")
     axes_extra[0].grid(True, alpha=0.3)
 
-    # b) Drawdowns
-    for strategy in metrics.keys():
+    for strategy in valid_strategies:
         cum_rets = np.cumsum(metrics[strategy]["rets"])
         wealth = np.exp(cum_rets)
         peak = np.maximum.accumulate(wealth)
         drawdown = (wealth - peak) / peak
-        axes_extra[1].plot(drawdown, label=strategy, color=colors.get(strategy, "black"), alpha=0.7)
+        axes_extra[1].plot(drawdown, label=strategy,
+                           color=colors.get(strategy, "black"), alpha=0.7)
 
     axes_extra[1].set_title("Portfolio Drawdowns Over Time")
     axes_extra[1].set_ylabel("Drawdown")
@@ -421,17 +403,17 @@ def plot_extra_analytics(metrics, out_dir, args, n_test_samples):
     axes_extra[1].legend()
     axes_extra[1].grid(True, alpha=0.3)
 
-    # c) Rolling Sharpe Ratio
     rolling_window = min(50, len(metrics["model"]["rets"]) // 2 + 1)
     if rolling_window > 2:
-        for strategy in metrics.keys():
+        for strategy in valid_strategies:
             rets = np.array(metrics[strategy]["rets"])
             rolling_rets = pd.Series(rets).rolling(window=rolling_window).mean()
             rolling_std = pd.Series(rets).rolling(window=rolling_window).std()
             rolling_sharpe = np.zeros_like(rolling_rets)
             valid = rolling_std > 1e-8
             rolling_sharpe[valid] = rolling_rets[valid] / rolling_std[valid]
-            axes_extra[2].plot(rolling_sharpe, label=strategy, color=colors.get(strategy, "black"), alpha=0.7)
+            axes_extra[2].plot(rolling_sharpe, label=strategy,
+                               color=colors.get(strategy, "black"), alpha=0.7)
 
         axes_extra[2].set_title(f"Rolling Sharpe Ratio ({rolling_window} steps)")
         axes_extra[2].set_ylabel("Sharpe Ratio")
@@ -439,7 +421,8 @@ def plot_extra_analytics(metrics, out_dir, args, n_test_samples):
         axes_extra[2].legend()
         axes_extra[2].grid(True, alpha=0.3)
     else:
-        axes_extra[2].text(0.5, 0.5, "Not enough data for rolling Sharpe", ha="center", va="center")
+        axes_extra[2].text(0.5, 0.5, "Not enough data for rolling Sharpe",
+                           ha="center", va="center")
 
     plt.tight_layout()
     plot_extra_path = out_dir / "extra_analytics.png"
@@ -448,55 +431,116 @@ def plot_extra_analytics(metrics, out_dir, args, n_test_samples):
     plt.close(fig_extra)
 
 
-def prepare_and_plot_paired_heatmaps(metrics, out_dir, args, n_test_samples, available_assets, has_raw_prices, raw_prices_test, filled_prices_test):
-    # Prepare data for paired heatmaps
-    if not has_raw_prices or raw_prices_test is None:
-        return
-        
-    # Generate paired heatmaps if requested
-    if args.plot_paired_heatmaps and n_test_samples > 0:
-        logger.info("Preparing data for paired heatmaps...")
-        
-        predicted_corrs = metrics["model"]["predicted_corrs"]
-        hy_matrices = []
-        timestamps = []
-        
-        for sample_idx in range(min(n_test_samples, len(predicted_corrs))):
-            start_idx = sample_idx * args.stride
-            end_idx = start_idx + args.window_size
-            
-            if end_idx <= len(filled_prices_test):
-                target_start_time = filled_prices_test.index[start_idx]
-                target_end_time = filled_prices_test.index[end_idx - 1]
-                
-                target_raw = raw_prices_test.loc[target_start_time:target_end_time]
-                
-                if len(target_raw) >= 2:
-                    try:
-                        hy_corr = HayashiYoshidaEstimator.compute_correlation(target_raw[available_assets])
-                        if not np.any(np.isnan(hy_corr)) and not np.any(np.isinf(hy_corr)):
-                            hy_matrices.append(hy_corr)
-                            timestamps.append(target_end_time)
-                    except Exception as e:
-                        logger.warning(f"Failed to compute HY correlation for sample {sample_idx}: {e}")
-        
-        min_count = min(len(hy_matrices), len(predicted_corrs))
-        if min_count > 0:
-            hy_matrices = hy_matrices[:min_count]
-            predicted_corrs = predicted_corrs[:min_count]
-            timestamps = timestamps[:min_count]
-            
-            logger.info(f"Prepared {min_count} time-aligned HY and correlation matrices for paired heatmaps")
-            
-            paired_heatmap_dir = out_dir / "paired_heatmaps"
-            generate_paired_heatmaps(
-                hy_matrices=hy_matrices,
-                cov_matrices=predicted_corrs,
-                timestamps=timestamps,
-                asset_names=available_assets,
-                output_dir=str(paired_heatmap_dir),
-                args=args
-            )
-        else:
-            logger.warning("No time-aligned HY and correlation matrices available for paired heatmaps")
+def analyze_matrix_activity(hy_matrices, out_dir, threshold=0.15):
+    """
+    Analyze how many of the Ground Truth HY correlation matrices are "active".
+    """
+    import logging
+    import numpy as np
+    import matplotlib.pyplot as plt
+    import seaborn as sns
+    import os
+    logger = logging.getLogger(__name__)
 
+    if not hy_matrices:
+        logger.warning("No matrices provided for activity analysis.")
+        return
+
+    n_assets = hy_matrices[0].shape[0]
+    mask = ~np.eye(n_assets, dtype=bool)
+
+    max_activities = []
+    for mat in hy_matrices:
+        off_diag = np.abs(mat[mask])
+        if len(off_diag) > 0:
+            max_activities.append(np.max(off_diag))
+        else:
+            max_activities.append(0)
+
+    max_activities = np.array(max_activities)
+
+    is_active = max_activities > threshold
+    active_count = np.sum(is_active)
+    total_count = len(max_activities)
+
+    active_ratio = active_count / total_count
+    inactive_ratio = 1 - active_ratio
+
+    logger.info(f"Activity Analysis: {active_count}/{total_count} ({active_ratio*100:.2f}%) windows are active (> {threshold} max corr).")
+
+    fig, axes = plt.subplots(1, 3, figsize=(18, 5))
+
+    axes[0].pie([active_ratio, inactive_ratio],
+                labels=['Active (Strong Corr)', 'Inactive (Identity-like)'],
+                autopct='%1.1f%%', colors=['#ff9999', '#66b3ff'], startangle=90)
+    axes[0].set_title(f"Active vs Inactive Windows\n(Threshold: Max Corr > {threshold})")
+
+    sns.histplot(max_activities, bins=50, ax=axes[1], color='purple', kde=True)
+    axes[1].axvline(threshold, color='red', linestyle='--', label=f'Threshold ({threshold})')
+    axes[1].set_title("Distribution of Max Off-Diagonal Correlation")
+    axes[1].set_xlabel("Max Absolute Correlation")
+    axes[1].set_ylabel("Frequency")
+    axes[1].legend()
+
+    axes[2].plot(max_activities, color='teal', alpha=0.7, linewidth=1)
+    axes[2].axhline(threshold, color='red', linestyle='--', label='Threshold')
+    axes[2].set_title("Maximum Correlation Over Time (Test Steps)")
+    axes[2].set_xlabel("Time Step")
+    axes[2].set_ylabel("Max Correlation")
+    axes[2].legend()
+
+    plt.tight_layout()
+    os.makedirs(out_dir, exist_ok=True)
+    save_path = os.path.join(out_dir, "matrix_activity_analysis.png")
+    plt.savefig(save_path, dpi=150, bbox_inches='tight')
+    plt.close()
+    logger.info(f"Saved activity analysis plot to {save_path}")
+
+
+def diagnose_prediction_dynamics(predicted_corrs):
+    """
+    Check if the predicted correlation matrices are changing over time.
+    """
+    import numpy as np
+    import logging
+
+    logger = logging.getLogger(__name__)
+
+    if len(predicted_corrs) < 2:
+        logger.warning("Not enough predicted matrices to analyze dynamics.")
+        return
+
+    preds = np.array(predicted_corrs)
+    T, N, _ = preds.shape
+
+    std_over_time = np.std(preds, axis=0)
+    mean_std = np.mean(std_over_time)
+    max_std = np.max(std_over_time)
+
+    step_diffs = []
+    for i in range(1, T):
+        diff = np.linalg.norm(preds[i] - preds[i-1], ord='fro')
+        step_diffs.append(diff)
+
+    mean_step_diff = np.mean(step_diffs)
+    max_step_diff = np.max(step_diffs)
+
+    print("\n" + "="*60)
+    print("DIAGNOSTIC: PREDICTION DYNAMICS ANALYSIS")
+    print("="*60)
+    print(f"Number of predicted matrices:      {T}")
+    print(f"Mean element-wise STD over time:   {mean_std:.8f}")
+    print(f"Max element-wise STD over time:    {max_std:.8f}")
+    print(f"Mean step-to-step Frobenius diff:  {mean_step_diff:.8f}")
+    print(f"Max step-to-step Frobenius diff:   {max_step_diff:.8f}")
+    print("-" * 60)
+
+    if mean_std < 1e-4:
+        print("VERDICT: MODE COLLAPSE DETECTED.")
+        print("The outputs are virtually static. The model has learned to output ")
+        print("the training set's unconditional mean instead of dynamic relations.")
+    else:
+        print("VERDICT: PREDICTIONS ARE DYNAMIC.")
+        print("The matrices are changing. If they look identical in heatmaps, ")
+        print("it is likely a visual scaling issue (vmin/vmax too wide).")
+    print("="*60 + "\n")

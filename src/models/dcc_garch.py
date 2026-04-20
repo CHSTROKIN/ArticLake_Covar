@@ -273,14 +273,24 @@ class DCCGARCHBaseline:
 
         logger.info("Stage 1 (GARCH) complete.")
 
-        # Unconditional correlation of standardised residuals
-        self.Q_bar = np.corrcoef(all_std_res, rowvar=False)
-        # Handle single-asset edge case
+        # ---------------- 替换原来的 Q_bar 计算逻辑 ----------------
+        
+        # 捕获并忽略 np.corrcoef 除以零的警告
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", category=RuntimeWarning)
+            self.Q_bar = np.corrcoef(all_std_res, rowvar=False)
+        
+        # 处理单资产边界情况
         if self.Q_bar.ndim == 0:
             self.Q_bar = np.array([[1.0]])
-        # Ensure PSD
+            
+        # 【关键修复】将除以零产生的 NaN 和 Inf 替换为 0.0 (表示无相关性)
+        self.Q_bar = np.nan_to_num(self.Q_bar, nan=0.0, posinf=0.0, neginf=0.0)
+        
+        # 强制对称与对角线为 1
         self.Q_bar = (self.Q_bar + self.Q_bar.T) / 2.0
         np.fill_diagonal(self.Q_bar, 1.0)
+        
 
         # Stage 2: DCC parameters via method-of-moments
         self.dcc_a, self.dcc_b = self._estimate_dcc_params_mom(all_std_res)
@@ -320,9 +330,16 @@ class DCCGARCHBaseline:
                 R = self._dcc_filter(self.dcc_a, self.dcc_b, std_res, self.Q_bar)
             else:
                 # Fallback: sample correlation when not fitted / dimension mismatch
-                R = np.corrcoef(returns, rowvar=False)
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore", category=RuntimeWarning)
+                    R = np.corrcoef(returns, rowvar=False)
+                
                 if R.ndim == 0:
                     R = np.array([[1.0]])
+                    
+                # 【关键修复】清理 NaN
+                R = np.nan_to_num(R, nan=0.0, posinf=0.0, neginf=0.0)
+                
                 R = (R + R.T) / 2.0
                 np.fill_diagonal(R, 1.0)
 

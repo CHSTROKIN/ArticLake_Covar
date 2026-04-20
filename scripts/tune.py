@@ -228,7 +228,7 @@ def main(args):
             data_path=args.arrow_path, bar_size=args.bar_size, max_tenors=args.n_tenors
         )
         logger.info("Peeking first chunk to establish column schema...")
-        peek_gen = peek_fetcher.iter_merged_prices(chunk_rows=50000)
+        peek_gen = peek_fetcher.iter_data_in_arrow_file(chunk_rows=50000)
         try:
             first_chunk = next(peek_gen)
             prices_columns = first_chunk.columns
@@ -286,8 +286,8 @@ def main(args):
             available_assets = list(prices.columns)
 
         processor = DataProcessor(window_size=args.window_size, stride=args.stride)
-        filled_prices, raw_prices = processor.prepare_data(prices, available_assets)
-        X, Y = processor.create_samples(filled_prices, raw_prices, available_assets)
+        filled_prices, raw_prices = processor.clean_data(prices, available_assets)
+        X, Y, _ = processor.process_data(filled_prices, raw_prices, available_assets)
         X_train, X_test, Y_train, Y_test = processor.split_data(X, Y, train_split=0.8)
 
         study = optuna.create_study(direction="minimize")

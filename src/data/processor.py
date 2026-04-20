@@ -6,10 +6,21 @@ correlation matrices using the Hayashi-Yoshida estimator for asynchronous data.
 
 import pandas as pd
 import numpy as np
-from typing import Optional, Tuple, List
+from typing import Tuple, List
 import logging
 from numba import njit, prange
+from typing import Tuple, Optional, List, Iterator, Dict, Any
+
 logger = logging.getLogger(__name__)
+
+# Mapping from Arrow symbol labels to the generic metal names
+SYMBOL_MAP = {
+    "AH": "Aluminum (Al)",
+    "CA": "Copper (Cu)",
+    "NI": "Nickel (Ni)",
+    "PB": "Lead (Pb)",
+    "ZS": "Zinc (Zn)",
+}
 
 
 class HayashiYoshidaEstimatorLegacy:
@@ -35,7 +46,7 @@ class HayashiYoshidaEstimatorLegacy:
     """
 
     @staticmethod
-    def compute_covariance(price_df: pd.DataFrame) -> np.ndarray:
+    def compute_covariance_pandas(price_df: pd.DataFrame) -> np.ndarray:
         """Compute Hayashi-Yoshida covariance matrix for asynchronous tick data.
 
         Computes the covariance matrix using the Hayashi-Yoshida estimator, which
@@ -193,9 +204,57 @@ class HayashiYoshidaEstimatorLegacy:
 
         D_inv = np.diag(inv_std)
         return D_inv @ cov_mat @ D_inv
+    
+    @staticmethod
+    def compute_covariance(times: np.ndarray, asset_names: np.ndarray, mid_prices: np.ndarray, assets: List[str]) -> np.ndarray:
+        n = len(assets)
+        if len(times) == 0 or n < 2:
+            return np.zeros((n, n), dtype=np.float64)
+
+        valid_series = []
+        max_len = 0
+        
+        for col in assets:
+            mask = asset_names == col
+            prices = mid_prices[mask]
+            times_masked = times[mask]
+            
+            # Filter valid prices (> 0 and not NaN)
+            valid_mask = (prices > 0.0) & ~np.isnan(prices)
+            clean_prices = prices[valid_mask]
+            clean_times = times_masked[valid_mask]
+            
+            # 直接存取 Numpy 数组，完全干掉 pd.Series 实例化
+            length = len(clean_prices) - 1 if len(clean_prices) >= 2 else 0
+            valid_series.append((clean_times, clean_prices, length))
+            
+            if length > max_len:
+                max_len = length
+            
+        starts = np.zeros((n, max_len), dtype=np.int64)
+        ends = np.zeros((n, max_len), dtype=np.int64)
+        returns = np.zeros((n, max_len), dtype=np.float64)
+        lengths = np.zeros(n, dtype=np.int64)
+        
+        for i, (clean_times, clean_prices, length) in enumerate(valid_series):
+            if length > 0:
+                rets = np.log(clean_prices[1:] / clean_prices[:-1])
+                starts[i, :length] = clean_times[:-1]
+                ends[i, :length] = clean_times[1:]
+                returns[i, :length] = rets
+                lengths[i] = length
+                
+        # Numba 多核计算：这才是真正的性能核心
+        return _compute_hy_matrix_numba(starts, ends, returns, lengths)
 
     @classmethod
-    def compute_correlation(cls, price_df: pd.DataFrame) -> np.ndarray:
+    def compute_correlation(cls, times: np.ndarray, asset_names: np.ndarray, mid_prices: np.ndarray, assets: List[str]) -> np.ndarray:
+        cov_mat = cls.compute_covariance(times, asset_names, mid_prices, assets)
+        cov_mat = cls.make_psd(cov_mat)
+        return cls.covariance_to_correlation(cov_mat)
+    
+    @classmethod
+    def compute_correlation_pandas(cls, price_df: pd.DataFrame) -> np.ndarray:
         """Compute Hayashi-Yoshida correlation matrix from price data.
 
         End-to-end computation of correlation matrix using the Hayashi-Yoshida
@@ -306,88 +365,15 @@ def _compute_hy_matrix_numba(starts, ends, returns, lengths):
 
 
 class HayashiYoshidaEstimator:
-    """Hayashi-Yoshida estimator for asynchronous correlation estimation.
-    
-    Implements the Hayashi-Yoshida estimator for computing correlation matrices
-    from asynchronous high-frequency financial data. The estimator is designed
-    to handle non-synchronous trading times by considering overlapping return
-    intervals.
-    
-    Attributes:
-        None (all methods are static or class methods)
-        
-    Example:
-        >>> estimator = HayashiYoshidaEstimator()
-        >>> price_df = pd.DataFrame({
-        ...     'AAPL': [150.0, 152.0, 151.0, 153.0],
-        ...     'MSFT': [250.0, 251.0, 252.0, 253.0]
-        ... }, index=pd.date_range('2023-01-01', periods=4, freq='D'))
-        >>> corr_matrix = estimator.compute_correlation(price_df)
-        >>> corr_matrix.shape
-        (2, 2)
-    """
+    # Cache for asset set lookup to avoid repeated DataFrame filtering
+    _asset_to_indices = None  # Cache: {asset_name: numpy array of indices}
 
     @staticmethod
-    def compute_covariance(price_df: pd.DataFrame, assets: List[str]) -> np.ndarray:
-        """Compute Hayashi-Yoshida covariance matrix for asynchronous tick data.
-
-        Computes the covariance matrix using the Hayashi-Yoshida estimator, which
-        is specifically designed for asynchronous high-frequency data. The algorithm
-        handles non-synchronous trading times by considering overlapping return intervals.
-
-        Args:
-            price_df (pd.DataFrame): Time series of asset prices with potential NaN values
-                - Shape: (n_timestamps, n_assets)
-                - Content: Price series for each asset, NaN indicates missing data
-                - Index: Timestamp index (datetime64 type)
-                - Columns: Asset names
-                - Example:
-                    ```
-                                AAPL      MSFT      GOOG
-                    2023-01-01  150.0    250.0    2800.0
-                    2023-01-02  152.0    251.0    2810.0
-                    ```
-
-        Returns:
-            np.ndarray: Hayashi-Yoshida covariance matrix
-                - Shape: (n_assets, n_assets)
-                - Content: Symmetric covariance matrix, diagonal elements are variances,
-                  off-diagonal elements are covariances
-                - dtype: np.float64
-                - Example:
-                    ```
-                    [[0.04, 0.02, 0.01],
-                     [0.02, 0.03, 0.015],
-                     [0.01, 0.015, 0.05]]
-                    ```
-
-        Raises:
-            ValueError: If input DataFrame is empty or has insufficient assets
-            TypeError: If input is not a pandas DataFrame
-
-        Example:
-            >>> estimator = HayashiYoshidaEstimator()
-            >>> price_data = pd.DataFrame({
-            ...     'AAPL': [150.0, 152.0, 151.0, 153.0],
-            ...     'MSFT': [250.0, 251.0, 252.0, 253.0]
-            ... }, index=pd.date_range('2023-01-01', periods=4, freq='D'))
-            >>> cov_matrix = HayashiYoshidaEstimator.compute_covariance(price_data)
-            >>> cov_matrix.shape
-            (2, 2)
-            >>> np.allclose(cov_matrix, cov_matrix.T)  # Should be symmetric
-            True
-
-        Note:
-            - The algorithm is robust to missing data (NaN values are automatically skipped)
-            - Time complexity is O(n_assets² * n_returns), suitable for moderate asset counts
-            - Returns are computed as log returns: log(p_t / p_{t-1})
-        """
+    def compute_covariance_pandas(price_df: pd.DataFrame, assets: List[str]) -> np.ndarray:
         if not isinstance(price_df, pd.DataFrame):
             raise TypeError("Input must be a pandas DataFrame")
             
         n = len(assets)
-        
-        # 如果切片为空，或者资产数不足，直接返回 0 矩阵
         if price_df.empty or n < 2:
             return np.zeros((n, n), dtype=np.float64)
 
@@ -395,20 +381,33 @@ class HayashiYoshidaEstimator:
         max_len = 0
         
         # 1. 从长表中提取各资产的独立异步事件流，并寻找最大长度用于矩阵填充
+        # Optimized: pre-compute asset_name as numpy array for fast comparison
+        asset_names = price_df["asset_name"].values
+        mid_prices = price_df["mid_price"].values
+        times = price_df.index.values.astype(np.int64)
+        
         for col in assets:
-            # 利用布尔索引直接抽出该资产的纯异步 tick 流
-            series = price_df[price_df["asset_name"] == col]["mid_price"].dropna()
-            series = series[series > 0.0]
+            # Use numpy boolean mask instead of pandas filter (much faster)
+            mask = asset_names == col
+            prices = mid_prices[mask]
+            times_masked = times[mask]
             
-            # 计算 returns 需要至少 2 个点
-            length = len(series) - 1 if len(series) >= 2 else 0
+            # Filter valid prices (> 0 and not NaN)
+            valid_mask = (prices > 0.0) & ~np.isnan(prices)
+            clean_prices = prices[valid_mask]
+            clean_times = times_masked[valid_mask]
+            
+            # Calculate returns need at least 2 points
+            length = len(clean_prices) - 1 if len(clean_prices) >= 2 else 0
+            if length > 0:
+                series = pd.Series(clean_prices, 
+                                   index=pd.DatetimeIndex(clean_times, name='time'),
+                                   name='mid_price')
+            else:
+                series = pd.Series([], dtype=np.float64)
             valid_series.append((series, length))
             if length > max_len:
                 max_len = length
-                
-        # 如果没有任何一个资产有足够的 tick 计算收益，直接返回 0 矩阵
-        if max_len == 0:
-            return np.zeros((n, n), dtype=np.float64)
             
         # 2. 预分配连续的 numpy 内存块供 Numba 高效计算
         starts = np.zeros((n, max_len), dtype=np.int64)
@@ -432,6 +431,113 @@ class HayashiYoshidaEstimator:
         # 注意：外部的 _compute_hy_matrix_numba 函数无需任何修改
         return _compute_hy_matrix_numba(starts, ends, returns, lengths)
 
+    @staticmethod
+    def compute_covariance(times: np.ndarray, asset_names: np.ndarray, mid_prices: np.ndarray, assets: List[str]) -> np.ndarray:
+        n = len(assets)
+        if len(times) == 0 or n < 2:
+            return np.zeros((n, n), dtype=np.float64)
+
+        valid_series = []
+        max_len = 0
+        
+        for col in assets:
+            mask = asset_names == col
+            prices = mid_prices[mask]
+            times_masked = times[mask]
+            
+            # Filter valid prices (> 0 and not NaN)
+            valid_mask = (prices > 0.0) & ~np.isnan(prices)
+            clean_prices = prices[valid_mask]
+            clean_times = times_masked[valid_mask]
+            
+            # 直接存取 Numpy 数组，完全干掉 pd.Series 实例化
+            length = len(clean_prices) - 1 if len(clean_prices) >= 2 else 0
+            valid_series.append((clean_times, clean_prices, length))
+            
+            if length > max_len:
+                max_len = length
+            
+        starts = np.zeros((n, max_len), dtype=np.int64)
+        ends = np.zeros((n, max_len), dtype=np.int64)
+        returns = np.zeros((n, max_len), dtype=np.float64)
+        lengths = np.zeros(n, dtype=np.int64)
+        
+        for i, (clean_times, clean_prices, length) in enumerate(valid_series):
+            if length > 0:
+                rets = np.log(clean_prices[1:] / clean_prices[:-1])
+                starts[i, :length] = clean_times[:-1]
+                ends[i, :length] = clean_times[1:]
+                returns[i, :length] = rets
+                lengths[i] = length
+                
+        # Numba 多核计算：这才是真正的性能核心
+        return _compute_hy_matrix_numba(starts, ends, returns, lengths)
+
+    @classmethod
+    def compute_correlation_pandas(cls, price_df: pd.DataFrame, assets: List[str]) -> np.ndarray:
+        """Compute Hayashi-Yoshida correlation matrix from price data.
+
+        End-to-end computation of correlation matrix using the Hayashi-Yoshida
+        estimator. First computes the covariance matrix, then converts to
+        correlation matrix with numerical regularization.
+
+        Args:
+            price_df (pd.DataFrame): Time series of asset prices
+                - Shape: (n_timestamps, n_assets)
+                - Content: Price series for each asset
+                - Index: Timestamp index
+                - Columns: Asset names
+                - Example:
+                    ```
+                                AAPL      MSFT
+                    2023-01-01  150.0    250.0
+                    2023-01-02  152.0    251.0
+                    ```
+
+        Returns:
+            np.ndarray: Hayashi-Yoshida correlation matrix
+                - Shape: (n_assets, n_assets)
+                - Content: Symmetric correlation matrix with values in [-1, 1]
+                - dtype: np.float64
+                - Example:
+                    ```
+                    [[1.0, 0.85],
+                     [0.85, 1.0]]
+                    ```
+
+        Raises:
+            ValueError: If input DataFrame is empty or has insufficient data
+            TypeError: If input is not a pandas DataFrame
+
+        Example:
+            >>> estimator = HayashiYoshidaEstimator()
+            >>> price_data = pd.DataFrame({
+            ...     'AAPL': [150.0, 152.0, 151.0, 153.0],
+            ...     'MSFT': [250.0, 251.0, 252.0, 253.0]
+            ... }, index=pd.date_range('2023-01-01', periods=4, freq='D'))
+            >>> corr_matrix = estimator.compute_correlation(price_data)
+            >>> corr_matrix.shape
+            (2, 2)
+            >>> np.allclose(corr_matrix, corr_matrix.T)  # Symmetric
+            True
+            >>> np.allclose(np.diag(corr_matrix), 1.0)  # Diagonal is 1
+            True
+
+        Note:
+            - Applies small regularization (1e-6) to diagonal for numerical stability
+            - Suitable for asynchronous high-frequency data
+            - Returns are computed as log returns
+        """
+        cov_mat = cls.compute_covariance(price_df, assets)
+        cov_mat = cls.make_psd(cov_mat)
+        return cls.covariance_to_correlation(cov_mat)
+    
+    @classmethod
+    def compute_correlation(cls, times: np.ndarray, asset_names: np.ndarray, mid_prices: np.ndarray, assets: List[str]) -> np.ndarray:
+        cov_mat = cls.compute_covariance(times, asset_names, mid_prices, assets)
+        cov_mat = cls.make_psd(cov_mat)
+        return cls.covariance_to_correlation(cov_mat)
+    
     @staticmethod
     def covariance_to_correlation(cov_mat: np.ndarray) -> np.ndarray:
         """Convert covariance matrix to correlation matrix.
@@ -507,586 +613,225 @@ class HayashiYoshidaEstimator:
         eigenvalues = np.maximum(eigenvalues, epsilon)
         psd_cov = eigenvectors @ np.diag(eigenvalues) @ eigenvectors.T
         return psd_cov
-    
-    @classmethod
-    def compute_correlation(cls, price_df: pd.DataFrame, assets: List[str]) -> np.ndarray:
-        """Compute Hayashi-Yoshida correlation matrix from price data.
-
-        End-to-end computation of correlation matrix using the Hayashi-Yoshida
-        estimator. First computes the covariance matrix, then converts to
-        correlation matrix with numerical regularization.
-
-        Args:
-            price_df (pd.DataFrame): Time series of asset prices
-                - Shape: (n_timestamps, n_assets)
-                - Content: Price series for each asset
-                - Index: Timestamp index
-                - Columns: Asset names
-                - Example:
-                    ```
-                                AAPL      MSFT
-                    2023-01-01  150.0    250.0
-                    2023-01-02  152.0    251.0
-                    ```
-
-        Returns:
-            np.ndarray: Hayashi-Yoshida correlation matrix
-                - Shape: (n_assets, n_assets)
-                - Content: Symmetric correlation matrix with values in [-1, 1]
-                - dtype: np.float64
-                - Example:
-                    ```
-                    [[1.0, 0.85],
-                     [0.85, 1.0]]
-                    ```
-
-        Raises:
-            ValueError: If input DataFrame is empty or has insufficient data
-            TypeError: If input is not a pandas DataFrame
-
-        Example:
-            >>> estimator = HayashiYoshidaEstimator()
-            >>> price_data = pd.DataFrame({
-            ...     'AAPL': [150.0, 152.0, 151.0, 153.0],
-            ...     'MSFT': [250.0, 251.0, 252.0, 253.0]
-            ... }, index=pd.date_range('2023-01-01', periods=4, freq='D'))
-            >>> corr_matrix = estimator.compute_correlation(price_data)
-            >>> corr_matrix.shape
-            (2, 2)
-            >>> np.allclose(corr_matrix, corr_matrix.T)  # Symmetric
-            True
-            >>> np.allclose(np.diag(corr_matrix), 1.0)  # Diagonal is 1
-            True
-
-        Note:
-            - Applies small regularization (1e-6) to diagonal for numerical stability
-            - Suitable for asynchronous high-frequency data
-            - Returns are computed as log returns
-        """
-        cov_mat = cls.compute_covariance(price_df, assets)
-        cov_mat = cls.make_psd(cov_mat)
-        return cls.covariance_to_correlation(cov_mat)
-    
-    
+        
 class DataProcessor:
-    """Processes raw price data for model training.
-
-    Handles preprocessing of financial time series data for correlation prediction
-    models. Includes methods for data cleaning, feature engineering, and sample
-    generation using sliding windows.
-
-    Attributes:
-        window_size (int): Size of rolling window for target computation
-        stride (int): Step size for sliding window
-        fill_method (str): Method to fill NaN values ('ffill', 'bfill', 'drop')
-
-    Example:
-        >>> processor = DataProcessor(window_size=100, stride=10, fill_method='ffill')
-        >>> price_df = pd.DataFrame({
-        ...     'AAPL': [150.0, 152.0, 151.0, 153.0, 152.5],
-        ...     'MSFT': [250.0, 251.0, 252.0, 253.0, 252.5]
-        ... }, index=pd.date_range('2023-01-01', periods=5, freq='D'))
-        >>> filled_prices = processor.prepare_data(price_df, ['AAPL', 'MSFT'])
-        >>> filled_prices.shape
-        (5, 2)
-    """
-
-    def __init__(self, window_size: int = 100, stride: int = 10, fill_method: str = "ffill"):
-        """Initialize the data processor with configuration parameters.
-
-        Args:
-            window_size (int): Size of rolling window for target computation
-                - Range: Positive integer > 0
-                - Default: 100
-                - Example: 100 (uses 100 time points for each sample)
-            stride (int): Step size for sliding window
-                - Range: Positive integer > 0
-                - Default: 10
-                - Example: 10 (slides window by 10 time points each step)
-            fill_method (str): Method to fill NaN values
-                - Options: 'ffill' (forward fill), 'bfill' (backward fill), 'drop'
-                - Default: 'ffill'
-                - Example: 'ffill' (fill missing values with last valid observation)
-
-        Raises:
-            ValueError: If window_size <= 0 or stride <= 0
-            ValueError: If fill_method not in ['ffill', 'bfill', 'drop']
-
-        Example:
-            >>> processor = DataProcessor(window_size=100, stride=10)
-            >>> processor.window_size
-            100
-            >>> processor.stride
-            10
-            >>> processor.fill_method
-            'ffill'
-        """
+    """[TRANSFORMER] Handles pandas logic: pivoting, resampling, and HY correlation math."""
+    
+    def __init__(self, bar_size: str = "1s", window_size: int = 100, stride: int = 10, fill_method: str = "ffill", target_horizon: int = 60):
+        self.bar_size = bar_size
         self.window_size = window_size
         self.stride = stride
         self.fill_method = fill_method
+        self.target_horizon = target_horizon
 
-    def prepare_data(
-        self, price_df: pd.DataFrame, asset_cols: List[str]
-    ) -> pd.DataFrame:
-        """Prepare price data by handling missing values using specified fill method.
+    def _raw_to_bars_and_ticks(self, df: pd.DataFrame, available_assets: list) -> Tuple[pd.DataFrame, pd.DataFrame]:
+        mask = df["symbol"].isin(SYMBOL_MAP)
+        if not mask.any():
+            return pd.DataFrame(), pd.DataFrame()
 
-        Cleans and prepares raw price data by selecting relevant columns, converting
-        to numeric types, and filling missing values according to the configured
-        fill_method.
+        valid_data = df[mask].copy()
+        
+        # 丢弃脏数据
+        valid_data = valid_data[(valid_data["bestBid"] > 0) & (valid_data["bestOffer"] > 0)].copy()
+        if valid_data.empty: return pd.DataFrame(), pd.DataFrame()
 
-        Args:
-            price_df (pd.DataFrame): Raw price DataFrame
-                - Shape: (n_timestamps, n_columns)
-                - Content: Raw price data, may contain non-numeric values or NaN
-                - Index: Timestamp index
-                - Columns: May include non-asset columns
-                - Example:
-                    ```
-                                AAPL      MSFT    Volume
-                    2023-01-01  150.0    250.0    1000000
-                    2023-01-02  NaN      251.0    1200000
-                    ```
-            asset_cols (List[str]): List of asset column names to process
-                - Shape: (n_assets,)
-                - Content: Column names corresponding to assets
-                - Example: ['AAPL', 'MSFT', 'GOOG']
+        # 快速构建列
+        valid_data["asset_name"] = [SYMBOL_MAP[s] + "_" + str(c) for s, c in zip(valid_data["symbol"], valid_data["contract"])]
+        valid_data = valid_data[valid_data["asset_name"].isin(set(available_assets))].copy()
+        if valid_data.empty: return pd.DataFrame(), pd.DataFrame()
 
-        Returns:
-            pd.DataFrame: Cleaned and filled price DataFrame
-                - Shape: (n_timestamps, n_assets)
-                - Content: Numeric price data with NaN values filled
-                - Index: Same as input price_df index
-                - Columns: asset_cols
-                - dtype: np.float64
-                - Example:
-                    ```
-                                AAPL      MSFT
-                    2023-01-01  150.0    250.0
-                    2023-01-02  150.0    251.0  # NaN filled with forward fill
-                    ```
+        valid_data["mid_price"] = (valid_data["bestBid"] + valid_data["bestOffer"]) / 2.0
 
-        Raises:
-            ValueError: If asset_cols contains columns not in price_df
-            TypeError: If price_df is not a pandas DataFrame
+        features = ["mid_price", "bestBidSize", "bestOfferSize"]
+        mi = pd.MultiIndex.from_product([features, available_assets])
+        
+        # 提取 Tick (set_index 默认不排序，完美利用有序性)
+        tick_df = valid_data[["time", "asset_name", "mid_price"]].set_index("time")
 
-        Example:
-            >>> processor = DataProcessor(fill_method='ffill')
-            >>> raw_data = pd.DataFrame({
-            ...     'AAPL': [150.0, np.nan, 152.0],
-            ...     'MSFT': [250.0, 251.0, 252.0],
-            ...     'Volume': [1000000, 1200000, 1100000]
-            ... }, index=pd.date_range('2023-01-01', periods=3, freq='D'))
-            >>> filled = processor.prepare_data(raw_data, ['AAPL', 'MSFT'])
-            >>> filled.shape
-            (3, 2)
-            >>> filled.isna().sum().sum()  # Should have no NaN values
-            0
+        # 降频 -> C层去重(无排序O(N)) -> 纯二维重塑
+        valid_data["bar_time"] = valid_data["time"].dt.floor(self.bar_size)
+        last_ticks = valid_data.drop_duplicates(subset=["bar_time", "asset_name"], keep="last")
+        
+        # 注意：pivot 方法在 Pandas 源码中会有一个轻量级的 index 重组
+        # 但因为此时 last_ticks 已经被极度压缩（例如1秒只有几行），这个开销已近乎为0
+        price_df = last_ticks.pivot(index="bar_time", columns="asset_name", values=features)
+        
+        price_df = price_df.reindex(columns=mi)
+        price_df.index.name = "time"
+        
+        return price_df, tick_df
 
-        Note:
-            - Non-numeric values are coerced to NaN using pd.to_numeric
-            - For 'ffill': forward fill then backward fill (to handle leading NaN)
-            - For 'bfill': backward fill only
-            - For 'drop': rows with any NaN are removed
-        """
+    def clean_data(self, price_df: pd.DataFrame, asset_cols: List[str]) -> pd.DataFrame:
         if isinstance(price_df.columns, pd.MultiIndex):
-            data = price_df.loc[:, (slice(None), asset_cols)].copy()
-            for col in data.columns:
-                data[col] = pd.to_numeric(data[col], errors="coerce")
+            features = price_df.columns.get_level_values(0).unique()
+            mi = pd.MultiIndex.from_product([features, asset_cols])
+            data = price_df.reindex(columns=mi).copy()
         else:
-            data = price_df[asset_cols].copy()
-            for col in asset_cols:
-                data[col] = pd.to_numeric(data[col], errors="coerce")
+            data = price_df.reindex(columns=asset_cols).copy()
+            
+        for col in data.columns:
+            data[col] = pd.to_numeric(data[col], errors="coerce")
 
-        # 【核心终极修复】：在做任何填充之前，把所有小于等于 0 的物理脏价格全部变成 NaN！
-        # 这样它们就会被后续的 ffill/bfill 当作缺失数据，用前后相邻的正常价格覆盖掉。
-        data[data <= 0.0] = np.nan
-
-        # 此时数据中只有正数和 NaN，安全进行前后填补
-        if self.fill_method == "ffill":
-            filled_prices = data.ffill().bfill()
-            # 兜底：如果整列全是无效数据，设为 1.0，使其对数收益率为 0
-            filled_prices = filled_prices.fillna(1.0)
+        if isinstance(data.columns, pd.MultiIndex):
+            if "mid_price" in data.columns.levels[0]:
+                mid = data["mid_price"].copy()
+                mid[mid <= 0.0] = np.nan
+                data["mid_price"] = mid
         else:
-            filled_prices = data.dropna()
+            data[data <= 0.0] = np.nan
 
-        return filled_prices
+        return data.ffill() if self.fill_method == "ffill" else data.dropna()
 
     def compute_log_returns(self, price_df: pd.DataFrame) -> pd.DataFrame:
-        """Compute logarithmic returns from price data.
-
-        Calculates log returns as: r_t = log(p_t / p_{t-1}). Missing returns
-        (first period and NaN values) are filled with 0.
-
-        Args:
-            price_df (pd.DataFrame): Price DataFrame
-                - Shape: (n_timestamps, n_assets)
-                - Content: Price series, should not contain NaN after filling
-                - Index: Timestamp index
-                - Columns: Asset names
-                - dtype: np.float64
-                - Example:
-                    ```
-                                AAPL      MSFT
-                    2023-01-01  150.0    250.0
-                    2023-01-02  152.0    251.0
-                    2023-01-03  151.0    252.0
-                    ```
-
-        Returns:
-            pd.DataFrame: Logarithmic returns DataFrame
-                - Shape: (n_timestamps, n_assets)
-                - Content: Log returns, first row is 0 (no previous price)
-                - Index: Same as input price_df index
-                - Columns: Same as input price_df columns
-                - dtype: np.float64
-                - Example:
-                    ```
-                                AAPL        MSFT
-                    2023-01-01  0.000000    0.000000
-                    2023-01-02  0.013158    0.003984
-                    2023-01-03 -0.006579    0.003976
-                    ```
-
-        Raises:
-            ValueError: If price_df contains negative or zero prices
-            TypeError: If price_df is not a pandas DataFrame
-
-        Example:
-            >>> processor = DataProcessor()
-            >>> prices = pd.DataFrame({
-            ...     'AAPL': [150.0, 152.0, 151.0],
-            ...     'MSFT': [250.0, 251.0, 252.0]
-            ... }, index=pd.date_range('2023-01-01', periods=3, freq='D'))
-            >>> returns = processor.compute_log_returns(prices)
-            >>> returns.shape
-            (3, 2)
-            >>> returns.iloc[0].sum()  # First row should be 0
-            0.0
-
-        Note:
-            - Returns are computed as: log(p_t / p_{t-1})
-            - First period return is 0 (no previous price)
-            - NaN values in input result in NaN returns, then filled with 0
-            - Assumes prices are positive (log of negative or zero is undefined)
-        """
         if isinstance(price_df.columns, pd.MultiIndex):
             returns = pd.DataFrame(index=price_df.index, columns=price_df.columns)
             features = price_df.columns.levels[0]
-            if "mid_price" in features:
-                returns["mid_price"] = np.log(price_df["mid_price"] / price_df["mid_price"].shift(1)).fillna(0)
-            if "bestBidSize" in features:
+            if "mid_price" in features: 
+                # 【修复3】安全计算对数收益率，彻底杜绝除以0导致的 inf 溢出
+                ret = np.log(price_df["mid_price"] / price_df["mid_price"].shift(1))
+                returns["mid_price"] = ret.replace([np.inf, -np.inf], 0).fillna(0)
+            if "bestBidSize" in features: 
                 returns["bestBidSize"] = np.log(price_df["bestBidSize"].fillna(0) + 1)
-            if "bestOfferSize" in features:
+            if "bestOfferSize" in features: 
                 returns["bestOfferSize"] = np.log(price_df["bestOfferSize"].fillna(0) + 1)
             return returns
         else:
-            returns = np.log(price_df / price_df.shift(1)).fillna(0)
-            return returns
+            returns = np.log(price_df / price_df.shift(1))
+            return returns.replace([np.inf, -np.inf], 0).fillna(0)
 
-    def create_samples(
-        self, filled_prices: pd.DataFrame, raw_tick_df: pd.DataFrame, asset_cols: List[str]
-    ) -> Tuple[np.ndarray, np.ndarray]:
-        """Create training samples for correlation prediction.
-
-        Generates supervised learning samples where:
-        - X: Past window of log returns (features)
-        - Y: Hayashi-Yoshida correlation matrix for the next window (target)
-
-        Uses a sliding window approach with configurable window_size and stride.
-        The target correlation matrix is computed from raw tick data for accuracy,
-        while features are computed from filled price data for consistency.
-
-        Args:
-            filled_prices (pd.DataFrame): Forward-filled sampled price data
-                - Shape: (n_timestamps, n_assets)
-                - Content: Regularly sampled prices with NaN values filled
-                - Index: Regular time intervals
-                - Columns: asset_cols
-                - Example:
-                    ```
-                                AAPL      MSFT
-                    2023-01-01  150.0    250.0
-                    2023-01-02  152.0    251.0
-                    ```
-            raw_tick_df (pd.DataFrame): Raw tick price data with exact times and NaNs
-                - Shape: (n_ticks, n_assets)
-                - Content: Raw tick-level prices, contains NaN for missing ticks
-                - Index: Irregular timestamps (actual trade times)
-                - Columns: asset_cols
-                - Example:
-                    ```
-                                AAPL      MSFT
-                    2023-01-01 09:30:01  150.0    250.0
-                    2023-01-01 09:30:02  NaN      251.0
-                    ```
-            asset_cols (List[str]): List of asset column names
-                - Shape: (n_assets,)
-                - Content: Asset names to include in samples
-                - Example: ['AAPL', 'MSFT', 'GOOG']
-
-        Returns:
-            Tuple[np.ndarray, np.ndarray]: (X_data, Y_data) training samples
-                - X_data: Input feature array of past returns
-                    - Shape: (n_samples, window_size, n_assets)
-                    - Content: Log returns for past window_size periods
-                    - dtype: np.float32
-                    - Example: For 100 samples, window_size=10, 2 assets:
-                      shape = (100, 10, 2)
-                - Y_data: Target correlation matrix array
-                    - Shape: (n_samples, n_assets, n_assets)
-                    - Content: Hayashi-Yoshida correlation matrices
-                    - dtype: np.float32
-                    - Example: For 100 samples, 2 assets:
-                      shape = (100, 2, 2)
-
-        Raises:
-            ValueError: If no samples can be generated (check window_size and data length)
-            ValueError: If filled_prices and raw_tick_df have incompatible indices
-            TypeError: If inputs are not pandas DataFrames
-
-        Example:
-            >>> processor = DataProcessor(window_size=10, stride=5)
-            >>> filled_prices = pd.DataFrame({
-            ...     'AAPL': np.random.randn(100),
-            ...     'MSFT': np.random.randn(100)
-            ... }, index=pd.date_range('2023-01-01', periods=100, freq='H'))
-            >>> raw_tick_df = pd.DataFrame({
-            ...     'AAPL': np.random.randn(200),
-            ...     'MSFT': np.random.randn(200)
-            ... }, index=pd.date_range('2023-01-01', periods=200, freq='30min'))
-            >>> X, Y = processor.create_samples(filled_prices, raw_tick_df, ['AAPL', 'MSFT'])
-            >>> X.shape[0] == Y.shape[0]  # Same number of samples
-            True
-            >>> X.shape[1] == processor.window_size  # Window size matches
-            True
-            >>> Y.shape[1] == Y.shape[2] == len(['AAPL', 'MSFT'])  # Square correlation matrices
-            True
-
-        Note:
-            - Number of samples: floor((n_timestamps - window_size) / stride) + 1
-            - Target correlation uses raw tick data for accurate asynchronous estimation
-            - Features use filled price data for consistent regular sampling
-            - Empty target windows are skipped (no sample generated)
-        """
-        # Compute log returns from filled prices
+    def process_data(self, filled_prices: pd.DataFrame, raw_tick_df: pd.DataFrame, asset_cols: List[str]) -> Tuple[np.ndarray, np.ndarray, List[pd.Timestamp]]:
         clean_returns = self.compute_log_returns(filled_prices)
-
-        X_data = []
-        Y_data = []
-
-
+        X_data, Y_data, timestamps = [], [], []
         total_sampled = len(filled_prices)
 
+        # ==========================================
+        # 1. 循环前：将所有 Pandas 数据彻底降级为 NumPy 数组
+        # ==========================================
+        
+        # 提取特征数组 (X)
+        is_multi = isinstance(clean_returns.columns, pd.MultiIndex)
+        if is_multi:
+            # 提前取好 numpy 的 values，杜绝循环内的 iloc
+            def get_arr(feat):
+                if feat in clean_returns.columns.levels[0]:
+                    return clean_returns[feat][asset_cols].values
+                return np.zeros((total_sampled, len(asset_cols)), dtype=np.float32)
+                
+            arr_mid = get_arr("mid_price")
+            arr_bid = get_arr("bestBidSize")
+            arr_off = get_arr("bestOfferSize")
+        else:
+            arr_single = clean_returns[asset_cols].values
+
+        # 提取目标数组 (Y)
+        tick_times = raw_tick_df.index.values.astype(np.int64)
+        tick_assets = raw_tick_df["asset_name"].values
+        tick_prices = raw_tick_df["mid_price"].values
+        
+        # 提取时间轴用于边界判断
+        bar_times_int = filled_prices.index.values.astype(np.int64)
+        bar_times_pd = filled_prices.index # 用于最后的 timestamp 记录
+
+        # ==========================================
+        # 2. 极速循环：内部 100% 纯 Numpy 内存切片
+        # ==========================================
         for t in range(self.window_size, total_sampled, self.stride):
-            # Input: past window of returns
-            if isinstance(clean_returns.columns, pd.MultiIndex):
-                # values is (window, n_features * n_assets)
-                # Reshape and transpose to (window, n_assets, n_features)
-                n_features = len(clean_returns.columns.levels[0])
-                n_assets = len(asset_cols)
-                x_val = clean_returns.iloc[t - self.window_size : t].values
-                x_window = x_val.reshape(self.window_size, n_features, n_assets).transpose(0, 2, 1)
-
-                # NOTE: Raw feature values are passed through without manual
-                # scaling.  The model's per-window z-score normalization
-                # (BaseModel._zscore_normalize) automatically brings all
-                # features to O(1), balancing mid_price log-returns (~1e-5)
-                # against log(size+1) features (~5-15) without hardcoded
-                # constants that previously caused Cholesky exp() overflow.
-            else:
-                x_window = clean_returns.iloc[t - self.window_size : t].values
-
-            # Target: HY correlation for next window (using raw prices with NaN)
-            if t + self.window_size - 1 >= total_sampled:
+            if t + self.target_horizon - 1 >= total_sampled: 
                 break
                 
-            target_start_time = filled_prices.index[t]
-            target_end_time = filled_prices.index[t + self.window_size - 1]
-            
-            target_window = raw_tick_df.loc[target_start_time : target_end_time]
+            # --- 构建 X 窗口 (彻底抛弃 .iloc) ---
+            start_x = t - self.window_size
+            if is_multi:
+                x_window = np.zeros((self.window_size, len(asset_cols), 3), dtype=np.float32)
+                # 纯粹的连续内存拷贝，纳秒级！
+                x_window[:, :, 0] = arr_mid[start_x:t]
+                x_window[:, :, 1] = arr_bid[start_x:t]
+                x_window[:, :, 2] = arr_off[start_x:t]
+            else:
+                x_window = arr_single[start_x:t]
 
-            if target_window.empty:
+            # --- 构建 Y 窗口 ---
+            target_start_time_int = bar_times_int[t]
+            target_end_time_int = bar_times_int[t + self.target_horizon - 1]
+            
+            start_idx = np.searchsorted(tick_times, target_start_time_int, side='left')
+            end_idx = np.searchsorted(tick_times, target_end_time_int, side='right')
+
+            if start_idx >= end_idx: 
                 continue
 
-            # Compute HY correlation matrix
-            hy_corr = HayashiYoshidaEstimator.compute_correlation(target_window, assets=asset_cols)
+            window_times = tick_times[start_idx:end_idx]
+            window_assets = tick_assets[start_idx:end_idx]
+            window_prices = tick_prices[start_idx:end_idx]
+
+            # 计算 HY 矩阵
+            hy_corr = HayashiYoshidaEstimator.compute_correlation(window_times, window_assets, window_prices, assets=asset_cols)
 
             X_data.append(x_window)
             Y_data.append(hy_corr)
+            timestamps.append(bar_times_pd[t + self.target_horizon - 1])
 
-        if len(X_data) == 0:
-            raise ValueError("No samples generated. Check window_size and data length.")
+        if not X_data: raise ValueError("No samples generated.")
 
-        X_data = np.array(X_data, dtype=np.float32)
-        Y_data = np.array(Y_data, dtype=np.float32)
+        return np.array(X_data, dtype=np.float32), np.array(Y_data, dtype=np.float32), timestamps
 
-        return X_data, Y_data
-
-    def split_data(
-        self, X: np.ndarray, Y: np.ndarray, train_split: float = 0.8
-    ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-        """Split dataset into training and testing subsets.
-
-        Performs a simple time-based split (preserving temporal order) of the
-        generated samples. Assumes samples are already in chronological order.
-
-        Args:
-            X (np.ndarray): Input feature data
-                - Shape: (n_samples, window_size, n_assets)
-                - Content: Past window of log returns
-                - dtype: np.float32
-                - Example: shape = (1000, 100, 5) for 1000 samples, 100 time points, 5 assets
-            Y (np.ndarray): Target correlation matrix data
-                - Shape: (n_samples, n_assets, n_assets)
-                - Content: Hayashi-Yoshida correlation matrices
-                - dtype: np.float32
-                - Example: shape = (1000, 5, 5) for 1000 samples, 5 assets
-            train_split (float): Fraction of data to use for training
-                - Range: (0, 1)
-                - Default: 0.8
-                - Example: 0.8 (80% training, 20% testing)
-
-        Returns:
-            Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]: Split datasets
-                - X_train: Training input features
-                    - Shape: (n_train_samples, window_size, n_assets)
-                    - Example: For 1000 total samples and train_split=0.8:
-                      shape = (800, window_size, n_assets)
-                - X_test: Testing input features
-                    - Shape: (n_test_samples, window_size, n_assets)
-                    - Example: shape = (200, window_size, n_assets)
-                - Y_train: Training target correlation matrices
-                    - Shape: (n_train_samples, n_assets, n_assets)
-                    - Example: shape = (800, n_assets, n_assets)
-                - Y_test: Testing target correlation matrices
-                    - Shape: (n_test_samples, n_assets, n_assets)
-                    - Example: shape = (200, n_assets, n_assets)
-
-        Raises:
-            ValueError: If X and Y have different number of samples
-            ValueError: If train_split not in (0, 1)
-            ValueError: If X or Y are empty
-
-        Example:
-            >>> processor = DataProcessor()
-            >>> X = np.random.randn(100, 10, 2)  # 100 samples, window_size=10, 2 assets
-            >>> Y = np.random.randn(100, 2, 2)   # 100 correlation matrices
-            >>> X_train, X_test, Y_train, Y_test = processor.split_data(X, Y, train_split=0.7)
-            >>> X_train.shape[0] + X_test.shape[0] == X.shape[0]  # All samples accounted for
-            True
-            >>> X_train.shape[0] / X.shape[0]  # Should be approximately 0.7
-            0.7
-
-        Note:
-            - Split is performed by simple index slicing (preserves temporal order)
-            - No shuffling is performed to maintain time series structure
-            - Logs the number of training and testing samples
-        """
-        split_idx = int(len(X) * train_split)
-
-        X_train, X_test = X[:split_idx], X[split_idx:]
-        Y_train, Y_test = Y[:split_idx], Y[split_idx:]
-
-        logger.info(f"Train: {len(X_train)} samples, Test: {len(X_test)} samples")
-
-        return X_train, X_test, Y_train, Y_test
+    def iter_process(self, raw_stream: Iterator[pd.DataFrame], available_assets: list):
+        price_buffer = []
+        tick_buffer = []
+        accumulated_price_len = 0
+        
+        for raw_chunk in raw_stream:
+            # 1. 转换当前小块
+            price_df, tick_df = self._raw_to_bars_and_ticks(raw_chunk, available_assets)
+            
+            if price_df.empty:
+                continue
+                
+            # 2. 追加到纯 Python 列表，避免 Pandas 内存拷贝
+            price_buffer.append(price_df)
+            tick_buffer.append(tick_df)
+            accumulated_price_len += len(price_df)
+            
+            required_len = self.window_size + self.target_horizon
+            
+            # 3. 只有当积累的数据长度达标时，才进行一次 pd.concat
+            if accumulated_price_len >= required_len:
+                combined_price = pd.concat(price_buffer)
+                combined_price = combined_price[~combined_price.index.duplicated(keep="last")].sort_index()
+                combined_tick = pd.concat(tick_buffer)
+                filled_prices = self.clean_data(combined_price, available_assets)
+                
+                try:
+                    X_chunk, Y_chunk, T_chunk = self.process_data(filled_prices, combined_tick, available_assets)
+                    yield X_chunk, Y_chunk, T_chunk
+                except ValueError:
+                    pass 
+                
+                L = len(combined_price)
+                t_last_processed = self.window_size
+                
+                while t_last_processed + self.target_horizon - 1 < L:
+                    t_last_processed += self.stride
+                    
+                t_last_processed -= self.stride 
+                t_next_start = t_last_processed + self.stride
+                keep_start_idx = t_next_start - self.window_size
+                
+                remainder_price = combined_price.iloc[keep_start_idx:].copy()
+                cutoff_time = remainder_price.index[0]
+                
+                remainder_tick = combined_tick[combined_tick.index >= cutoff_time].copy()
+                price_buffer = [remainder_price]
+                tick_buffer = [remainder_tick]
+                
+                accumulated_price_len = len(remainder_price)
 
 
 class CorrelationMatrix:
-    """Utility class for correlation matrix operations.
-
-    Provides static methods for common correlation matrix operations, including
-    rolling correlation computation and mask generation for matrix manipulation.
-
-    Attributes:
-        None (all methods are static)
-
-    Example:
-        >>> prices = pd.DataFrame({
-        ...     'AAPL': np.random.randn(100),
-        ...     'MSFT': np.random.randn(100),
-        ...     'GOOG': np.random.randn(100)
-        ... }, index=pd.date_range('2023-01-01', periods=100, freq='D'))
-        >>> rolling_corrs = CorrelationMatrix.compute_rolling(
-        ...     prices, window=20, asset_col='AAPL', other_cols=['MSFT', 'GOOG']
-        ... )
-        >>> rolling_corrs.shape
-        (100, 2)
-    """
-
     @staticmethod
     def compute_rolling(
         prices: pd.DataFrame, window: int, asset_col: str, other_cols: List[str]
     ) -> pd.DataFrame:
-        """Compute rolling correlation between a reference asset and other assets.
-
-        Calculates rolling pairwise correlations between a reference asset and
-        a list of other assets using log returns and pandas rolling window.
-
-        Args:
-            prices (pd.DataFrame): Price DataFrame for all assets
-                - Shape: (n_timestamps, n_assets)
-                - Content: Price series for multiple assets
-                - Index: Timestamp index
-                - Columns: Asset names including asset_col and other_cols
-                - Example:
-                    ```
-                                AAPL      MSFT      GOOG
-                    2023-01-01  150.0    250.0    2800.0
-                    2023-01-02  152.0    251.0    2810.0
-                    ```
-            window (int): Rolling window size for correlation calculation
-                - Range: Positive integer > 1
-                - Example: 20 (20-period rolling window)
-            asset_col (str): Reference asset column name
-                - Example: 'AAPL'
-            other_cols (List[str]): List of other asset column names to correlate with reference
-                - Shape: (n_other_assets,)
-                - Content: Column names of assets to correlate with asset_col
-                - Example: ['MSFT', 'GOOG']
-
-        Returns:
-            pd.DataFrame: Rolling correlation DataFrame
-                - Shape: (n_timestamps, n_other_assets)
-                - Content: Rolling correlations between asset_col and each other asset
-                - Index: Same as input prices index
-                - Columns: other_cols
-                - dtype: np.float64
-                - Example:
-                    ```
-                                MSFT      GOOG
-                    2023-01-01  NaN       NaN
-                    2023-01-02  NaN       NaN
-                    ... (first window-1 rows are NaN)
-                    2023-01-20  0.65      0.42
-                    2023-01-21  0.63      0.41
-                    ```
-
-        Raises:
-            ValueError: If asset_col not in prices columns
-            ValueError: If any other_cols not in prices columns
-            ValueError: If window <= 1
-
-        Example:
-            >>> prices = pd.DataFrame({
-            ...     'AAPL': np.random.randn(100),
-            ...     'MSFT': np.random.randn(100),
-            ...     'GOOG': np.random.randn(100)
-            ... }, index=pd.date_range('2023-01-01', periods=100, freq='D'))
-            >>> corrs = CorrelationMatrix.compute_rolling(
-            ...     prices, window=20, asset_col='AAPL', other_cols=['MSFT', 'GOOG']
-            ... )
-            >>> corrs.shape
-            (100, 2)
-            >>> corrs.columns.tolist()
-            ['MSFT', 'GOOG']
-
-        Note:
-            - First (window-1) rows will be NaN (insufficient data for full window)
-            - Uses log returns: log(p_t / p_{t-1})
-            - NaN values in returns are filled with 0 before correlation calculation
-            - Correlation values are bounded between -1 and 1
-        """
         returns = np.log(prices / prices.shift(1)).fillna(0)
 
         ref_returns = returns[asset_col]
@@ -1099,51 +844,5 @@ class CorrelationMatrix:
 
     @staticmethod
     def get_off_diagonal_mask(n: int, device: str = "cpu") -> np.ndarray:
-        """Generate boolean mask for off-diagonal elements of a square matrix.
-
-        Creates a lower triangular mask (excluding diagonal) that can be used to
-        select or operate on off-diagonal elements of correlation/covariance matrices.
-
-        Args:
-            n (int): Dimension of the square matrix
-                - Range: Positive integer > 0
-                - Example: 5 (for 5x5 matrix)
-            device (str): Device specification (currently only "cpu" supported)
-                - Options: "cpu"
-                - Default: "cpu"
-                - Example: "cpu"
-
-        Returns:
-            np.ndarray: Boolean mask for off-diagonal elements
-                - Shape: (n, n)
-                - Content: Boolean array where True indicates off-diagonal elements
-                  (lower triangular excluding diagonal)
-                - dtype: bool
-                - Example for n=3:
-                    ```
-                    [[False, False, False],
-                     [True,  False, False],
-                     [True,  True,  False]]
-                    ```
-
-        Raises:
-            ValueError: If n <= 0
-            ValueError: If device not "cpu" (other devices not yet supported)
-
-        Example:
-            >>> mask = CorrelationMatrix.get_off_diagonal_mask(3)
-            >>> mask.shape
-            (3, 3)
-            >>> mask.sum()  # Number of off-diagonal elements in lower triangle
-            3
-            >>> np.diag(mask).sum()  # Diagonal should be all False
-            0
-
-        Note:
-            - The mask selects the lower triangular part excluding the diagonal
-            - Useful for extracting unique correlation pairs from symmetric matrices
-            - For an n x n matrix, mask has n*(n-1)/2 True elements
-            - Currently only supports CPU tensors/arrays
-        """
         mask = np.tril(np.ones((n, n)), k=-1).astype(bool)
         return mask

@@ -13,12 +13,12 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
 from src.data import (
-    MetalDataFetcher,
     DataProcessor,
-    create_dataloaders,
     ArrowDataFetcher,
     create_time_split_dataloaders,
+    CacheManager,
 )
+
 from src.models import (
     SimpleNN,
     TimeSeriesTransformer,
@@ -58,7 +58,10 @@ from config.constants import (
     DEFAULT_SEED,
     DEFAULT_CHECKPOINT_DIR,
     DEFAULT_CACHE_DIR,
+    DEFAULT_TARGET_HORIZON,
 )
+
+from src.training.losses import WeightedOffDiagonalLoss 
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -85,7 +88,7 @@ def main(args):
     # Data fetching
     logger.info("Fetching data...")
     fetcher = ArrowDataFetcher(
-        data_path=args.arrow_path, bar_size=args.bar_size, max_tenors=args.n_tenors
+        data_path=args.arrow_path, max_tenors=args.n_tenors  # bar_size removed
     )
 
     # Safe schema discovery — reads a small sample via Arrow-native slice, no generator
@@ -102,10 +105,17 @@ def main(args):
 
     logger.info(f"Using streaming assets: {available_assets}")
 
-    processor = DataProcessor(window_size=args.window_size, stride=args.stride)
+    processor = DataProcessor(
+        bar_size=args.bar_size,  # bar_size moved here
+        window_size=args.window_size, 
+        stride=args.stride, 
+        target_horizon=args.target_size
+    )
 
     cache_dir = args.cache_dir if args.cache_dir else None  # None → auto-detect
     cache_enabled = not args.no_cache
+    
+    cache_manager = CacheManager(cache_enabled=cache_enabled) # Instantiate CacheManager
 
     dates_provided = all([args.train_start, args.train_end, args.test_start, args.test_end])
 
@@ -119,16 +129,15 @@ def main(args):
         train_loader, val_loader, test_loader = create_time_split_dataloaders(
             fetcher=fetcher,
             processor=processor,
+            cache_manager=cache_manager,  # Pass the new CacheManager
             available_assets=available_assets,
             train_start=args.train_start,
             train_end=args.train_end,
             test_start=args.test_start,
             test_end=args.test_end,
-            n_splits=args.n_splits,
-            fold_idx=args.fold_idx,
+            n_splits=1,
+            fold_idx=-1,
             batch_size=args.batch_size,
-            cache_dir=cache_dir,
-            cache_enabled=cache_enabled,
         )
     else:
         raise ValueError(
@@ -191,6 +200,21 @@ def main(args):
     else:
         raise ValueError(f"Unknown model: {args.model}")
 
+    # Load pre-trained weights if provided
+    if args.checkpoint_path:
+        checkpoint_path = Path(args.checkpoint_path)
+        if checkpoint_path.exists():
+            logger.info(f"Loading weights from {checkpoint_path}...")
+            checkpoint = torch.load(checkpoint_path, map_location=device)
+            state_dict = (
+                checkpoint["model_state_dict"] if "model_state_dict" in checkpoint else checkpoint
+            )
+            model.load_state_dict(state_dict)
+            logger.info("Model weights loaded successfully.")
+        else:
+            logger.error(f"Checkpoint file not found: {args.checkpoint_path}")
+            sys.exit(1)
+
     logger.info(f"Model: {model}")
 
     # Training config
@@ -207,6 +231,8 @@ def main(args):
         criterion = FisherZHuberLoss(delta=args.loss_delta)
     elif args.loss == "Stein":
         criterion = SteinLoss(eps=args.loss_eps)
+    elif args.loss == "WeightedOffDiagonal":
+        criterion = WeightedOffDiagonalLoss(threshold=args.loss_threshold, active_weight=args.active_weight, base_weight=args.base_weight)
     else:
         criterion = OffDiagonalLoss()
 
@@ -228,35 +254,6 @@ def main(args):
     results = trainer.train(epochs=args.epochs)
 
     logger.info(f"Training complete. Best loss: {results['best_loss']:.4f}")
-
-    # Compare with baseline
-    if args.compare_baseline:
-        logger.info("Comparing with EWMA baseline...")
-        baseline = EWMABaseline()
-        comparison = compare_with_baseline(model, baseline, test_loader, device)
-        logger.info(f"Model RMSE: {comparison['model_off_diag_rmse']:.4f}")
-        logger.info(f"Baseline RMSE: {comparison['baseline_off_diag_rmse']:.4f}")
-        logger.info(f"Improvement: {comparison['improvement']:.4f}")
-
-    # Compare with DCC-GARCH baseline
-    if args.compare_dcc_garch:
-        logger.info("Fitting DCC-GARCH(1,1) baseline...")
-        dcc_baseline = DCCGARCHBaseline()
-        # Collect training returns for fitting
-        train_returns = []
-        for batch_x, _ in train_loader:
-            train_returns.append(batch_x.numpy())
-            if len(train_returns) * args.batch_size > 5000:
-                break  # Use first ~5000 samples for fitting
-        train_returns = np.concatenate(train_returns, axis=0)
-        # Reshape: take the full concatenated window as a long return series
-        fit_returns = train_returns.reshape(-1, n_assets)
-        dcc_baseline.fit(fit_returns)
-
-        dcc_comparison = compare_with_baseline(model, dcc_baseline, test_loader, device)
-        logger.info(f"Model RMSE: {dcc_comparison['model_off_diag_rmse']:.4f}")
-        logger.info(f"DCC-GARCH RMSE: {dcc_comparison['baseline_off_diag_rmse']:.4f}")
-        logger.info(f"Improvement over DCC-GARCH: {dcc_comparison['improvement']:.4f}")
 
     # Save plots
     if args.plot:
@@ -295,9 +292,9 @@ def main(args):
         if args.model == "GraphTransformer":
             try:
                 plotter.plot_learned_graph(
-                    model.adj_mask[:n_assets, :n_assets],
-                    available_assets,
-                    save_path=Path(args.output_dir) / "learned_graph.png",
+                    attention_matrix=model.last_attention, 
+                    asset_names=available_assets,
+                    save_path=Path(args.output_dir) / "learned_lead_lag_graph.png",
                 )
                 logger.info("Learned graph visualized.")
             except Exception as e:
@@ -387,6 +384,7 @@ if __name__ == "__main__":
 
     # Training args
     parser.add_argument("--window_size", type=int, default=DEFAULT_WINDOW_SIZE)
+    parser.add_argument("--target_size", type=int, default=DEFAULT_TARGET_HORIZON)
     parser.add_argument("--stride", type=int, default=DEFAULT_STRIDE)
     parser.add_argument("--batch_size", type=int, default=DEFAULT_BATCH_SIZE_TRAIN)
     parser.add_argument("--epochs", type=int, default=DEFAULT_EPOCHS)
@@ -396,16 +394,23 @@ if __name__ == "__main__":
     parser.add_argument("--seed", type=int, default=DEFAULT_SEED)
 
     # Loss args
-    parser.add_argument("--loss", type=str, default="FisherZHuber", choices=["OffDiagonal", "FisherZHuber", "Stein"])
+    parser.add_argument("--loss", type=str, default="Stein", choices=["OffDiagonal", "FisherZHuber", "Stein", "WeightedOffDiagonal"])
     parser.add_argument("--loss_eps", type=float, default=1e-4, help="Epsilon for Stein loss regularization")
     parser.add_argument("--loss_delta", type=float, default=1.0, help="Delta for Huber loss in FisherZHuber")
+    parser.add_argument("--loss_threshold", type=float, default=0.05, help="Threshold for WeightedOffDiagonal loss")
+    parser.add_argument("--active_weight", type=float, default=10.0, help="Weight for active elements in WeightedOffDiagonal loss")
+    parser.add_argument("--base_weight", type=float, default=1.0, help="Weight for inactive elements in WeightedOffDiagonal loss")
 
     # Options
     parser.add_argument("--wandb", action="store_true", default=True)
-    parser.add_argument("--compare_baseline", action="store_true", default=True)
-    parser.add_argument("--compare_dcc_garch", action="store_true", default=True)
     parser.add_argument("--plot", action="store_true", default=True)
     parser.add_argument("--checkpoint_dir", type=str, default=DEFAULT_CHECKPOINT_DIR)
+    parser.add_argument(
+        "--checkpoint_path",
+        type=str,
+        default=None,
+        help="Path to pre-trained model weights to load before training.",
+    )
 
     args = parser.parse_args()
     main(args)

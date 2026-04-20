@@ -11,9 +11,14 @@ import os
 import matplotlib.dates as mdates
 from pathlib import Path
 from utils import * 
-from tqdm import tqdm 
+from tqdm import tqdm
 # Add parent directory to path
 sys.path.insert(0, str(Path(__file__).parent.parent))
+
+
+from src.visualization.plotter import CorrelationPlotter
+from src.data.cache_manager import * 
+
 
 from src.data import (
     ArrowDataFetcher,
@@ -45,11 +50,13 @@ from config.constants import (
     DEFAULT_SEED,
     DEFAULT_N_SPLITS,
     DEFAULT_K_MINUTES,
+    DEFAULT_TARGET_HORIZON,
 )
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
+plotter = CorrelationPlotter()  
 
 def main(args):
     set_seed(args.seed)
@@ -57,9 +64,16 @@ def main(args):
     logger.info(f"Using device: {device}")
 
     fetcher = ArrowDataFetcher(
-        data_path=args.arrow_path, bar_size=args.bar_size, max_tenors=args.n_tenors
+        data_path=args.arrow_path, max_tenors=args.n_tenors  # bar_size removed
     )
-    processor = DataProcessor(window_size=args.window_size, stride=args.stride)
+    processor = DataProcessor(
+        bar_size=args.bar_size,  # bar_size moved here
+        window_size=args.window_size, 
+        stride=args.stride, 
+        target_horizon=args.target_size
+    )
+    cache_manager = CacheManager(cache_enabled=False) # Instantiate CacheManager
+    
 
     discovered_assets = fetcher.peek_available_assets()
     available_assets = [col for col in args.assets if col in discovered_assets]
@@ -76,6 +90,7 @@ def main(args):
     _, _, test_loader = create_time_split_dataloaders(
         fetcher=fetcher,
         processor=processor,
+        cache_manager=cache_manager,  # Pass the new CacheManager
         available_assets=available_assets,
         train_start=args.train_start,
         train_end=args.train_end,
@@ -84,8 +99,6 @@ def main(args):
         n_splits=1,
         fold_idx=-1,
         batch_size=args.batch_size,
-        cache_dir=None,
-        cache_enabled=False,
     )
 
     if not args.checkpoint_path or not Path(args.checkpoint_path).exists():
@@ -141,7 +154,9 @@ def main(args):
     logger.info("Model weights loaded successfully.")
 
     ewma_baseline = EWMABaseline()
-
+    sample_idx = 0
+    ground_truth_corrs_list = [] # Add this here
+    logger.info("Starting backtest loop over test_loader...")
     metrics = {
         "ground_truth": {"vars": [], "rets": [], "weights": []},
         "model": {
@@ -165,7 +180,6 @@ def main(args):
         return np.sqrt(np.mean((pred_c[mask] - true_c[mask]) ** 2))
 
     sample_idx = 0
-    logger.info("Starting backtest loop over test_loader...")
 
     for batch_x, batch_y in tqdm(test_loader):
         # batch_x: (B, window, n_assets) 或 (B, window, n_assets, n_features)
@@ -186,13 +200,23 @@ def main(args):
             hist_vol = np.clip(hist_vol, a_min=1e-8, a_max=None)
 
             true_corr_mat = y_i.cpu().numpy()
-            if args.plot_paired_heatmaps:
-                metrics["ground_truth_corrs"] = metrics.get("ground_truth_corrs", [])
-                metrics["ground_truth_corrs"].append(true_corr_mat)                           
+            if args.plot_paired_heatmaps:    
+                ground_truth_corrs_list.append(true_corr_mat)                     
 
             with torch.no_grad():
                 pred_corr = model(x_i).cpu().numpy()[0]                    # (n_assets, n_assets)
-
+            if sample_idx == 0 and args.model == "GraphTransformer" and hasattr(model, 'last_attention'):
+                try:
+                    out_dir = Path("data_metals")
+                    out_dir.mkdir(parents=True, exist_ok=True)
+                    plotter.plot_learned_graph_transformer(
+                        attention_matrix=model.last_attention, 
+                        asset_names=available_assets,
+                        save_path=out_dir / "learned_lead_lag_graph.png",
+                    )
+                    logger.info("Learned graph visualized based on the first test sample.")
+                except Exception as e:
+                    logger.error(f"Failed to visualize learned graph: {e}")
             ewma_corr = ewma_baseline.predict(
                 x_i[..., 0] if x_i.dim() == 4 else x_i
             ).cpu().numpy()[0]
@@ -204,10 +228,10 @@ def main(args):
 
             true_mean_ret = price_returns_np.mean(axis=0)                  # (n_assets,)
 
-            metrics["model"]["frob_err"].append(get_frob_err(pred_cov,  true_cov))
-            metrics["model"]["rmse_err"].append(get_rmse_err(pred_cov,  true_cov))
-            metrics["ewma"]["frob_err"].append(get_frob_err(ewma_cov,  true_cov))
-            metrics["ewma"]["rmse_err"].append(get_rmse_err(ewma_cov,  true_cov))
+            metrics["model"]["frob_err"].append(get_frob_err(pred_corr,  true_corr_mat))
+            metrics["model"]["rmse_err"].append(get_rmse_err(pred_corr,  true_corr_mat))
+            metrics["ewma"]["frob_err"].append(get_frob_err(ewma_corr,  true_corr_mat))
+            metrics["ewma"]["rmse_err"].append(get_rmse_err(ewma_corr,  true_corr_mat))
 
             if args.plot_paired_heatmaps:
                 metrics["model"]["predicted_covs"].append(pred_cov)
@@ -233,7 +257,8 @@ def main(args):
                 "equal_weight": compute_portfolio_return(w_eq,    true_mean_ret),
             }
 
-            for k in metrics:
+            strategies = ["ground_truth", "model", "ewma", "equal_weight"]
+            for k in strategies:
                 metrics[k]["vars"].append(vars_res[k])
                 metrics[k]["rets"].append(rets_res[k])
 
@@ -252,10 +277,10 @@ def main(args):
     print("=" * 80)
     print(
         f"{'Strategy':<15} | {'Mean Var (Risk)':<20} | {'Mean Return':<20} "
-        f"| {'Avg Frob Err':<12} | {'Avg RMSE Err':<12}"
+        f"| {'Avg Frob Err(corr)':<12} | {'Avg RMSE Err(corr)':<12}"
     )
     print("-" * 88)
-    for strategy in metrics:
+    for strategy in ["ground_truth", "model", "ewma", "equal_weight"]:
         mean_var = np.mean(metrics[strategy]["vars"])
         mean_ret = np.mean(metrics[strategy]["rets"])
         frob_str = (
@@ -284,11 +309,11 @@ def main(args):
         paired_heatmap_dir = out_dir / "paired_heatmaps"
         
         predicted_corrs = metrics["model"]["predicted_corrs"]
-        hy_matrices = metrics.get("ground_truth_corrs", [])
+        hy_matrices = ground_truth_corrs_list
         
-        # 造一些伪造的时间戳（因为 streaming dataset 目前没返回绝对时间）
-        # 或者直接用步数作为 title
         fake_timestamps = [f"Step_{i}" for i in range(len(predicted_corrs))]
+        
+        diagnose_prediction_dynamics(predicted_corrs)
         
         if len(hy_matrices) == len(predicted_corrs):
             logger.info("Generating Paired Heatmaps from DataLoader ground truth...")
@@ -302,41 +327,46 @@ def main(args):
             )
         else:
             logger.error(f"Length mismatch: HY matrices ({len(hy_matrices)}) vs Predictions ({len(predicted_corrs)})")
-    # === 在 main() 最后加上这段，专门为画 K 线图开个“小灶” ===
     if args.plot_bar_charts:
         logger.info(f"Fetching raw price data to generate {args.k_minutes}m Bar Charts for Test Set...")
         try:
-            # 1. 直接通过 fetcher 获取 test 阶段的数据流
             test_price_chunks = []
-            for price_df, _ in fetcher.iter_merged_prices(
+            for raw_chunk in fetcher.iter_raw_data(
                 start_date=args.test_start, 
                 end_date=args.test_end
             ):
+                price_df, _ = processor._raw_to_bars_and_ticks(raw_chunk, available_assets)
                 if not price_df.empty:
-                    # 我们只需要 mid_price 的部分
-                    if isinstance(price_df.columns, pd.MultiIndex):
-                        mid_prices = price_df["mid_price"]
+                    clean_df = processor.clean_data(price_df, available_assets)
+                    if isinstance(clean_df.columns, pd.MultiIndex):
+                        mid_prices = clean_df["mid_price"]
                     else:
-                        mid_prices = price_df
+                        mid_prices = clean_df
+                        
                     test_price_chunks.append(mid_prices)
             
-            # 2. 拼接成一个完整的 DataFrame (因为只是 test set，通常内存撑得住)
             if test_price_chunks:
                 full_test_prices = pd.concat(test_price_chunks)
-                # 去重并排序以防万一
                 full_test_prices = full_test_prices[~full_test_prices.index.duplicated()].sort_index()
-                
-                # 3. 调用你的画图函数
+                logger.info(f"Full test prices shape: {full_test_prices.shape}, columns: {list(full_test_prices.columns)}")
                 generate_k_min_bar_charts(
                     df=full_test_prices, 
-                    targets=available_assets, 
+                    targets=list(full_test_prices.columns),
                     k_min=args.k_minutes, 
                     output_dir=str(out_dir / "asset_picture")
                 )
             else:
                 logger.warning("No price data found in test period for bar charts.")
         except Exception as e:
-            logger.error(f"Failed to generate bar charts: {e}")
+            logger.error(f"Failed to generate bar charts: {e}", exc_info=True)
+    try:
+        analyze_matrix_activity(
+            hy_matrices=ground_truth_corrs_list, 
+            out_dir=str(out_dir), 
+            threshold=0.15 
+        )
+    except Exception as e:
+        logger.error(f"Failed to generate matrix activity analysis: {e}")
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
@@ -361,12 +391,13 @@ if __name__ == "__main__":
     parser.add_argument("--n_metals", type=int, default=DEFAULT_N_METALS)
     parser.add_argument("--n_tenors", type=int, default=DEFAULT_N_TENORS)
     parser.add_argument("--window_size", type=int, default=DEFAULT_WINDOW_SIZE)
+    parser.add_argument("--target_size", type=int, default=DEFAULT_TARGET_HORIZON)
     parser.add_argument("--stride", type=int, default=DEFAULT_STRIDE)
     parser.add_argument("--batch_size", type=int, default=DEFAULT_BATCH_SIZE_BACKTEST)
     parser.add_argument(
         "--checkpoint_path",
         type=str,
-        default="/rds/general/user/hq122/home/ArticLake_Covar/model_weights/GraphTransformer_20260411_192622_best_model.pt",
+        default="/rds/general/user/hq122/home/ArticLake_Covar/model_weights/GraphTransformer_20260419_195048_best_model.pt",
         help="Required path to the pre-trained model checkpoint.",
     )
     parser.add_argument("--epochs", type=int, default=10)
@@ -435,7 +466,7 @@ if __name__ == "__main__":
     parser.add_argument(
         "--active_window_k",
         type=int,
-        default=5,
+        default=25,
         help="Number of steps before and after most active window to show",
     )
     parser.add_argument(

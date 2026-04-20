@@ -47,15 +47,35 @@ class BaseModel(nn.Module, ABC):
         """
         pass
 
+    @staticmethod
+    def _normalize_features(x: torch.Tensor) -> torch.Tensor:
+        """
+        针对金融高频数据的静态缩放。
+        x shape: [B, W, N, F] (Batch, Window, Assets, Features)
+        """
+        x_norm = x.clone()
+        if x_norm.dim() == 4 and x_norm.shape[-1] >= 3:
+            x_norm[..., 0] = x[..., 0] * 1000.0 
+            x_norm[..., 1] = x[..., 1] / 20.0
+            x_norm[..., 2] = x[..., 2] / 20.0
+            
+        # 兼容只输入 Return (3D) 的旧逻辑
+        elif x_norm.dim() == 3 or (x_norm.dim() == 4 and x_norm.shape[-1] == 1):
+            x_norm = x_norm * 100.0
+            
+        return x_norm
+
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """Forward pass through the model.
 
         Args:
             x: Input tensor of shape (batch, window, n_assets)
+               or (batch, window, n_assets, n_features)
 
         Returns:
             Predicted correlation matrix (batch, n_assets, n_assets)
         """
+        x = self._zscore_normalize(x)
         hidden = self._encode(x)
         return self.decoder(hidden)
 
@@ -125,8 +145,11 @@ class CholeskyDecoder(nn.Module):
         L[:, indices[0], indices[1]] = params
 
         # Ensure diagonal is positive (exp for positivity)
+        # Clamp before exp to prevent overflow (exp(20) ≈ 5e8, safe; exp(88) = inf)
         diag_indices = torch.arange(self.n_assets, device=x.device)
-        L[:, diag_indices, diag_indices] = torch.exp(L[:, diag_indices, diag_indices])
+        L[:, diag_indices, diag_indices] = torch.exp(
+            torch.clamp(L[:, diag_indices, diag_indices], min=-20.0, max=20.0)
+        )
 
         # Compute covariance: Sigma = L @ L^T
         cov = torch.bmm(L, L.transpose(1, 2))
@@ -189,8 +212,15 @@ class PSDDecoder(nn.Module):
         cov[:, diag_indices, diag_indices] = cov[:, diag_indices, diag_indices] + sigma_sq
         
         # Convert to correlation matrix
-        std = torch.sqrt(torch.diagonal(cov, dim1=1, dim2=2)).unsqueeze(2)
+        # Clamp diagonal to prevent NaN from numerical negative values
+        diag = torch.diagonal(cov, dim1=1, dim2=2).clamp(min=1e-8)
+        std = diag.sqrt().unsqueeze(2)
         corr = cov / (torch.bmm(std, std.transpose(1, 2)) + 1e-6)
+        
+        # Final safety clamp and diagonal enforcement
+        corr = torch.clamp(corr, min=-1.0, max=1.0)
+        I = torch.eye(self.n_assets, device=x.device).unsqueeze(0).expand(batch_size, self.n_assets, self.n_assets)
+        corr = corr * (1 - I) + I
         
         return corr
 

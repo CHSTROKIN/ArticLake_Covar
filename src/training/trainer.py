@@ -104,9 +104,13 @@ class Trainer:
         self.off_diag_mask = torch.tril(
             torch.ones(self.n_assets, self.n_assets, device=device), diagonal=-1
         ).bool()
-        logger.info("start to compile numba!")
-        _warmup_numba(n_assets=self.n_assets)
-        logger.info("numba compiled!")
+        # Numba warmup can cause segfault on some HPC systems; make it optional
+        try:
+            logger.info("Warming up Numba JIT (optional)...")
+            _warmup_numba(n_assets=self.n_assets)
+            logger.info("Numba JIT warmup complete.")
+        except Exception as e:
+            logger.warning(f"Numba JIT warmup skipped (training will still work): {e}")
 
         self.run_timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
 
@@ -129,76 +133,126 @@ class Trainer:
                 return X[..., 0]
         return X
 
-    def train_epoch(self) -> float:
-        self.model.train()
-        total_loss = 0.0
-        n_batches = 0
-        pbar = tqdm(self.train_loader, desc="Training")
-        for X, Y in pbar:
-            X, Y = X.to(self.device), Y.to(self.device)
-            X_prepared = self._prepare_input(X)
-            self.optimizer.zero_grad()
-            pred = self.model(X_prepared)
-            loss = self.criterion(pred, Y)
-            if torch.isnan(loss):
-                logger.error("NaN loss detected! Saving debug state...")
-                save_dir = self.checkpoint_dir if self.checkpoint_dir else Path(".")
-                save_path = save_dir / f"nan_debug_state_{self.run_timestamp}.pt"
-                debug_state = {
-                    "X_raw": X.cpu(),                      
-                    "X_prepared": X_prepared.cpu(),        
-                    "Y": Y.cpu(),                         
-                    "pred": pred.detach().cpu(),           
-                    "model_state_dict": self.model.state_dict(),
-                    "optimizer_state_dict": self.optimizer.state_dict(),
-                }
-                torch.save(debug_state, save_path)
-                logger.error(f"Debug state successfully saved to: {save_path}")
-                raise ValueError(f"Training aborted due to NaN loss. Debug state saved at {save_path}")
-            loss.backward()
-            torch.nn.utils.clip_grad_norm_(self.model.parameters(), max_norm=1.0)
-            self.optimizer.step()
-            total_loss += loss.item()
-            n_batches += 1
-            avg_loss = total_loss / n_batches
-            with torch.no_grad():
-                full_rmse = torch.sqrt(torch.mean((pred - Y) ** 2)).item()
-                off_diag_rmse = torch.sqrt(
-                    torch.mean((pred[:, self.off_diag_mask] - Y[:, self.off_diag_mask]) ** 2)
-                ).item()
-            pbar.set_postfix(
-                avg_loss=f"{avg_loss:.4f}", 
-                full_rmse=f"{full_rmse:.4f}", 
-                off_diag_rmse=f"{off_diag_rmse:.4f}"
-            )
+    def train_epoch(self) -> Dict[str, float]:
+            self.model.train()
+            total_loss = 0.0
+            total_min_eigval = 0.0
+            total_samples = 0
+            
+            # Track Sum of Squared Errors (SSE) for accurate RMSE
+            total_full_sse = 0.0
+            total_off_diag_sse = 0.0
 
-        return total_loss / n_batches
+            pbar = tqdm(self.train_loader, desc="Training")
+            for X, Y in pbar:
+                X, Y = X.to(self.device), Y.to(self.device)
+                X_prepared = self._prepare_input(X)
+                
+                self.optimizer.zero_grad()
+                pred = self.model(X_prepared)
+                loss = self.criterion(pred, Y)
+                
+                if torch.isnan(loss):
+                    logger.error("NaN loss detected! Saving debug state...")
+                    save_dir = self.checkpoint_dir if self.checkpoint_dir else Path(".")
+                    save_path = save_dir / f"nan_debug_state_{self.run_timestamp}.pt"
+                    debug_state = {
+                        "X_raw": X.cpu(),                      
+                        "X_prepared": X_prepared.cpu(),        
+                        "Y": Y.cpu(),                         
+                        "pred": pred.detach().cpu(),           
+                        "model_state_dict": self.model.state_dict(),
+                        "optimizer_state_dict": self.optimizer.state_dict(),
+                    }
+                    torch.save(debug_state, save_path)
+                    logger.error(f"Debug state successfully saved to: {save_path}")
+                    raise ValueError(f"Training aborted due to NaN loss. Debug state saved at {save_path}")
+                    
+                loss.backward()
+                torch.nn.utils.clip_grad_norm_(self.model.parameters(), max_norm=1.0)
+                self.optimizer.step()
+
+                # Weight by batch size
+                batch_size = X.size(0)
+                total_loss += loss.item() * batch_size
+                total_samples += batch_size
+
+                with torch.no_grad():
+                    # Accumulate SSE
+                    total_full_sse += torch.sum((pred - Y) ** 2).item()
+                    off_diag_diff = pred[:, self.off_diag_mask] - Y[:, self.off_diag_mask]
+                    total_off_diag_sse += torch.sum(off_diag_diff ** 2).item()
+                    
+                    # Eigenvalue check
+                    if torch.isnan(pred).any():
+                        logger.warning("NaN detected in predictions, skipping eigenvalue computation")
+                        batch_min_eigval = float('nan')
+                    else:
+                        batch_min_eigval = torch.linalg.eigvalsh(pred).min(dim=-1)[0].mean().item()
+                        # Only add to total if it's a valid number
+                        if not torch.isnan(torch.tensor(batch_min_eigval)):
+                            total_min_eigval += batch_min_eigval * batch_size
+
+                # Compute running metrics for progress bar
+                num_off_diag_elements = self.off_diag_mask.sum().item()
+                num_total_elements = Y.shape[-1] * Y.shape[-2]
+                
+                pbar.set_postfix(
+                    avg_loss=f"{(total_loss / total_samples):.4f}", 
+                    full_rmse=f"{((total_full_sse / (total_samples * num_total_elements)) ** 0.5):.4f}", 
+                    off_diag_rmse=f"{((total_off_diag_sse / (total_samples * num_off_diag_elements)) ** 0.5):.4f}",
+                    min_eig=f"{batch_min_eigval:.4e}"
+                )
+
+
+            return {
+                "train_loss": total_loss / total_samples,
+                "train_full_rmse": (total_full_sse / (total_samples * num_total_elements)) ** 0.5,
+                "train_off_diag_rmse": (total_off_diag_sse / (total_samples * num_off_diag_elements)) ** 0.5,
+                "train_min_eigval": total_min_eigval / total_samples
+            }
+
 
     @torch.no_grad()
     def evaluate(self) -> Dict[str, float]:
         self.model.eval()
+        
         total_loss = 0.0
-        all_preds, all_targets = [], []
-        n_batches = 0
+        total_off_diag_sse = 0.0
+        total_samples = 0
+        total_min_eigval = 0.0
 
         for X, Y in self.test_loader:
             X, Y = X.to(self.device), Y.to(self.device)
-            X = self._prepare_input(X)
-            pred = self.model(X)
+            X_prepared = self._prepare_input(X)
+            pred = self.model(X_prepared)
+            
+            batch_size = X.size(0)
             loss = self.criterion(pred, Y)
-            total_loss += loss.item()
-            all_preds.append(pred)
-            all_targets.append(Y)
-            n_batches += 1
+            
+            total_loss += loss.item() * batch_size
+            total_samples += batch_size
 
-        all_preds = torch.cat(all_preds, dim=0)
-        all_targets = torch.cat(all_targets, dim=0)
+            # Accumulate SSE for off-diagonal
+            off_diag_diff = pred[:, self.off_diag_mask] - Y[:, self.off_diag_mask]
+            total_off_diag_sse += torch.sum(off_diag_diff ** 2).item()
+            
+            # Monitor stability 
+            if torch.isnan(pred).any():
+                logger.warning("NaN detected in evaluation predictions.")
+                total_min_eigval += float('nan')
+            else:
+                batch_eigval_sum = torch.linalg.eigvalsh(pred).min(dim=-1)[0].sum().item()
+                total_min_eigval += batch_eigval_sum
 
-        off_diag_rmse = torch.sqrt(
-            torch.mean((all_preds[:, self.off_diag_mask] - all_targets[:, self.off_diag_mask]) ** 2)
-        ).item()
+        num_off_diag_elements_per_matrix = self.off_diag_mask.sum().item()
+        total_off_diag_elements = total_samples * num_off_diag_elements_per_matrix
 
-        return {"test_loss": total_loss / n_batches, "off_diag_rmse": off_diag_rmse}
+        return {
+            "test_loss": total_loss / total_samples, 
+            "test_off_diag_rmse": (total_off_diag_sse / total_off_diag_elements) ** 0.5,
+            "test_min_eigval": total_min_eigval / total_samples
+        }
 
     def train(self, epochs: Optional[int] = None, early_stopping: bool = False) -> Dict[str, Any]:
         epochs = epochs or self.config.get("epochs", 50)
@@ -209,18 +263,22 @@ class Trainer:
 
         for epoch in range(epochs):
             self.epoch = epoch + 1
-            train_loss = self.train_epoch()
+            train_metrics = self.train_epoch()
             eval_metrics = self.evaluate()
+            
+            # Combine all metrics for logging
+            all_metrics = {**train_metrics, **eval_metrics}
+            train_loss = train_metrics["train_loss"]
 
             if self.use_wandb:
-                wandb.log({"epoch": self.epoch, "train_loss": train_loss, **eval_metrics})
+                wandb.log({"epoch": self.epoch, **all_metrics})
 
             logger.info(
                 f"Epoch {self.epoch}/{epochs} - Train: {train_loss:.4f}, Test: {eval_metrics['test_loss']:.4f}"
             )
 
             self.loss_history.append(
-                {"epoch": self.epoch, "train_loss": train_loss, **eval_metrics}
+                {"epoch": self.epoch, **all_metrics}
             )
 
             if eval_metrics["test_loss"] < self.best_loss:
@@ -284,32 +342,44 @@ def compare_with_baseline(
     model: nn.Module, baseline: EWMABaseline, test_loader: DataLoader, device: str = "cuda"
 ) -> Dict[str, float]:
     model.eval()
-    all_model_preds, all_baseline_preds, all_targets = [], [], []
+    
+    total_model_off_diag_sse = 0.0
+    total_baseline_off_diag_sse = 0.0
+    total_samples = 0
+    off_diag_mask = None
 
     with torch.no_grad():
         for X, Y in test_loader:
             X, Y = X.to(device), Y.to(device)
-            # Handle multi-feature input for models that expect 3D
+            
+            # Initialize mask on first batch
+            if off_diag_mask is None:
+                n_assets = Y.shape[-1]
+                off_diag_mask = torch.tril(torch.ones(n_assets, n_assets, device=device), diagonal=-1).bool()
+            
             X_model = X
             if X.dim() == 4 and not hasattr(model, 'n_features'):
                 X_model = X[..., 0]
-            all_model_preds.append(model(X_model))
-            all_baseline_preds.append(baseline.predict(X))
-            all_targets.append(Y)
+                
+            pred_model = model(X_model)
+            pred_baseline = baseline.predict(X)
+            
+            batch_size = X.size(0)
+            total_samples += batch_size
 
-    all_model_preds = torch.cat(all_model_preds, dim=0)
-    all_baseline_preds = torch.cat(all_baseline_preds, dim=0)
-    all_targets = torch.cat(all_targets, dim=0)
+            # Accumulate Model SSE
+            model_diff = pred_model[:, off_diag_mask] - Y[:, off_diag_mask]
+            total_model_off_diag_sse += torch.sum(model_diff ** 2).item()
 
-    n_assets = all_targets.shape[-1]
-    off_diag_mask = torch.tril(torch.ones(n_assets, n_assets, device=device), diagonal=-1).bool()
+            # Accumulate Baseline SSE
+            baseline_diff = pred_baseline[:, off_diag_mask] - Y[:, off_diag_mask]
+            total_baseline_off_diag_sse += torch.sum(baseline_diff ** 2).item()
 
-    model_rmse = torch.sqrt(
-        torch.mean((all_model_preds[:, off_diag_mask] - all_targets[:, off_diag_mask]) ** 2)
-    ).item()
-    baseline_rmse = torch.sqrt(
-        torch.mean((all_baseline_preds[:, off_diag_mask] - all_targets[:, off_diag_mask]) ** 2)
-    ).item()
+    num_off_diag_elements_per_matrix = off_diag_mask.sum().item()
+    total_off_diag_elements = total_samples * num_off_diag_elements_per_matrix
+
+    model_rmse = (total_model_off_diag_sse / total_off_diag_elements) ** 0.5
+    baseline_rmse = (total_baseline_off_diag_sse / total_off_diag_elements) ** 0.5
 
     return {
         "model_off_diag_rmse": model_rmse,

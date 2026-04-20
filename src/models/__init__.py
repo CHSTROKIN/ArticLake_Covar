@@ -5,6 +5,7 @@ from .simple_nn import SimpleNN
 from .transformer import TimeSeriesTransformer
 from .graph_transformer import GraphTransformer
 from .dcc_garch import DCCGARCHBaseline
+from .har_drd import HARDRDBaseline
 from .neural_cov_cleaner import NeuralCovarianceCleaner, NeuralCovPredictor
 
 __all__ = [
@@ -17,4 +18,5 @@ __all__ = [
     "GraphTransformer",
     "NeuralCovarianceCleaner",
     "NeuralCovPredictor",
+    "HARDRDBaseline",
 ]
