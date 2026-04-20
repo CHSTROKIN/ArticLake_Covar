@@ -11,309 +11,9 @@ import logging
 from numba import njit, prange
 from typing import Tuple, Optional, List, Iterator, Dict, Any
 
+from src.data.constants import SYMBOL_MAP
+
 logger = logging.getLogger(__name__)
-
-# Mapping from Arrow symbol labels to the generic metal names
-SYMBOL_MAP = {
-    "AH": "Aluminum (Al)",
-    "CA": "Copper (Cu)",
-    "NI": "Nickel (Ni)",
-    "PB": "Lead (Pb)",
-    "ZS": "Zinc (Zn)",
-}
-
-
-class HayashiYoshidaEstimatorLegacy:
-    """Hayashi-Yoshida estimator for asynchronous correlation estimation.
-    
-    Implements the Hayashi-Yoshida estimator for computing correlation matrices
-    from asynchronous high-frequency financial data. The estimator is designed
-    to handle non-synchronous trading times by considering overlapping return
-    intervals.
-    
-    Attributes:
-        None (all methods are static or class methods)
-        
-    Example:
-        >>> estimator = HayashiYoshidaEstimator()
-        >>> price_df = pd.DataFrame({
-        ...     'AAPL': [150.0, 152.0, 151.0, 153.0],
-        ...     'MSFT': [250.0, 251.0, 252.0, 253.0]
-        ... }, index=pd.date_range('2023-01-01', periods=4, freq='D'))
-        >>> corr_matrix = estimator.compute_correlation(price_df)
-        >>> corr_matrix.shape
-        (2, 2)
-    """
-
-    @staticmethod
-    def compute_covariance_pandas(price_df: pd.DataFrame) -> np.ndarray:
-        """Compute Hayashi-Yoshida covariance matrix for asynchronous tick data.
-
-        Computes the covariance matrix using the Hayashi-Yoshida estimator, which
-        is specifically designed for asynchronous high-frequency data. The algorithm
-        handles non-synchronous trading times by considering overlapping return intervals.
-
-        Args:
-            price_df (pd.DataFrame): Time series of asset prices with potential NaN values
-                - Shape: (n_timestamps, n_assets)
-                - Content: Price series for each asset, NaN indicates missing data
-                - Index: Timestamp index (datetime64 type)
-                - Columns: Asset names
-                - Example:
-                    ```
-                                AAPL      MSFT      GOOG
-                    2023-01-01  150.0    250.0    2800.0
-                    2023-01-02  152.0    251.0    2810.0
-                    ```
-
-        Returns:
-            np.ndarray: Hayashi-Yoshida covariance matrix
-                - Shape: (n_assets, n_assets)
-                - Content: Symmetric covariance matrix, diagonal elements are variances,
-                  off-diagonal elements are covariances
-                - dtype: np.float64
-                - Example:
-                    ```
-                    [[0.04, 0.02, 0.01],
-                     [0.02, 0.03, 0.015],
-                     [0.01, 0.015, 0.05]]
-                    ```
-
-        Raises:
-            ValueError: If input DataFrame is empty or has insufficient assets
-            TypeError: If input is not a pandas DataFrame
-
-        Example:
-            >>> estimator = HayashiYoshidaEstimator()
-            >>> price_data = pd.DataFrame({
-            ...     'AAPL': [150.0, 152.0, 151.0, 153.0],
-            ...     'MSFT': [250.0, 251.0, 252.0, 253.0]
-            ... }, index=pd.date_range('2023-01-01', periods=4, freq='D'))
-            >>> cov_matrix = HayashiYoshidaEstimator.compute_covariance(price_data)
-            >>> cov_matrix.shape
-            (2, 2)
-            >>> np.allclose(cov_matrix, cov_matrix.T)  # Should be symmetric
-            True
-
-        Note:
-            - The algorithm is robust to missing data (NaN values are automatically skipped)
-            - Time complexity is O(n_assets² * n_returns), suitable for moderate asset counts
-            - Returns are computed as log returns: log(p_t / p_{t-1})
-        """
-        assets = price_df.columns
-        n = len(assets)
-        cov_mat = np.zeros((n, n))
-
-        asset_data = []
-        for col in assets:
-            series = price_df[col].dropna()
-            if len(series) < 2:
-                asset_data.append(None)
-                continue
-            
-            times = series.index.values # datetime64
-            returns = np.log(series.values[1:] / series.values[:-1])
-            starts = times[:-1]
-            ends = times[1:]
-            asset_data.append((starts, ends, returns))
-
-        for i in range(n):
-            for j in range(i, n):
-                if asset_data[i] is None or asset_data[j] is None:
-                    continue
-                
-                if i == j:
-                    cov_mat[i, j] = np.sum(asset_data[i][2] ** 2)
-                else:
-                    S_i, E_i, R_i = asset_data[i]
-                    S_j, E_j, R_j = asset_data[j]
-                    
-                    cov = 0.0
-                    start_indices = np.searchsorted(E_j, S_i, side='right')
-                    end_indices = np.searchsorted(S_j, E_i, side='left')
-                    
-                    for k in range(len(S_i)):
-                        s_idx = start_indices[k]
-                        e_idx = end_indices[k]
-                        if s_idx < e_idx:
-                            cov += R_i[k] * np.sum(R_j[s_idx:e_idx])
-                            
-                    cov_mat[i, j] = cov
-                    cov_mat[j, i] = cov
-
-        return cov_mat
-
-    @staticmethod
-    def covariance_to_correlation(cov_mat: np.ndarray) -> np.ndarray:
-        """Convert covariance matrix to correlation matrix.
-
-        Transforms a covariance matrix into a correlation matrix by normalizing
-        with standard deviations. Handles numerical edge cases (zero variance,
-        infinite values) gracefully.
-
-        Args:
-            cov_mat (np.ndarray): Covariance matrix
-                - Shape: (n_assets, n_assets)
-                - Content: Symmetric covariance matrix
-                - dtype: np.float64
-                - Example:
-                    ```
-                    [[0.04, 0.02, 0.01],
-                     [0.02, 0.03, 0.015],
-                     [0.01, 0.015, 0.05]]
-                    ```
-
-        Returns:
-            np.ndarray: Correlation matrix
-                - Shape: (n_assets, n_assets)
-                - Content: Symmetric correlation matrix with values in [-1, 1],
-                  diagonal elements are 1.0
-                - dtype: np.float64
-                - Example:
-                    ```
-                    [[1.0, 0.577, 0.224],
-                     [0.577, 1.0, 0.387],
-                     [0.224, 0.387, 1.0]]
-                    ```
-
-        Raises:
-            ValueError: If covariance matrix is not square or not symmetric
-            ValueError: If all diagonal elements are zero (no variance)
-
-        Example:
-            >>> cov_matrix = np.array([[0.04, 0.02], [0.02, 0.03]])
-            >>> corr_matrix = HayashiYoshidaEstimator.covariance_to_correlation(cov_matrix)
-            >>> corr_matrix.shape
-            (2, 2)
-            >>> np.allclose(np.diag(corr_matrix), 1.0)  # Diagonal should be 1
-            True
-            >>> np.all(corr_matrix >= -1) and np.all(corr_matrix <= 1)  # Bounded
-            True
-
-        Note:
-            - Zero variance assets result in zero correlation (handled gracefully)
-            - Small regularization is applied to avoid division by zero
-            - The transformation is: corr_ij = cov_ij / (std_i * std_j)
-        """
-        diag = np.diag(cov_mat)
-        with np.errstate(divide="ignore", invalid="ignore"):
-            inv_std = 1.0 / np.sqrt(diag)
-
-        inv_std[np.isinf(inv_std)] = 0
-        inv_std[np.isnan(inv_std)] = 0
-
-        D_inv = np.diag(inv_std)
-        return D_inv @ cov_mat @ D_inv
-    
-    @staticmethod
-    def compute_covariance(times: np.ndarray, asset_names: np.ndarray, mid_prices: np.ndarray, assets: List[str]) -> np.ndarray:
-        n = len(assets)
-        if len(times) == 0 or n < 2:
-            return np.zeros((n, n), dtype=np.float64)
-
-        valid_series = []
-        max_len = 0
-        
-        for col in assets:
-            mask = asset_names == col
-            prices = mid_prices[mask]
-            times_masked = times[mask]
-            
-            # Filter valid prices (> 0 and not NaN)
-            valid_mask = (prices > 0.0) & ~np.isnan(prices)
-            clean_prices = prices[valid_mask]
-            clean_times = times_masked[valid_mask]
-            
-            # 直接存取 Numpy 数组，完全干掉 pd.Series 实例化
-            length = len(clean_prices) - 1 if len(clean_prices) >= 2 else 0
-            valid_series.append((clean_times, clean_prices, length))
-            
-            if length > max_len:
-                max_len = length
-            
-        starts = np.zeros((n, max_len), dtype=np.int64)
-        ends = np.zeros((n, max_len), dtype=np.int64)
-        returns = np.zeros((n, max_len), dtype=np.float64)
-        lengths = np.zeros(n, dtype=np.int64)
-        
-        for i, (clean_times, clean_prices, length) in enumerate(valid_series):
-            if length > 0:
-                rets = np.log(clean_prices[1:] / clean_prices[:-1])
-                starts[i, :length] = clean_times[:-1]
-                ends[i, :length] = clean_times[1:]
-                returns[i, :length] = rets
-                lengths[i] = length
-                
-        # Numba 多核计算：这才是真正的性能核心
-        return _compute_hy_matrix_numba(starts, ends, returns, lengths)
-
-    @classmethod
-    def compute_correlation(cls, times: np.ndarray, asset_names: np.ndarray, mid_prices: np.ndarray, assets: List[str]) -> np.ndarray:
-        cov_mat = cls.compute_covariance(times, asset_names, mid_prices, assets)
-        cov_mat = cls.make_psd(cov_mat)
-        return cls.covariance_to_correlation(cov_mat)
-    
-    @classmethod
-    def compute_correlation_pandas(cls, price_df: pd.DataFrame) -> np.ndarray:
-        """Compute Hayashi-Yoshida correlation matrix from price data.
-
-        End-to-end computation of correlation matrix using the Hayashi-Yoshida
-        estimator. First computes the covariance matrix, then converts to
-        correlation matrix with numerical regularization.
-
-        Args:
-            price_df (pd.DataFrame): Time series of asset prices
-                - Shape: (n_timestamps, n_assets)
-                - Content: Price series for each asset
-                - Index: Timestamp index
-                - Columns: Asset names
-                - Example:
-                    ```
-                                AAPL      MSFT
-                    2023-01-01  150.0    250.0
-                    2023-01-02  152.0    251.0
-                    ```
-
-        Returns:
-            np.ndarray: Hayashi-Yoshida correlation matrix
-                - Shape: (n_assets, n_assets)
-                - Content: Symmetric correlation matrix with values in [-1, 1]
-                - dtype: np.float64
-                - Example:
-                    ```
-                    [[1.0, 0.85],
-                     [0.85, 1.0]]
-                    ```
-
-        Raises:
-            ValueError: If input DataFrame is empty or has insufficient data
-            TypeError: If input is not a pandas DataFrame
-
-        Example:
-            >>> estimator = HayashiYoshidaEstimator()
-            >>> price_data = pd.DataFrame({
-            ...     'AAPL': [150.0, 152.0, 151.0, 153.0],
-            ...     'MSFT': [250.0, 251.0, 252.0, 253.0]
-            ... }, index=pd.date_range('2023-01-01', periods=4, freq='D'))
-            >>> corr_matrix = estimator.compute_correlation(price_data)
-            >>> corr_matrix.shape
-            (2, 2)
-            >>> np.allclose(corr_matrix, corr_matrix.T)  # Symmetric
-            True
-            >>> np.allclose(np.diag(corr_matrix), 1.0)  # Diagonal is 1
-            True
-
-        Note:
-            - Applies small regularization (1e-6) to diagonal for numerical stability
-            - Suitable for asynchronous high-frequency data
-            - Returns are computed as log returns
-        """
-        cov_mat = cls.compute_covariance(price_df)
-
-        # Add small regularization for numerical stability
-        cov_mat += np.eye(len(cov_mat)) * 1e-6
-
-        return cls.covariance_to_correlation(cov_mat)
 
 
 @njit(parallel=True, fastmath=True)
@@ -365,9 +65,6 @@ def _compute_hy_matrix_numba(starts, ends, returns, lengths):
 
 
 class HayashiYoshidaEstimator:
-    # Cache for asset set lookup to avoid repeated DataFrame filtering
-    _asset_to_indices = None  # Cache: {asset_name: numpy array of indices}
-
     @staticmethod
     def compute_covariance_pandas(price_df: pd.DataFrame, assets: List[str]) -> np.ndarray:
         if not isinstance(price_df, pd.DataFrame):
@@ -603,14 +300,23 @@ class HayashiYoshidaEstimator:
 
         D_inv = np.diag(inv_std)
         corr = D_inv @ cov_mat @ D_inv
+        # Clip off-diagonals first, then force the diagonal to exactly 1.0.
+        # Previously the order was reversed, which compressed the diagonal to 0.9999
+        # and violated the correlation-matrix definition.
+        corr = np.clip(corr, -1.0, 1.0)
         np.fill_diagonal(corr, 1.0)
-        return np.clip(corr, -0.9999, 0.9999)
+        return corr
     
     @staticmethod
-    def make_psd(cov_mat: np.ndarray, epsilon: float = 1e-8) -> np.ndarray:
+    def make_psd(cov_mat: np.ndarray, rel_epsilon: float = 1e-8) -> np.ndarray:
         cov_mat = (cov_mat + cov_mat.T) / 2.0
         eigenvalues, eigenvectors = np.linalg.eigh(cov_mat)
-        eigenvalues = np.maximum(eigenvalues, epsilon)
+        # Use a scale-aware floor so near-singular matrices are not uniformly
+        # lifted to the same absolute value (which previously collapsed many
+        # matrices toward identity after normalization).
+        max_eig = max(float(eigenvalues.max()), 1e-16)
+        abs_epsilon = max_eig * rel_epsilon
+        eigenvalues = np.maximum(eigenvalues, abs_epsilon)
         psd_cov = eigenvectors @ np.diag(eigenvalues) @ eigenvectors.T
         return psd_cov
         
@@ -808,22 +514,37 @@ class DataProcessor:
                     pass 
                 
                 L = len(combined_price)
-                t_last_processed = self.window_size
-                
-                while t_last_processed + self.target_horizon - 1 < L:
-                    t_last_processed += self.stride
-                    
-                t_last_processed -= self.stride 
-                t_next_start = t_last_processed + self.stride
-                keep_start_idx = t_next_start - self.window_size
-                
+
+                # Match the iteration in process_data: t starts at window_size,
+                # steps by stride, and must satisfy t + target_horizon - 1 < L.
+                last_t = None
+                for t in range(self.window_size, L, self.stride):
+                    if t + self.target_horizon - 1 >= L:
+                        break
+                    last_t = t
+
+                if last_t is None:
+                    # Nothing was actually yielded; keep the entire buffer intact.
+                    price_buffer = [combined_price]
+                    tick_buffer = [combined_tick]
+                    accumulated_price_len = len(combined_price)
+                    continue
+
+                t_next_start = last_t + self.stride
+                # Guard against negative index when window_size exceeds t_next_start.
+                keep_start_idx = max(0, t_next_start - self.window_size)
+
                 remainder_price = combined_price.iloc[keep_start_idx:].copy()
+                if remainder_price.empty:
+                    price_buffer = []
+                    tick_buffer = []
+                    accumulated_price_len = 0
+                    continue
+
                 cutoff_time = remainder_price.index[0]
-                
                 remainder_tick = combined_tick[combined_tick.index >= cutoff_time].copy()
                 price_buffer = [remainder_price]
                 tick_buffer = [remainder_tick]
-                
                 accumulated_price_len = len(remainder_price)
 
 

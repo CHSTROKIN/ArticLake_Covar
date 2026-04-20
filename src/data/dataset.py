@@ -15,9 +15,9 @@ import torch
 from pathlib import Path
 from typing import Tuple, Optional, Callable, Iterator
 from torch.utils.data import Dataset, DataLoader, IterableDataset
-from src.data.arrow_fetcher import *
-from src.data.processor import *
-from src.data.cache_manager import *
+from src.data.arrow_fetcher import ArrowDataFetcher
+from src.data.processor import DataProcessor
+from src.data.cache_manager import CacheManager
 logger = logging.getLogger(__name__)
 
 
@@ -203,6 +203,8 @@ class StreamingCorrelationDataset(IterableDataset):
 
     def __iter__(self):
         last_yielded_time = None
+        skipped_count = 0
+        yielded_count = 0
         for X_chunk, Y_chunk, T_chunk in self.data_stream_factory():
             for x, y, t in zip(X_chunk, Y_chunk, T_chunk):
                 t_ts = pd.Timestamp(str(t))
@@ -210,6 +212,17 @@ class StreamingCorrelationDataset(IterableDataset):
                 if last_yielded_time is None or t_ts > last_yielded_time:
                     yield torch.tensor(x, dtype=torch.float32), torch.tensor(y, dtype=torch.float32)
                     last_yielded_time = t_ts
+                    yielded_count += 1
+                else:
+                    skipped_count += 1
+
+        if skipped_count > 0:
+            total = skipped_count + yielded_count
+            logger.warning(
+                "StreamingCorrelationDataset: skipped %d/%d samples "
+                "(yielded %d) due to non-monotonic timestamps.",
+                skipped_count, total, yielded_count,
+            )
                     
 # ---------------------------------------------------------------------------
 # Dataloader factories
@@ -230,15 +243,36 @@ def create_time_split_dataloaders(
     if num_workers > 0:
         logger.warning("Streaming correlation datasets MUST use num_workers=0 to prevent cache corruption and ensure sequential time order. Forcing num_workers=0.")
         num_workers = 0
-        
+
     if n_splits <= 1:
-        actual_train_end = actual_val_start = actual_val_end = t1.isoformat()
+        # Reserve the last 20% of the train window as validation so that
+        # n_splits=1 still produces a non-empty val set for early stopping.
+        val_start = t0 + total_duration * 0.8
+        actual_train_end = val_start.isoformat()
+        actual_val_start = val_start.isoformat()
+        actual_val_end = t1.isoformat()
+        logger.info("n_splits<=1: using last 20%% of train window as validation.")
     else:
         fold_idx = fold_idx % n_splits
+        # fold_idx=0 would place validation at the very start, leaving an empty
+        # training set in walk-forward validation. Guard against it explicitly.
+        if fold_idx == 0:
+            raise ValueError(
+                "fold_idx=0 produces an empty training set in walk-forward "
+                "validation. Use fold_idx>=1, or fold_idx=-1 to select the last fold."
+            )
         val_start = t0 + (total_duration / n_splits) * fold_idx
         val_end = t0 + (total_duration / n_splits) * (fold_idx + 1)
-        actual_train_end = actual_val_start = val_start.isoformat()
+        actual_train_end = val_start.isoformat()
+        actual_val_start = val_start.isoformat()
         actual_val_end = val_end.isoformat()
+
+    # Catch accidental overlap between validation and test windows (data leakage).
+    if pd.Timestamp(test_start) < pd.Timestamp(actual_val_end):
+        logger.warning(
+            "test_start (%s) precedes actual_val_end (%s): possible data leakage.",
+            test_start, actual_val_end,
+        )
 
     def build_pipeline(start: str, end: str):
         if start == end:
