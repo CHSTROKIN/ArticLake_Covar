@@ -12,17 +12,10 @@ from typing import Tuple, Optional, List, Iterator, Dict, Any
 from numba import njit, prange
 from torch.utils.data import Dataset, DataLoader, IterableDataset
 
+from src.data.constants import SYMBOL_MAP, MIN_VALID_TIME
+
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
-
-# Mapping from Arrow symbol labels to the generic metal names
-SYMBOL_MAP = {
-    "AH": "Aluminum (Al)",
-    "CA": "Copper (Cu)",
-    "NI": "Nickel (Ni)",
-    "PB": "Lead (Pb)",
-    "ZS": "Zinc (Zn)",
-}
 
 _FILENAME_DATE_RE = re.compile(r'_(\d{8})\.arrow$')
 
@@ -83,7 +76,8 @@ class ArrowDataFetcher:
 
         file_paths = [fp for fp in file_paths if Path(fp).is_file() and Path(fp).suffix == '.arrow']
         file_index = []
-        min_valid_time = pd.Timestamp("2020-01-01").to_datetime64()
+        min_valid_ts = pd.Timestamp(MIN_VALID_TIME)
+        min_valid_time = min_valid_ts.to_datetime64()
         filter_expr = pc.field("time") >= min_valid_time
 
         for fp in file_paths:
@@ -105,9 +99,9 @@ class ArrowDataFetcher:
 
                 min_ts, max_ts = min(valid_times[::2]), max(valid_times[1::2])
 
-                if filename_date and (pd.isna(min_ts) or min_ts < pd.Timestamp("2020-01-01")):
+                if filename_date and (pd.isna(min_ts) or min_ts < min_valid_ts):
                     min_ts = filename_date
-                if filename_date and (pd.isna(max_ts) or max_ts < pd.Timestamp("2020-01-01")):
+                if filename_date and (pd.isna(max_ts) or max_ts < min_valid_ts):
                     max_ts = filename_date + pd.Timedelta(days=1)
 
                 if pd.isna(min_ts) or pd.isna(max_ts):
@@ -151,16 +145,25 @@ class ArrowDataFetcher:
         return matched_files
         
     def peek_available_assets(self, force_refresh: bool = False) -> list:
-        # Same logic as your original code, shortened slightly for brevity
-        cache_key = f"{self.data_path}_{self.max_tenors}".encode('utf-8')
+        # Include the sum of file mtimes in the cache key so that the cache
+        # invalidates automatically when the underlying arrow files change.
+        file_paths = sorted(glob.glob(self.data_path))
+        mtime_signature = 0.0
+        for fp in file_paths:
+            try:
+                mtime_signature += Path(fp).stat().st_mtime
+            except OSError:
+                pass
+
+        cache_key = f"{self.data_path}_{self.max_tenors}_{mtime_signature:.0f}".encode('utf-8')
         cache_hash = hashlib.md5(cache_key).hexdigest()
-        
+
         try:
             base_dir = Path(self.data_path).parent
             if not base_dir.exists(): base_dir = Path('.cache')
         except Exception:
             base_dir = Path('.cache')
-            
+
         base_dir.mkdir(parents=True, exist_ok=True)
         cache_file = base_dir / f"arrow_assets_cache_{cache_hash}.json"
 
@@ -170,7 +173,6 @@ class ArrowDataFetcher:
                 self._discovered_assets = json.load(f).get("assets", [])
                 return self._discovered_assets
 
-        file_paths = glob.glob(self.data_path)
         if not file_paths: return []
 
         dataset = ds.dataset(file_paths, format="ipc")
@@ -207,13 +209,16 @@ class ArrowDataFetcher:
         dataset = ds.dataset(file_paths, format="ipc")
         columns = [c for c in ["time", "symbol", "contract", "bestBid", "bestBidSize", "bestOffer", "bestOfferSize"] if c in dataset.schema.names]
 
-        min_valid_time = pd.Timestamp("2020-01-01").to_datetime64()
+        min_valid_time = pd.Timestamp(MIN_VALID_TIME).to_datetime64()
         filter_expr = pc.field("time") >= min_valid_time
 
         if start_date: filter_expr &= pc.field("time") >= pd.Timestamp(start_date).to_datetime64()
         if end_date: filter_expr &= pc.field("time") < pd.Timestamp(end_date).to_datetime64()
 
         remainder = pd.DataFrame()
+        # Cap remainder size so that pathological inputs (e.g. all rows share the
+        # same timestamp) cannot accumulate unboundedly and OOM the worker.
+        max_remainder_rows = self.chunk_rows * 2
 
         for batch in dataset.to_batches(columns=columns, batch_size=self.chunk_rows, filter=filter_expr):
             df = batch.to_pandas()
@@ -225,6 +230,16 @@ class ArrowDataFetcher:
             max_time = df["time"].max()
             chunk_to_process = df[df["time"] < max_time].copy()
             remainder = df[df["time"] >= max_time].copy()
+
+            if chunk_to_process.empty and len(remainder) > max_remainder_rows:
+                logger.warning(
+                    "Remainder exceeded %d rows with identical timestamps; "
+                    "yielding the full remainder to avoid OOM.",
+                    max_remainder_rows,
+                )
+                yield remainder
+                remainder = pd.DataFrame()
+                continue
 
             if not chunk_to_process.empty:
                 yield chunk_to_process
