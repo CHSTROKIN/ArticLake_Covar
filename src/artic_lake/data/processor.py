@@ -11,7 +11,7 @@ import logging
 from numba import njit, prange
 from typing import Tuple, Optional, List, Iterator, Dict, Any
 
-from src.data.constants import SYMBOL_MAP
+from artic_lake.data.constants import SYMBOL_MAP
 
 logger = logging.getLogger(__name__)
 

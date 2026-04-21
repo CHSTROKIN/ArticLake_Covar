@@ -15,9 +15,9 @@ import torch
 from pathlib import Path
 from typing import Tuple, Optional, Callable, Iterator
 from torch.utils.data import Dataset, DataLoader, IterableDataset
-from src.data.arrow_fetcher import ArrowDataFetcher
-from src.data.processor import DataProcessor
-from src.data.cache_manager import CacheManager
+from artic_lake.data.arrow_fetcher import ArrowDataFetcher
+from artic_lake.data.processor import DataProcessor
+from artic_lake.data.cache_manager import CacheManager
 logger = logging.getLogger(__name__)
 
 

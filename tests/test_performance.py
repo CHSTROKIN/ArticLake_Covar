@@ -1,7 +1,7 @@
 import time
 import numpy as np
 import pandas as pd
-from src.data.processor import HayashiYoshidaEstimator
+from artic_lake.data.processor import HayashiYoshidaEstimator
 
 
 def generate_async_hf_data(n_assets=30, n_ticks=3000, missing_rate=0.6):

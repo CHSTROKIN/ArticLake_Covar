@@ -4,7 +4,7 @@ import pytest
 import torch
 import numpy as np
 
-from src.models import (
+from artic_lake.models import (
     SimpleNN,
     TimeSeriesTransformer,
     GraphTransformer,

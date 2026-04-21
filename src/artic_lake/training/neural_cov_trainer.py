@@ -21,8 +21,8 @@ try:
 except ImportError:
     WANDB_AVAILABLE = False
 
-from src.models.neural_cov_cleaner import NeuralCovarianceCleaner, NeuralCovPredictor
-from src.training.losses import PortfolioVarianceLoss, CombinedCovarianceLoss
+from artic_lake.models.neural_cov_cleaner import NeuralCovarianceCleaner, NeuralCovPredictor
+from artic_lake.training.losses import PortfolioVarianceLoss, CombinedCovarianceLoss
 
 logger = logging.getLogger(__name__)
 

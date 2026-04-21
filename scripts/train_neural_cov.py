@@ -13,20 +13,17 @@ import random
 import numpy as np
 import torch
 
-# Add parent directory to path
 import sys
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).parent.parent))
-
-from src.data import (
+from artic_lake.data import (
     ArrowDataFetcher,
     DataProcessor,
     create_time_split_dataloaders,
 )
-from src.data.neural_cov_dataset import NeuralCovarianceDataset, create_neural_cov_dataloaders
-from src.models.neural_cov_cleaner import NeuralCovarianceCleaner, NeuralCovPredictor
-from src.training.neural_cov_trainer import NeuralCovarianceTrainer
+from artic_lake.data.neural_cov_dataset import NeuralCovarianceDataset, create_neural_cov_dataloaders
+from artic_lake.models.neural_cov_cleaner import NeuralCovarianceCleaner, NeuralCovPredictor
+from artic_lake.training.neural_cov_trainer import NeuralCovarianceTrainer
 from config.constants import (
     DEFAULT_ASSETS,
     DEFAULT_ARROW_PATH,

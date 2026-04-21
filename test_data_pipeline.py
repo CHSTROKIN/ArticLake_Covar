@@ -1,12 +1,8 @@
 #!/usr/bin/env python
 """Quick test of the fixed data pipeline."""
 
-import sys
-from pathlib import Path
-sys.path.insert(0, str(Path(__file__).parent))
-
 import torch
-from src.data import ArrowDataFetcher, DataProcessor, create_time_split_dataloaders, CacheManager
+from artic_lake.data import ArrowDataFetcher, DataProcessor, create_time_split_dataloaders, CacheManager
 from config.constants import (
     DEFAULT_ASSETS, DEFAULT_ARROW_PATH, DEFAULT_BAR_SIZE_BACKTEST,
     BACKTEST_TRAIN_START, BACKTEST_TRAIN_END, BACKTEST_TEST_START, BACKTEST_TEST_END,

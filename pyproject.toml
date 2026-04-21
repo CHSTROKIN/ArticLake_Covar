@@ -47,8 +47,7 @@ Homepage = "https://github.com/CHSTROKIN/ArticLake_Covar"
 Repository = "https://github.com/CHSTROKIN/ArticLake_Covar"
 
 [tool.setuptools.packages.find]
-where = ["."]
-include = ["src*"]
+where = ["src"]
 
 [tool.black]
 line-length = 100
