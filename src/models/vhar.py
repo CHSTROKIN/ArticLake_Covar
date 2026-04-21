@@ -1,4 +1,11 @@
+import numpy as np
+import torch
+from scipy.optimize import nnls
+from typing import Optional
+import warnings
+import logging
 
+logger = logging.getLogger(__name__)
 # ==========================================
 # 4. VHAR (Vector HAR) Baseline
 # ==========================================
@@ -63,7 +70,6 @@ class VHARBaseline:
         X_l = np.array(X_l)
         
         # Element-wise OLS using Non-Negative Least Squares
-        from scipy.optimize import nnls
         for i in range(N):
             for j in range(i + 1, N):
                 # Features for this specific pair

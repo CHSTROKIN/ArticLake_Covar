@@ -393,9 +393,10 @@ def main(args):
             # Run inference for all active models
             for model_name, model in models.items():
                 try:
-                    # All models should have predict() method returning (batch, n_assets, n_assets)
+                    # All models should have predict() method returning (batch, n_assets, n_assets), hard code for torch 4d, other 3d
+                    input_x = x_i if isinstance(model, torch.nn.Module) else x_for_baselines
                     with torch.no_grad():
-                        pred_output = model.predict(x_for_baselines)
+                        pred_output = model.predict(input_x)
                         # Handle both torch.Tensor and numpy array returns
                         if isinstance(pred_output, torch.Tensor):
                             pred_corr = pred_output.cpu().numpy()[0]
@@ -485,10 +486,11 @@ def main(args):
     out_dir = Path("data_metals")
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    plot_error_metrics(metrics, out_dir, args)
-    plot_returns_and_variance(metrics, out_dir, args, n_test_samples)
-    plot_portfolio_weights(metrics, out_dir, args, n_test_samples, available_assets, n_assets)
-    plot_extra_analytics(metrics, out_dir, args, n_test_samples)
+    active_model_keys = list(models.keys())
+    plot_error_metrics(metrics, active_model_keys, out_dir, args)
+    plot_returns_and_variance(metrics, active_model_keys, out_dir, args, n_test_samples)
+    plot_portfolio_weights(metrics, active_model_keys, out_dir, args, n_test_samples, available_assets, n_assets)
+    # plot_extra_analytics(metrics, active_model_keys, out_dir, args, n_test_samples)
 
     if args.plot_paired_heatmaps and n_test_samples > 0 and "GraphTransformer" in metrics and metrics["GraphTransformer"]["predicted_corrs"]:
         paired_heatmap_dir = out_dir / "paired_heatmaps"

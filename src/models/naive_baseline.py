@@ -12,6 +12,7 @@ logger = logging.getLogger(__name__)
 # ==========================================
 def cov_to_corr(cov_mat: np.ndarray) -> np.ndarray:
     """Safely convert a covariance matrix to a correlation matrix."""
+    cov_mat = cov_mat.copy()
     diag = np.diag(cov_mat)
     # Prevent division by zero
     diag[diag < 1e-12] = 1e-12

@@ -230,25 +230,30 @@ def generate_paired_heatmaps(hy_matrices, cov_matrices, timestamps,
     return image_paths
 
 
-def plot_error_metrics(metrics, out_dir, args):
+def plot_error_metrics(metrics, active_models, out_dir, args):
     import matplotlib.pyplot as plt
-    model_frob_errs = np.array(metrics["model"]["frob_err"])
-    if len(model_frob_errs) == 0:
-        logger.warning("No test samples available. Skipping error plots.")
+    
+    if not active_models:
+        logger.warning("No active models provided. Skipping error plots.")
         return
 
-    best_idx = np.argmin(model_frob_errs)
-    worst_idx = np.argmax(model_frob_errs)
-
-    print(f"\nBest Model Covariance Prediction at step {best_idx} (Frob Err: {model_frob_errs[best_idx]:.6f})")
-    print(f"Worst Model Covariance Prediction at step {worst_idx} (Frob Err: {model_frob_errs[worst_idx]:.6f})")
+    # Use the first active model to print console stats
+    primary_model = active_models[0]
+    model_frob_errs = np.array(metrics[primary_model].get("frob_err", []))
+    
+    if len(model_frob_errs) > 0:
+        best_idx = np.argmin(model_frob_errs)
+        worst_idx = np.argmax(model_frob_errs)
+        print(f"\nBest {primary_model} Covariance Prediction at step {best_idx} (Frob Err: {model_frob_errs[best_idx]:.6f})")
+        print(f"Worst {primary_model} Covariance Prediction at step {worst_idx} (Frob Err: {model_frob_errs[worst_idx]:.6f})")
 
     if args.plot_errors:
         fig_err, axes_err = plt.subplots(2, 1, figsize=(12, 10))
-        colors_err = {"model": "blue", "ewma": "orange"}
-        for strat in ["model", "ewma"]:
-            axes_err[0].plot(metrics[strat]["frob_err"], label=strat, color=colors_err[strat], alpha=0.8)
-            axes_err[1].plot(metrics[strat]["rmse_err"], label=strat, color=colors_err[strat], alpha=0.8)
+        
+        for strat in active_models:
+            if strat in metrics and "frob_err" in metrics[strat] and len(metrics[strat]["frob_err"]) > 0:
+                axes_err[0].plot(metrics[strat]["frob_err"], label=strat, alpha=0.8)
+                axes_err[1].plot(metrics[strat]["rmse_err"], label=strat, alpha=0.8)
 
         axes_err[0].set_title("Covariance Prediction Frobenius Error Over Time")
         axes_err[0].set_ylabel("Frobenius Norm")
@@ -269,7 +274,7 @@ def plot_error_metrics(metrics, out_dir, args):
         plt.close(fig_err)
 
 
-def plot_returns_and_variance(metrics, out_dir, args, n_test_samples):
+def plot_returns_and_variance(metrics, active_models, out_dir, args, n_test_samples):
     import matplotlib.pyplot as plt
     if not args.plot_returns:
         return
@@ -284,9 +289,10 @@ def plot_returns_and_variance(metrics, out_dir, args, n_test_samples):
         "ewma": "orange",
         "equal_weight": "red",
     }
-
-    valid_strategies = [k for k in ["ground_truth", "model", "ewma", "equal_weight"]
-                        if k in metrics and isinstance(metrics[k], dict) and "rets" in metrics[k]]
+    all_strategies = ["ground_truth"] + active_models + ["equal_weight"]
+    valid_strategies = [k for k in all_strategies
+                        if k in metrics and isinstance(metrics[k], dict) and "rets" in metrics[k] and len(metrics[k]["rets"]) > 0]
+    
 
     for strategy in valid_strategies:
         cum_rets = np.cumsum(metrics[strategy]["rets"])
@@ -315,7 +321,7 @@ def plot_returns_and_variance(metrics, out_dir, args, n_test_samples):
     plt.close(fig)
 
 
-def plot_portfolio_weights(metrics, out_dir, args, n_test_samples, available_assets, n_assets):
+def plot_portfolio_weights(metrics, active_models, out_dir, args, n_test_samples, available_assets, n_assets):
     import matplotlib.pyplot as plt
     if not args.plot_weights:
         return
@@ -323,8 +329,9 @@ def plot_portfolio_weights(metrics, out_dir, args, n_test_samples, available_ass
         logger.warning("Skipping portfolio weights plots - no data available.")
         return
 
-    valid_strategies = [k for k in ["ground_truth", "model", "ewma", "equal_weight"]
-                        if k in metrics and isinstance(metrics[k], dict) and "weights" in metrics[k]]
+    all_strategies = ["ground_truth"] + active_models + ["equal_weight"]
+    valid_strategies = [k for k in all_strategies
+                        if k in metrics and isinstance(metrics[k], dict) and "weights" in metrics[k] and len(metrics[k]["weights"]) > 0]
 
     for strategy in valid_strategies:
         weights_array = np.array(metrics[strategy]["weights"])
@@ -356,7 +363,7 @@ def plot_portfolio_weights(metrics, out_dir, args, n_test_samples, available_ass
         plt.close(fig_w)
 
 
-def plot_extra_analytics(metrics, out_dir, args, n_test_samples):
+def plot_extra_analytics(metrics, active_models, out_dir, args, n_test_samples):
     import matplotlib.pyplot as plt
     import pandas as pd
     if not args.plot_analytics:
@@ -373,8 +380,9 @@ def plot_extra_analytics(metrics, out_dir, args, n_test_samples):
         "equal_weight": "red",
     }
 
-    valid_strategies = [k for k in ["ground_truth", "model", "ewma", "equal_weight"]
-                        if k in metrics and isinstance(metrics[k], dict) and "rets" in metrics[k]]
+    all_strategies = ["ground_truth"] + active_models + ["equal_weight"]
+    valid_strategies = [k for k in all_strategies
+                        if k in metrics and isinstance(metrics[k], dict) and "rets" in metrics[k] and len(metrics[k]["rets"]) > 0]
 
     for strategy in valid_strategies:
         mean_var = np.mean(metrics[strategy]["vars"])
