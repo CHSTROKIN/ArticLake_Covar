@@ -20,8 +20,8 @@ from artic_lake.data import (
 )
 from artic_lake.models import SimpleNN, TimeSeriesTransformer, GraphTransformer
 from artic_lake.training import Trainer
-from config.settings import DataFetcherConfig
-from config.constants import (
+from artic_lake.config.settings import DataFetcherConfig
+from artic_lake.config.constants import (
     DEFAULT_ASSETS,
     DEFAULT_ARROW_PATH,
     DEFAULT_BAR_SIZE_TRAIN,

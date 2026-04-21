@@ -26,7 +26,7 @@ from artic_lake.models import (
 from artic_lake.training import Trainer, compare_with_baseline
 from artic_lake.training.losses import OffDiagonalLoss, FisherZHuberLoss, SteinLoss
 from artic_lake.visualization import CorrelationPlotter
-from config.settings import (
+from artic_lake.config.settings import (
     DataFetcherConfig,
     DatasetConfig,
     TrainingConfig,
@@ -34,7 +34,7 @@ from config.settings import (
     TransformerConfig,
     GraphTransformerConfig,
 )
-from config.constants import (
+from artic_lake.config.constants import (
     DEFAULT_ASSETS,
     DEFAULT_ARROW_PATH,
     DEFAULT_BAR_SIZE_TRAIN,
