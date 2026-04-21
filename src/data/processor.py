@@ -405,9 +405,9 @@ class DataProcessor:
             returns = np.log(price_df / price_df.shift(1))
             return returns.replace([np.inf, -np.inf], 0).fillna(0)
 
-    def process_data(self, filled_prices: pd.DataFrame, raw_tick_df: pd.DataFrame, asset_cols: List[str]) -> Tuple[np.ndarray, np.ndarray, List[pd.Timestamp]]:
+    def process_data(self, filled_prices: pd.DataFrame, raw_tick_df: pd.DataFrame, asset_cols: List[str]) -> Tuple[np.ndarray, np.ndarray, List[pd.Timestamp], np.ndarray]:
         clean_returns = self.compute_log_returns(filled_prices)
-        X_data, Y_data, timestamps = [], [], []
+        X_data, Y_data, V_data, timestamps = [], [], [], []
         total_sampled = len(filled_prices)
 
         # ==========================================
@@ -470,16 +470,22 @@ class DataProcessor:
             window_assets = tick_assets[start_idx:end_idx]
             window_prices = tick_prices[start_idx:end_idx]
 
-            # 计算 HY 矩阵
-            hy_corr = HayashiYoshidaEstimator.compute_correlation(window_times, window_assets, window_prices, assets=asset_cols)
+            # 计算 HY 矩阵和目标期间的标准差
+            hy_cov = HayashiYoshidaEstimator.compute_covariance(window_times, window_assets, window_prices, assets=asset_cols)
+            hy_cov = HayashiYoshidaEstimator.make_psd(hy_cov)
+            hy_corr = HayashiYoshidaEstimator.covariance_to_correlation(hy_cov)
+
+            # Extract target period's volatility from the covariance diagonal
+            target_vol = np.sqrt(np.maximum(np.diag(hy_cov), 1e-12))
 
             X_data.append(x_window)
             Y_data.append(hy_corr)
+            V_data.append(target_vol)
             timestamps.append(bar_times_pd[t + self.target_horizon - 1])
 
         if not X_data: raise ValueError("No samples generated.")
 
-        return np.array(X_data, dtype=np.float32), np.array(Y_data, dtype=np.float32), timestamps
+        return np.array(X_data, dtype=np.float32), np.array(Y_data, dtype=np.float32), timestamps, np.array(V_data, dtype=np.float32)
 
     def iter_process(self, raw_stream: Iterator[pd.DataFrame], available_assets: list):
         price_buffer = []
@@ -508,8 +514,8 @@ class DataProcessor:
                 filled_prices = self.clean_data(combined_price, available_assets)
                 
                 try:
-                    X_chunk, Y_chunk, T_chunk = self.process_data(filled_prices, combined_tick, available_assets)
-                    yield X_chunk, Y_chunk, T_chunk
+                    X_chunk, Y_chunk, T_chunk, V_chunk = self.process_data(filled_prices, combined_tick, available_assets)
+                    yield X_chunk, Y_chunk, T_chunk, V_chunk
                 except ValueError:
                     pass 
                 

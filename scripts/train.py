@@ -155,7 +155,7 @@ def main(args):
     
     # Peek at the data to determine the number of features dynamically
     try:
-        first_batch_x, _ = next(iter(train_loader))
+        first_batch_x, _, _ = next(iter(train_loader))  # Updated to unpack 3 values
         n_features = first_batch_x.shape[-1] if first_batch_x.dim() == 4 else 1
     except StopIteration:
         n_features = 1
