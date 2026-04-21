@@ -7,7 +7,7 @@ from .graph_transformer import GraphTransformer
 from .dcc_garch import DCCGARCHBaseline
 from .har_drd import HARDRDBaseline
 from .neural_cov_cleaner import NeuralCovarianceCleaner, NeuralCovPredictor
-
+from .gat import GraphAttention
 __all__ = [
     "BaseModel",
     "PSDDecoder",
@@ -19,4 +19,5 @@ __all__ = [
     "NeuralCovarianceCleaner",
     "NeuralCovPredictor",
     "HARDRDBaseline",
+    "GraphAttention",
 ]

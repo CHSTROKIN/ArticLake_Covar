@@ -1,8 +1,8 @@
 # Data Defaults
 DEFAULT_ASSETS = ["Copper (Cu)", "Aluminum (Al)", "Nickel (Ni)", "Lead (Pb)", "Zinc (Zn)"]
 DEFAULT_ARROW_PATH = "dataset/*.arrow"
-DEFAULT_BAR_SIZE_TRAIN = "1s"
-DEFAULT_BAR_SIZE_BACKTEST = "1s"
+DEFAULT_BAR_SIZE_TRAIN = "5min"
+DEFAULT_BAR_SIZE_BACKTEST = "5min"
 DEFAULT_K_MINUTES = 5
 DEFAULT_OUTPUT_DIR = "data_metals"
 DEFAULT_CHUNK_ROWS = 10_000_000
@@ -28,14 +28,14 @@ DEFAULT_N_TENORS = 3
 DEFAULT_N_SPLITS = 10
 
 # Hyperparameters
-DEFAULT_WINDOW_SIZE = 3600 * 8 
+DEFAULT_WINDOW_SIZE = 1024
 DEFAULT_STRIDE = 1600
 DEFAULT_BATCH_SIZE_TRAIN = 1
 DEFAULT_BATCH_SIZE_BACKTEST = 1
 DEFAULT_EPOCHS = 60
 DEFAULT_LR = 1e-3
 DEFAULT_SEED = 42
-DEFAULT_TARGET_HORIZON = 3600
+DEFAULT_TARGET_HORIZON = 256
 
 
 # Paths
@@ -53,20 +53,20 @@ DEFAULT_USE_NEURAL_COV = False
 # =========================================================================
 # Backtest: Classical Baseline Flags (all default False)
 # =========================================================================
-DEFAULT_USE_EWMA = False
-DEFAULT_USE_DCC_GARCH = False
-DEFAULT_USE_HAR_DRD = False
-DEFAULT_USE_VHAR = False
-DEFAULT_USE_MLE = False
-DEFAULT_USE_LS = False
+DEFAULT_USE_EWMA = True
+DEFAULT_USE_DCC_GARCH = True
+DEFAULT_USE_HAR_DRD = True
+DEFAULT_USE_VHAR = True 
+DEFAULT_USE_MLE = True
+DEFAULT_USE_LS = True
 DEFAULT_USE_QIS = False
-DEFAULT_USE_HIST_AVG = False
-DEFAULT_USE_ORACLE_AVG = False
+DEFAULT_USE_HIST_AVG = True
+DEFAULT_USE_ORACLE_AVG = True
 
 # =========================================================================
 # Backtest: Neural Model Checkpoint Paths
 # =========================================================================
-DEFAULT_CHECKPOINT_GRAPH_TRANSFORMER = "model_weights/graph_transformer.pt"
+DEFAULT_CHECKPOINT_GRAPH_TRANSFORMER = "/rds/general/user/hq122/home/ArticLake_Covar/model_weights/GraphTransformer_20260420_225444_best_model.pt"
 DEFAULT_CHECKPOINT_TRANSFORMER = "model_weights/transformer.pt"
 DEFAULT_CHECKPOINT_SIMPLE_NN = "model_weights/simple_nn.pt"
 DEFAULT_CHECKPOINT_NEURAL_COV = "model_weights/neural_cov.pt"
