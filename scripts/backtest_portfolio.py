@@ -32,7 +32,13 @@ from src.models import (
     GraphTransformer,
     EWMABaseline,
     DCCGARCHBaseline,
+    NeuralCovPredictor,
+    HARDRDBaseline,
+    NeuralCovarianceCleaner,
 )
+from src.models.vhar import VHARBaseline
+from src.models.average import AverageOracleBaseline, HistoricalAverageBaseline
+from src.models.naive_baseline import MLEBaseline, LSBaseline, QISBaseline
 from config.constants import (
     DEFAULT_ASSETS,
     DEFAULT_ARROW_PATH,
@@ -51,12 +57,201 @@ from config.constants import (
     DEFAULT_N_SPLITS,
     DEFAULT_K_MINUTES,
     DEFAULT_TARGET_HORIZON,
+    DEFAULT_USE_GRAPH_TRANSFORMER,
+    DEFAULT_USE_TRANSFORMER,
+    DEFAULT_USE_SIMPLE_NN,
+    DEFAULT_USE_NEURAL_COV,
+    DEFAULT_USE_EWMA,
+    DEFAULT_USE_DCC_GARCH,
+    DEFAULT_USE_HAR_DRD,
+    DEFAULT_USE_VHAR,
+    DEFAULT_USE_MLE,
+    DEFAULT_USE_LS,
+    DEFAULT_USE_QIS,
+    DEFAULT_USE_HIST_AVG,
+    DEFAULT_USE_ORACLE_AVG,
+    DEFAULT_CHECKPOINT_GRAPH_TRANSFORMER,
+    DEFAULT_CHECKPOINT_TRANSFORMER,
+    DEFAULT_CHECKPOINT_SIMPLE_NN,
+    DEFAULT_CHECKPOINT_NEURAL_COV,
+    DEFAULT_HAR_SHORT_WIN,
+    DEFAULT_HAR_MED_WIN,
+    DEFAULT_HAR_LONG_WIN,
+    DEFAULT_VHAR_SHORT_WIN,
+    DEFAULT_VHAR_MED_WIN,
+    DEFAULT_VHAR_LONG_WIN,
+    DEFAULT_EWMA_ALPHA,
+    DEFAULT_EPOCHS,
+    DEFAULT_LR,
 )
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
-plotter = CorrelationPlotter()  
+plotter = CorrelationPlotter()
+
+def build_active_models(args, n_assets, n_metals, n_tenors, window_size, device):
+    """Build active models based on --use_* flags.
+
+    Returns:
+        dict: {model_name: model_instance} for all active models
+    """
+    models = {}
+
+    # =========================================================================
+    # Neural Models
+    # =========================================================================
+    if args.use_graph_transformer:
+        checkpoint_path = args.checkpoint_graph_transformer
+        if checkpoint_path and Path(checkpoint_path).exists():
+            logger.info(f"Loading GraphTransformer from {checkpoint_path}...")
+            checkpoint = torch.load(checkpoint_path, map_location=device)
+            state_dict = (
+                checkpoint["model_state_dict"] if "model_state_dict" in checkpoint else checkpoint
+            )
+
+            n_features = 3
+            if "time_encoder.weight_ih_l0" in state_dict:
+                n_features = state_dict["time_encoder.weight_ih_l0"].shape[1]
+
+            model = GraphTransformer(
+                n_metals=n_metals,
+                n_tenors=n_tenors,
+                window_size=window_size,
+                d_model=32,
+                n_head=4,
+                n_features=n_features,
+                device=device,
+            )
+            model.load_state_dict(state_dict)
+            model.to(device)
+            model.eval()
+            models["GraphTransformer"] = model
+            logger.info("GraphTransformer loaded successfully.")
+        else:
+            logger.warning(f"GraphTransformer checkpoint not found at {checkpoint_path}, skipping.")
+
+    if args.use_transformer:
+        checkpoint_path = args.checkpoint_transformer
+        if checkpoint_path and Path(checkpoint_path).exists():
+            logger.info(f"Loading Transformer from {checkpoint_path}...")
+            checkpoint = torch.load(checkpoint_path, map_location=device)
+            state_dict = (
+                checkpoint["model_state_dict"] if "model_state_dict" in checkpoint else checkpoint
+            )
+
+            model = TimeSeriesTransformer(
+                n_assets=n_assets,
+                window_size=window_size,
+                d_model=32,
+                n_head=4,
+                device=device,
+            )
+            model.load_state_dict(state_dict)
+            model.to(device)
+            model.eval()
+            models["Transformer"] = model
+            logger.info("Transformer loaded successfully.")
+        else:
+            logger.warning(f"Transformer checkpoint not found at {checkpoint_path}, skipping.")
+
+    if args.use_simple_nn:
+        checkpoint_path = args.checkpoint_simple_nn
+        if checkpoint_path and Path(checkpoint_path).exists():
+            logger.info(f"Loading SimpleNN from {checkpoint_path}...")
+            checkpoint = torch.load(checkpoint_path, map_location=device)
+            state_dict = (
+                checkpoint["model_state_dict"] if "model_state_dict" in checkpoint else checkpoint
+            )
+
+            model = SimpleNN(
+                n_assets=n_assets,
+                window_size=window_size,
+                hidden_dim=128,
+                encoder_dim=64,
+                device=device,
+            )
+            model.load_state_dict(state_dict)
+            model.to(device)
+            model.eval()
+            models["SimpleNN"] = model
+            logger.info("SimpleNN loaded successfully.")
+        else:
+            logger.warning(f"SimpleNN checkpoint not found at {checkpoint_path}, skipping.")
+
+    if args.use_neural_cov:
+        checkpoint_path = args.checkpoint_neural_cov
+        if checkpoint_path and Path(checkpoint_path).exists():
+            logger.info(f"Loading NeuralCovPredictor from {checkpoint_path}...")
+            checkpoint = torch.load(checkpoint_path, map_location=device)
+            state_dict = (
+                checkpoint["model_state_dict"] if "model_state_dict" in checkpoint else checkpoint
+            )
+
+            model = NeuralCovPredictor(
+                n_assets=n_assets,
+                window_size=window_size,
+                device=device,
+            )
+            model.load_state_dict(state_dict)
+            model.to(device)
+            model.eval()
+            models["NeuralCov"] = model
+            logger.info("NeuralCovPredictor loaded successfully.")
+        else:
+            logger.warning(f"NeuralCov checkpoint not found at {checkpoint_path}, skipping.")
+
+    # =========================================================================
+    # Classical Baselines
+    # =========================================================================
+    if args.use_ewma:
+        models["EWMA"] = EWMABaseline()
+        logger.info("EWMA baseline activated.")
+
+    if args.use_dcc_garch:
+        models["DCC-GARCH"] = DCCGARCHBaseline()
+        logger.info("DCC-GARCH baseline activated.")
+
+    if args.use_har_drd:
+        models["HAR-DRD"] = HARDRDBaseline(
+            short_win=args.har_short_win,
+            med_win=args.har_med_win,
+            long_win=args.har_long_win,
+        )
+        logger.info(f"HAR-DRD baseline activated (short={args.har_short_win}, med={args.har_med_win}, long={args.har_long_win}).")
+
+    if args.use_vhar:
+        models["VHAR"] = VHARBaseline(
+            short_win=args.vhar_short_win,
+            med_win=args.vhar_med_win,
+            long_win=args.vhar_long_win,
+        )
+        logger.info(f"VHAR baseline activated (short={args.vhar_short_win}, med={args.vhar_med_win}, long={args.vhar_long_win}).")
+
+    if args.use_mle:
+        models["MLE"] = MLEBaseline()
+        logger.info("MLE baseline activated.")
+
+    if args.use_ls:
+        models["LS"] = LSBaseline()
+        logger.info("LS (Ledoit-Wolf) baseline activated.")
+
+    if args.use_qis:
+        models["QIS"] = QISBaseline()
+        logger.info("QIS (Non-linear Shrinkage) baseline activated.")
+
+    if args.use_hist_avg:
+        models["HistAvg"] = HistoricalAverageBaseline()
+        logger.info("Historical Average baseline activated.")
+
+    if args.use_oracle_avg:
+        models["OracleAvg"] = AverageOracleBaseline()
+        logger.info("Oracle Average baseline activated.")
+
+    if not models:
+        logger.warning("No models activated! GraphTransformer is enabled by default, please ensure its checkpoint exists.")
+
+    return models
 
 def main(args):
     set_seed(args.seed)
@@ -101,76 +296,37 @@ def main(args):
         batch_size=args.batch_size,
     )
 
-    if not args.checkpoint_path or not Path(args.checkpoint_path).exists():
-        raise FileNotFoundError(
-            f"Checkpoint '{args.checkpoint_path}' not found. A pretrained model is required."
-        )
-
-    logger.info(f"Loading {args.model} weights from {args.checkpoint_path}...")
-    checkpoint = torch.load(args.checkpoint_path, map_location=device)
-    state_dict = (
-        checkpoint["model_state_dict"] if "model_state_dict" in checkpoint else checkpoint
-    )
-
     n_metals = args.n_metals
     n_tenors = args.n_tenors
     if n_metals * n_tenors != n_assets:
         n_metals = n_assets
         n_tenors = 1
 
-    if args.model == "GraphTransformer":
-        n_features = 3
-        if "time_encoder.weight_ih_l0" in state_dict:
-            n_features = state_dict["time_encoder.weight_ih_l0"].shape[1]
-        model = GraphTransformer(
-            n_metals=n_metals,
-            n_tenors=n_tenors,
-            window_size=args.window_size,
-            d_model=32,
-            n_head=4,
-            n_features=n_features,
-            device=device,
-        )
-    elif args.model == "Transformer":
-        model = TimeSeriesTransformer(
-            n_assets=n_assets,
-            window_size=args.window_size,
-            d_model=32,
-            n_head=4,
-            device=device,
-        )
-    else:
-        model = SimpleNN(
-            n_assets=n_assets,
-            window_size=args.window_size,
-            hidden_dim=128,
-            encoder_dim=64,
-            device=device,
+    # Build all active models based on --use_* flags
+    models = build_active_models(args, n_assets, n_metals, n_tenors, args.window_size, device)
+
+    if not models:
+        raise ValueError(
+            "No models could be loaded. Check your --use_* flags and checkpoint paths."
         )
 
-    model.load_state_dict(state_dict)
-    model.to(device)
-    model.eval()
-    logger.info("Model weights loaded successfully.")
-
-    ewma_baseline = EWMABaseline()
     sample_idx = 0
-    ground_truth_corrs_list = [] # Add this here
+    ground_truth_corrs_list = []  # For paired heatmaps (GraphTransformer only)
     logger.info("Starting backtest loop over test_loader...")
+
+    # Initialize metrics for all models
     metrics = {
         "ground_truth": {"vars": [], "rets": [], "weights": []},
-        "model": {
-            "vars": [], "rets": [], "weights": [],
-            "frob_err": [], "rmse_err": [],
-            "predicted_covs": [], "predicted_corrs": [],
-        },
-        "ewma": {
-            "vars": [], "rets": [], "weights": [],
-            "frob_err": [], "rmse_err": [],
-            "predicted_covs": [], "predicted_corrs": [],
-        },
         "equal_weight": {"vars": [], "rets": [], "weights": []},
     }
+
+    # Add metrics for each active model
+    for model_name in models.keys():
+        metrics[model_name] = {
+            "vars": [], "rets": [], "weights": [],
+            "frob_err": [], "rmse_err": [],
+            "predicted_covs": [], "predicted_corrs": [],
+        }
 
     def get_frob_err(pred_c, true_c):
         return np.linalg.norm(pred_c - true_c, ord="fro")
@@ -182,7 +338,7 @@ def main(args):
     sample_idx = 0
 
     for batch_x, batch_y in tqdm(test_loader):
-        # batch_x: (B, window, n_assets) 或 (B, window, n_assets, n_features)
+        # batch_x: (B, window, n_assets) or (B, window, n_assets, n_features)
         # batch_y: (B, n_assets, n_assets)
 
         for i in range(batch_x.shape[0]):
@@ -200,102 +356,126 @@ def main(args):
             hist_vol = np.clip(hist_vol, a_min=1e-8, a_max=None)
 
             true_corr_mat = y_i.cpu().numpy()
-            if args.plot_paired_heatmaps:    
-                ground_truth_corrs_list.append(true_corr_mat)                     
+            if args.plot_paired_heatmaps:
+                ground_truth_corrs_list.append(true_corr_mat)
 
-            with torch.no_grad():
-                pred_corr = model(x_i).cpu().numpy()[0]                    # (n_assets, n_assets)
-            if sample_idx == 0 and args.model == "GraphTransformer" and hasattr(model, 'last_attention'):
+            # Prepare input for baselines (handle both 3D and 4D inputs)
+            x_for_baselines = x_i[..., 0] if x_i.dim() == 4 else x_i
+
+            # Visualize GraphTransformer's attention graph on first sample
+            if sample_idx == 0 and "GraphTransformer" in models and hasattr(models["GraphTransformer"], 'last_attention'):
                 try:
                     out_dir = Path("data_metals")
                     out_dir.mkdir(parents=True, exist_ok=True)
                     plotter.plot_learned_graph_transformer(
-                        attention_matrix=model.last_attention, 
+                        attention_matrix=models["GraphTransformer"].last_attention,
                         asset_names=available_assets,
                         save_path=out_dir / "learned_lead_lag_graph.png",
                     )
                     logger.info("Learned graph visualized based on the first test sample.")
                 except Exception as e:
                     logger.error(f"Failed to visualize learned graph: {e}")
-            ewma_corr = ewma_baseline.predict(
-                x_i[..., 0] if x_i.dim() == 4 else x_i
-            ).cpu().numpy()[0]
 
             D = np.diag(hist_vol)
-            true_cov  = D @ true_corr_mat @ D
-            pred_cov  = D @ pred_corr    @ D
-            ewma_cov  = D @ ewma_corr    @ D
+            true_cov = D @ true_corr_mat @ D
+            true_mean_ret = price_returns_np.mean(axis=0)  # (n_assets,)
 
-            true_mean_ret = price_returns_np.mean(axis=0)                  # (n_assets,)
+            # Initialize results dictionary for this sample
+            vars_res = {"ground_truth": compute_portfolio_variance(get_min_variance_weights(true_cov), true_cov)}
+            rets_res = {"ground_truth": compute_portfolio_return(get_min_variance_weights(true_cov), true_mean_ret)}
+            weights_res = {"ground_truth": get_min_variance_weights(true_cov)}
 
-            metrics["model"]["frob_err"].append(get_frob_err(pred_corr,  true_corr_mat))
-            metrics["model"]["rmse_err"].append(get_rmse_err(pred_corr,  true_corr_mat))
-            metrics["ewma"]["frob_err"].append(get_frob_err(ewma_corr,  true_corr_mat))
-            metrics["ewma"]["rmse_err"].append(get_rmse_err(ewma_corr,  true_corr_mat))
+            # Run inference for all active models
+            for model_name, model in models.items():
+                try:
+                    # All models should have predict() method returning (batch, n_assets, n_assets)
+                    with torch.no_grad():
+                        pred_output = model.predict(x_for_baselines)
+                        # Handle both torch.Tensor and numpy array returns
+                        if isinstance(pred_output, torch.Tensor):
+                            pred_corr = pred_output.cpu().numpy()[0]
+                        else:
+                            pred_corr = pred_output[0]
 
-            if args.plot_paired_heatmaps:
-                metrics["model"]["predicted_covs"].append(pred_cov)
-                metrics["model"]["predicted_corrs"].append(pred_corr)
-                metrics["ewma"]["predicted_covs"].append(ewma_cov)
-                metrics["ewma"]["predicted_corrs"].append(ewma_corr)
+                    pred_cov = D @ pred_corr @ D
 
-            w_true  = get_min_variance_weights(true_cov)
-            w_model = get_min_variance_weights(pred_cov)
-            w_ewma  = get_min_variance_weights(ewma_cov)
-            w_eq    = get_equal_weights(n_assets)
+                    # Compute errors
+                    metrics[model_name]["frob_err"].append(get_frob_err(pred_corr, true_corr_mat))
+                    metrics[model_name]["rmse_err"].append(get_rmse_err(pred_corr, true_corr_mat))
 
-            vars_res = {
-                "ground_truth": compute_portfolio_variance(w_true,  true_cov),
-                "model":        compute_portfolio_variance(w_model, true_cov),
-                "ewma":         compute_portfolio_variance(w_ewma,  true_cov),
-                "equal_weight": compute_portfolio_variance(w_eq,    true_cov),
-            }
-            rets_res = {
-                "ground_truth": compute_portfolio_return(w_true,  true_mean_ret),
-                "model":        compute_portfolio_return(w_model, true_mean_ret),
-                "ewma":         compute_portfolio_return(w_ewma,  true_mean_ret),
-                "equal_weight": compute_portfolio_return(w_eq,    true_mean_ret),
-            }
+                    # Save for heatmaps (GraphTransformer only)
+                    if args.plot_paired_heatmaps and model_name == "GraphTransformer":
+                        metrics[model_name]["predicted_covs"].append(pred_cov)
+                        metrics[model_name]["predicted_corrs"].append(pred_corr)
 
-            strategies = ["ground_truth", "model", "ewma", "equal_weight"]
-            for k in strategies:
-                metrics[k]["vars"].append(vars_res[k])
-                metrics[k]["rets"].append(rets_res[k])
+                    # Portfolio optimization
+                    w_model = get_min_variance_weights(pred_cov)
+                    vars_res[model_name] = compute_portfolio_variance(w_model, true_cov)
+                    rets_res[model_name] = compute_portfolio_return(w_model, true_mean_ret)
+                    weights_res[model_name] = w_model
+                except Exception as e:
+                    logger.error(f"Error running inference for {model_name} on sample {sample_idx}: {e}")
+                    continue
 
-            metrics["ground_truth"]["weights"].append(w_true)
-            metrics["model"]["weights"].append(w_model)
-            metrics["ewma"]["weights"].append(w_ewma)
-            metrics["equal_weight"]["weights"].append(w_eq)
+            # Equal weight strategy
+            w_eq = get_equal_weights(n_assets)
+            vars_res["equal_weight"] = compute_portfolio_variance(w_eq, true_cov)
+            rets_res["equal_weight"] = compute_portfolio_return(w_eq, true_mean_ret)
+            weights_res["equal_weight"] = w_eq
+
+            # Update metrics for all strategies
+            for strategy in list(vars_res.keys()) + ["equal_weight"]:
+                if strategy in metrics:
+                    metrics[strategy]["vars"].append(vars_res[strategy])
+                    metrics[strategy]["rets"].append(rets_res[strategy])
+                    metrics[strategy]["weights"].append(weights_res[strategy])
 
             sample_idx += 1
 
     n_test_samples = sample_idx
     logger.info(f"Processed {n_test_samples} test samples.")
 
-    print("\n" + "=" * 80)
+    print("\n" + "=" * 100)
     print("BACKTEST RESULTS (Test Set Average Metrics)")
-    print("=" * 80)
+    print("=" * 100)
     print(
-        f"{'Strategy':<15} | {'Mean Var (Risk)':<20} | {'Mean Return':<20} "
-        f"| {'Avg Frob Err(corr)':<12} | {'Avg RMSE Err(corr)':<12}"
+        f"{'Strategy':<20} | {'Mean Var (Risk)':<20} | {'Mean Return':<20} "
+        f"| {'Avg Frob Err':<14} | {'Avg RMSE Err':<14}"
     )
-    print("-" * 88)
-    for strategy in ["ground_truth", "model", "ewma", "equal_weight"]:
+    print("-" * 100)
+
+    # Determine all strategies (ground truth, all models, equal weight)
+    all_strategies = ["ground_truth"] + sorted(list(models.keys())) + ["equal_weight"]
+
+    for strategy in all_strategies:
+        if strategy not in metrics:
+            continue
+
         mean_var = np.mean(metrics[strategy]["vars"])
         mean_ret = np.mean(metrics[strategy]["rets"])
+
         frob_str = (
             f"{np.mean(metrics[strategy]['frob_err']):.6f}"
-            if "frob_err" in metrics[strategy] else "N/A"
+            if "frob_err" in metrics[strategy] and metrics[strategy]["frob_err"] else "N/A"
         )
         rmse_str = (
             f"{np.mean(metrics[strategy]['rmse_err']):.6f}"
-            if "rmse_err" in metrics[strategy] else "N/A"
+            if "rmse_err" in metrics[strategy] and metrics[strategy]["rmse_err"] else "N/A"
         )
+
+        # Annotate Oracle and HistAvg as upper bounds
+        label = strategy
+        if strategy == "OracleAvg":
+            label = f"{strategy} (upper bound)"
+        elif strategy == "HistAvg":
+            label = f"{strategy} (legal baseline)"
+
         print(
-            f"{strategy:<15} | {mean_var:<20.6e} | {mean_ret:<20.6e} "
-            f"| {frob_str:<12} | {rmse_str:<12}"
+            f"{label:<20} | {mean_var:<20.6e} | {mean_ret:<20.6e} "
+            f"| {frob_str:<14} | {rmse_str:<14}"
         )
-    print("=" * 80)
+
+    print("=" * 100)
 
     out_dir = Path("data_metals")
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -305,18 +485,18 @@ def main(args):
     plot_portfolio_weights(metrics, out_dir, args, n_test_samples, available_assets, n_assets)
     plot_extra_analytics(metrics, out_dir, args, n_test_samples)
 
-    if args.plot_paired_heatmaps and n_test_samples > 0:
+    if args.plot_paired_heatmaps and n_test_samples > 0 and "GraphTransformer" in metrics and metrics["GraphTransformer"]["predicted_corrs"]:
         paired_heatmap_dir = out_dir / "paired_heatmaps"
-        
-        predicted_corrs = metrics["model"]["predicted_corrs"]
+
+        predicted_corrs = metrics["GraphTransformer"]["predicted_corrs"]
         hy_matrices = ground_truth_corrs_list
-        
+
         fake_timestamps = [f"Step_{i}" for i in range(len(predicted_corrs))]
-        
+
         diagnose_prediction_dynamics(predicted_corrs)
-        
+
         if len(hy_matrices) == len(predicted_corrs):
-            logger.info("Generating Paired Heatmaps from DataLoader ground truth...")
+            logger.info("Generating Paired Heatmaps for GraphTransformer from DataLoader ground truth...")
             generate_paired_heatmaps(
                 hy_matrices=hy_matrices,
                 cov_matrices=predicted_corrs,
@@ -327,6 +507,8 @@ def main(args):
             )
         else:
             logger.error(f"Length mismatch: HY matrices ({len(hy_matrices)}) vs Predictions ({len(predicted_corrs)})")
+    elif args.plot_paired_heatmaps:
+        logger.info("Paired heatmaps skipped (GraphTransformer not active or no predictions collected).")
     if args.plot_bar_charts:
         logger.info(f"Fetching raw price data to generate {args.k_minutes}m Bar Charts for Test Set...")
         try:
@@ -386,7 +568,8 @@ if __name__ == "__main__":
         "--model",
         type=str,
         default=DEFAULT_MODEL,
-        choices=["Transformer", "GraphTransformer", "SimpleNN"],
+        help="(DEPRECATED) This parameter is kept for backward compatibility only and is not used. "
+             "Use --use_* flags (e.g., --use_graph_transformer, --use_transformer, --use_ewma) instead.",
     )
     parser.add_argument("--n_metals", type=int, default=DEFAULT_N_METALS)
     parser.add_argument("--n_tenors", type=int, default=DEFAULT_N_TENORS)
@@ -418,6 +601,167 @@ if __name__ == "__main__":
         default=1,
         help="Stride in minutes for HY correlation heatmap sliding window",
     )
+
+    # =========================================================================
+    # Neural Model Flags (NEW)
+    # =========================================================================
+    parser.add_argument(
+        "--use_graph_transformer",
+        action="store_true",
+        default=DEFAULT_USE_GRAPH_TRANSFORMER,
+        help="Enable GraphTransformer model",
+    )
+    parser.add_argument(
+        "--use_transformer",
+        action="store_true",
+        default=DEFAULT_USE_TRANSFORMER,
+        help="Enable TimeSeriesTransformer model",
+    )
+    parser.add_argument(
+        "--use_simple_nn",
+        action="store_true",
+        default=DEFAULT_USE_SIMPLE_NN,
+        help="Enable SimpleNN model",
+    )
+    parser.add_argument(
+        "--use_neural_cov",
+        action="store_true",
+        default=DEFAULT_USE_NEURAL_COV,
+        help="Enable NeuralCovPredictor model",
+    )
+
+    # =========================================================================
+    # Classical Baseline Flags (NEW)
+    # =========================================================================
+    parser.add_argument(
+        "--use_ewma",
+        action="store_true",
+        default=DEFAULT_USE_EWMA,
+        help="Enable EWMA baseline",
+    )
+    parser.add_argument(
+        "--use_dcc_garch",
+        action="store_true",
+        default=DEFAULT_USE_DCC_GARCH,
+        help="Enable DCC-GARCH baseline",
+    )
+    parser.add_argument(
+        "--use_har_drd",
+        action="store_true",
+        default=DEFAULT_USE_HAR_DRD,
+        help="Enable HAR-DRD baseline",
+    )
+    parser.add_argument(
+        "--use_vhar",
+        action="store_true",
+        default=DEFAULT_USE_VHAR,
+        help="Enable VHAR baseline",
+    )
+    parser.add_argument(
+        "--use_mle",
+        action="store_true",
+        default=DEFAULT_USE_MLE,
+        help="Enable MLE baseline",
+    )
+    parser.add_argument(
+        "--use_ls",
+        action="store_true",
+        default=DEFAULT_USE_LS,
+        help="Enable Ledoit-Wolf Linear Shrinkage baseline",
+    )
+    parser.add_argument(
+        "--use_qis",
+        action="store_true",
+        default=DEFAULT_USE_QIS,
+        help="Enable QIS (Non-linear Shrinkage) baseline",
+    )
+    parser.add_argument(
+        "--use_hist_avg",
+        action="store_true",
+        default=DEFAULT_USE_HIST_AVG,
+        help="Enable Historical Average baseline",
+    )
+    parser.add_argument(
+        "--use_oracle_avg",
+        action="store_true",
+        default=DEFAULT_USE_ORACLE_AVG,
+        help="Enable Oracle Average baseline (theoretical upper bound)",
+    )
+
+    # =========================================================================
+    # Checkpoint Paths (NEW)
+    # =========================================================================
+    parser.add_argument(
+        "--checkpoint_graph_transformer",
+        type=str,
+        default=DEFAULT_CHECKPOINT_GRAPH_TRANSFORMER,
+        help="Path to GraphTransformer checkpoint",
+    )
+    parser.add_argument(
+        "--checkpoint_transformer",
+        type=str,
+        default=DEFAULT_CHECKPOINT_TRANSFORMER,
+        help="Path to Transformer checkpoint",
+    )
+    parser.add_argument(
+        "--checkpoint_simple_nn",
+        type=str,
+        default=DEFAULT_CHECKPOINT_SIMPLE_NN,
+        help="Path to SimpleNN checkpoint",
+    )
+    parser.add_argument(
+        "--checkpoint_neural_cov",
+        type=str,
+        default=DEFAULT_CHECKPOINT_NEURAL_COV,
+        help="Path to NeuralCov checkpoint",
+    )
+
+    # =========================================================================
+    # Classical Model Hyperparameters (NEW)
+    # =========================================================================
+    parser.add_argument(
+        "--har_short_win",
+        type=int,
+        default=DEFAULT_HAR_SHORT_WIN,
+        help="HAR short window size",
+    )
+    parser.add_argument(
+        "--har_med_win",
+        type=int,
+        default=DEFAULT_HAR_MED_WIN,
+        help="HAR medium window size",
+    )
+    parser.add_argument(
+        "--har_long_win",
+        type=int,
+        default=DEFAULT_HAR_LONG_WIN,
+        help="HAR long window size",
+    )
+    parser.add_argument(
+        "--vhar_short_win",
+        type=int,
+        default=DEFAULT_VHAR_SHORT_WIN,
+        help="VHAR short window size",
+    )
+    parser.add_argument(
+        "--vhar_med_win",
+        type=int,
+        default=DEFAULT_VHAR_MED_WIN,
+        help="VHAR medium window size",
+    )
+    parser.add_argument(
+        "--vhar_long_win",
+        type=int,
+        default=DEFAULT_VHAR_LONG_WIN,
+        help="VHAR long window size",
+    )
+    parser.add_argument(
+        "--ewma_alpha",
+        type=float,
+        default=DEFAULT_EWMA_ALPHA,
+        help="EWMA smoothing parameter",
+    )
+
     # Plot control arguments
     parser.add_argument(
         "--plot_bar_charts",
