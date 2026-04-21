@@ -336,6 +336,7 @@ def main(args):
         return np.sqrt(np.mean((pred_c[mask] - true_c[mask]) ** 2))
 
     sample_idx = 0
+    debug_printed = False
 
     for batch_x, batch_y, batch_v in tqdm(test_loader):
         # batch_x: (B, window, n_assets) or (B, window, n_assets, n_features)
@@ -357,6 +358,12 @@ def main(args):
             # Use target period's volatility instead of historical volatility
             target_vol = v_i.cpu().numpy()
             target_vol = np.clip(target_vol, a_min=1e-8, a_max=None)
+
+            # Debug: Print first sample's volatility
+            if sample_idx == 0 and not debug_printed:
+                logger.info(f"DEBUG - First sample target_vol (first 3 assets): {target_vol[:3]}")
+                logger.info(f"DEBUG - First sample target_vol range: [{target_vol.min():.2e}, {target_vol.max():.2e}]")
+                debug_printed = True
 
             true_corr_mat = y_i.cpu().numpy()
             if args.plot_paired_heatmaps:
@@ -384,6 +391,13 @@ def main(args):
             true_cov = D @ true_corr_mat @ D
             # For portfolio returns, still use historical window's mean return as proxy
             true_mean_ret = price_returns_np.mean(axis=0)  # (n_assets,)
+
+            # Debug: Print covariance variance for first sample
+            if sample_idx == 0 and not hasattr(backtest_portfolio, '_debug_cov'):
+                backtest_portfolio._debug_cov = True
+                logger.info(f"DEBUG - First sample true_cov[0,0]: {true_cov[0,0]:.6e}")
+                logger.info(f"DEBUG - First sample target_vol[0]: {target_vol[0]:.6e}")
+                logger.info(f"DEBUG - First sample true_corr_mat[0,0]: {true_corr_mat[0,0]:.6f}")
 
             # Initialize results dictionary for this sample
             vars_res = {"ground_truth": compute_portfolio_variance(get_min_variance_weights(true_cov), true_cov)}

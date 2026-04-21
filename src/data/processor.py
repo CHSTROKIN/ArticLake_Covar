@@ -472,11 +472,13 @@ class DataProcessor:
 
             # 计算 HY 矩阵和目标期间的标准差
             hy_cov = HayashiYoshidaEstimator.compute_covariance(window_times, window_assets, window_prices, assets=asset_cols)
+
+            # Extract target period's volatility BEFORE make_psd (since make_psd reshapes the matrix)
+            target_vol = np.sqrt(np.maximum(np.diag(hy_cov), 1e-12))
+
+            # Apply PSD correction and convert to correlation
             hy_cov = HayashiYoshidaEstimator.make_psd(hy_cov)
             hy_corr = HayashiYoshidaEstimator.covariance_to_correlation(hy_cov)
-
-            # Extract target period's volatility from the covariance diagonal
-            target_vol = np.sqrt(np.maximum(np.diag(hy_cov), 1e-12))
 
             X_data.append(x_window)
             Y_data.append(hy_corr)
