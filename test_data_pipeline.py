@@ -3,7 +3,7 @@
 
 import torch
 from artic_lake.data import ArrowDataFetcher, DataProcessor, create_time_split_dataloaders, CacheManager
-from config.constants import (
+from artic_lake.config.constants import (
     DEFAULT_ASSETS, DEFAULT_ARROW_PATH, DEFAULT_BAR_SIZE_BACKTEST,
     BACKTEST_TRAIN_START, BACKTEST_TRAIN_END, BACKTEST_TEST_START, BACKTEST_TEST_END,
 )

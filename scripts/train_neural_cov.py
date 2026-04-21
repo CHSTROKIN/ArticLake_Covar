@@ -24,7 +24,7 @@ from artic_lake.data import (
 from artic_lake.data.neural_cov_dataset import NeuralCovarianceDataset, create_neural_cov_dataloaders
 from artic_lake.models.neural_cov_cleaner import NeuralCovarianceCleaner, NeuralCovPredictor
 from artic_lake.training.neural_cov_trainer import NeuralCovarianceTrainer
-from config.constants import (
+from artic_lake.config.constants import (
     DEFAULT_ASSETS,
     DEFAULT_ARROW_PATH,
     DEFAULT_BAR_SIZE_TRAIN,

@@ -48,7 +48,7 @@ from artic_lake.models import (
 from artic_lake.models.vhar import VHARBaseline
 from artic_lake.models.average import AverageOracleBaseline, HistoricalAverageBaseline
 from artic_lake.models.naive_baseline import MLEBaseline, LSBaseline, QISBaseline
-from config.constants import (
+from artic_lake.config.constants import (
     DEFAULT_ASSETS,
     DEFAULT_ARROW_PATH,
     DEFAULT_BAR_SIZE_BACKTEST,
