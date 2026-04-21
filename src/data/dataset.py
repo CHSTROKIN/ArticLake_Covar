@@ -205,12 +205,12 @@ class StreamingCorrelationDataset(IterableDataset):
         last_yielded_time = None
         skipped_count = 0
         yielded_count = 0
-        for X_chunk, Y_chunk, T_chunk in self.data_stream_factory():
-            for x, y, t in zip(X_chunk, Y_chunk, T_chunk):
+        for X_chunk, Y_chunk, T_chunk, V_chunk in self.data_stream_factory():
+            for x, y, t, v in zip(X_chunk, Y_chunk, T_chunk, V_chunk):
                 t_ts = pd.Timestamp(str(t))
                 # Strict chronological enforcement
                 if last_yielded_time is None or t_ts > last_yielded_time:
-                    yield torch.tensor(x, dtype=torch.float32), torch.tensor(y, dtype=torch.float32)
+                    yield torch.tensor(x, dtype=torch.float32), torch.tensor(y, dtype=torch.float32), torch.tensor(v, dtype=torch.float32)
                     last_yielded_time = t_ts
                     yielded_count += 1
                 else:

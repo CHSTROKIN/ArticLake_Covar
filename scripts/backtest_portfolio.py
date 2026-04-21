@@ -337,13 +337,15 @@ def main(args):
 
     sample_idx = 0
 
-    for batch_x, batch_y in tqdm(test_loader):
+    for batch_x, batch_y, batch_v in tqdm(test_loader):
         # batch_x: (B, window, n_assets) or (B, window, n_assets, n_features)
-        # batch_y: (B, n_assets, n_assets)
+        # batch_y: (B, n_assets, n_assets) - HY correlation from target period
+        # batch_v: (B, n_assets) - volatility from target period
 
         for i in range(batch_x.shape[0]):
             x_i = batch_x[i].unsqueeze(0).to(device)   # (1, window, ...)
             y_i = batch_y[i]                             # (n_assets, n_assets)
+            v_i = batch_v[i]                             # (n_assets,)
 
             if x_i.dim() == 4:
                 price_returns_i = x_i[0, :, :, 0]       # (window, n_assets)
@@ -352,8 +354,9 @@ def main(args):
 
             price_returns_np = price_returns_i.cpu().numpy()  # (window, n_assets)
 
-            hist_vol = np.std(price_returns_np, axis=0, ddof=0)           # (n_assets,)
-            hist_vol = np.clip(hist_vol, a_min=1e-8, a_max=None)
+            # Use target period's volatility instead of historical volatility
+            target_vol = v_i.cpu().numpy()
+            target_vol = np.clip(target_vol, a_min=1e-8, a_max=None)
 
             true_corr_mat = y_i.cpu().numpy()
             if args.plot_paired_heatmaps:
@@ -376,8 +379,10 @@ def main(args):
                 except Exception as e:
                     logger.error(f"Failed to visualize learned graph: {e}")
 
-            D = np.diag(hist_vol)
+            # Use target period's volatility to construct true covariance
+            D = np.diag(target_vol)
             true_cov = D @ true_corr_mat @ D
+            # For portfolio returns, still use historical window's mean return as proxy
             true_mean_ret = price_returns_np.mean(axis=0)  # (n_assets,)
 
             # Initialize results dictionary for this sample
