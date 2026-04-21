@@ -45,12 +45,7 @@ class ArrowDataFetcher:
         if self._file_index_path is not None:
             return self._file_index_path
         cache_key = self.data_path.replace("/", "_").replace("*", "_")
-        try:
-            base_dir = Path(self.data_path).parent
-            if not base_dir.exists():
-                base_dir = Path(".cache")
-        except Exception:
-            base_dir = Path(".cache")
+        base_dir = Path(".cache")
 
         base_dir.mkdir(parents=True, exist_ok=True)
         self._file_index_path = base_dir / f"file_index_{cache_key}.json"
@@ -147,22 +142,19 @@ class ArrowDataFetcher:
     def peek_available_assets(self, force_refresh: bool = False) -> list:
         # Include the sum of file mtimes in the cache key so that the cache
         # invalidates automatically when the underlying arrow files change.
-        file_paths = sorted(glob.glob(self.data_path))
+        file_paths = [fp for fp in glob.glob(self.data_path) if Path(fp).suffix == '.arrow']
+        file_paths.sort()
         mtime_signature = 0.0
         for fp in file_paths:
             try:
                 mtime_signature += Path(fp).stat().st_mtime
             except OSError:
                 pass
-
+        
         cache_key = f"{self.data_path}_{self.max_tenors}_{mtime_signature:.0f}".encode('utf-8')
         cache_hash = hashlib.md5(cache_key).hexdigest()
 
-        try:
-            base_dir = Path(self.data_path).parent
-            if not base_dir.exists(): base_dir = Path('.cache')
-        except Exception:
-            base_dir = Path('.cache')
+        base_dir = Path('.cache')
 
         base_dir.mkdir(parents=True, exist_ok=True)
         cache_file = base_dir / f"arrow_assets_cache_{cache_hash}.json"
@@ -173,8 +165,10 @@ class ArrowDataFetcher:
                 self._discovered_assets = json.load(f).get("assets", [])
                 return self._discovered_assets
 
-        if not file_paths: return []
-
+        if not file_paths: 
+            logger.warning("No arrow files found.")
+            return []
+        logger.info(f"There are {len(file_paths)} arrow files, building the file index.")
         dataset = ds.dataset(file_paths, format="ipc")
         scanner = dataset.scanner(columns=["symbol", "contract"])
         global_counts = {}

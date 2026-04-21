@@ -245,13 +245,13 @@ def create_time_split_dataloaders(
         num_workers = 0
 
     if n_splits <= 1:
-        # Reserve the last 20% of the train window as validation so that
+        # Reserve the last 10% of the train window as validation so that
         # n_splits=1 still produces a non-empty val set for early stopping.
-        val_start = t0 + total_duration * 0.8
+        val_start = t0 + total_duration * 0.9
         actual_train_end = val_start.isoformat()
         actual_val_start = val_start.isoformat()
         actual_val_end = t1.isoformat()
-        logger.info("n_splits<=1: using last 20%% of train window as validation.")
+        logger.info("n_splits<=1: using last 10%% of train window as validation.")
     else:
         fold_idx = fold_idx % n_splits
         # fold_idx=0 would place validation at the very start, leaving an empty

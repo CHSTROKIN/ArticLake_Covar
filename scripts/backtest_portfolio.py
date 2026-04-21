@@ -397,7 +397,7 @@ if __name__ == "__main__":
     parser.add_argument(
         "--checkpoint_path",
         type=str,
-        default="/rds/general/user/hq122/home/ArticLake_Covar/model_weights/GraphTransformer_20260419_195048_best_model.pt",
+        default="/rds/general/user/hq122/home/ArticLake_Covar/model_weights/GraphTransformer_20260420_205816_best_model.pt",
         help="Required path to the pre-trained model checkpoint.",
     )
     parser.add_argument("--epochs", type=int, default=10)
