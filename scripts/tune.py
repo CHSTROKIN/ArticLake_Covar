@@ -7,13 +7,10 @@ import numpy as np
 import torch
 import optuna
 
-# Add parent directory to path
 import sys
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).parent.parent))
-
-from src.data import (
+from artic_lake.data import (
     MetalDataFetcher,
     ArrowDataFetcher,
     DataProcessor,
@@ -21,8 +18,8 @@ from src.data import (
     create_dataloaders,
     create_time_split_dataloaders,
 )
-from src.models import SimpleNN, TimeSeriesTransformer, GraphTransformer
-from src.training import Trainer
+from artic_lake.models import SimpleNN, TimeSeriesTransformer, GraphTransformer
+from artic_lake.training import Trainer
 from config.settings import DataFetcherConfig
 from config.constants import (
     DEFAULT_ASSETS,

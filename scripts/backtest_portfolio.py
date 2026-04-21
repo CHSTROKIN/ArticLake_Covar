@@ -6,27 +6,36 @@ import random
 import numpy as np
 import pandas as pd
 import torch
-import sys
 import os
 import matplotlib.dates as mdates
 from pathlib import Path
-from utils import * 
+from utils import (
+    set_seed,
+    compute_portfolio_variance,
+    compute_portfolio_return,
+    get_min_variance_weights,
+    get_equal_weights,
+    plot_error_metrics,
+    plot_returns_and_variance,
+    plot_portfolio_weights,
+    diagnose_prediction_dynamics,
+    generate_paired_heatmaps,
+    generate_k_min_bar_charts,
+    analyze_matrix_activity,
+)
 from tqdm import tqdm
-# Add parent directory to path
-sys.path.insert(0, str(Path(__file__).parent.parent))
+
+from artic_lake.visualization.plotter import CorrelationPlotter
+from artic_lake.data.cache_manager import CacheManager
 
 
-from src.visualization.plotter import CorrelationPlotter
-from src.data.cache_manager import * 
-
-
-from src.data import (
+from artic_lake.data import (
     ArrowDataFetcher,
     DataProcessor,
     create_time_split_dataloaders,
 )
-from src.data.processor import HayashiYoshidaEstimator
-from src.models import (
+from artic_lake.data.processor import HayashiYoshidaEstimator
+from artic_lake.models import (
     SimpleNN,
     TimeSeriesTransformer,
     GraphTransformer,
@@ -36,9 +45,9 @@ from src.models import (
     HARDRDBaseline,
     NeuralCovarianceCleaner,
 )
-from src.models.vhar import VHARBaseline
-from src.models.average import AverageOracleBaseline, HistoricalAverageBaseline
-from src.models.naive_baseline import MLEBaseline, LSBaseline, QISBaseline
+from artic_lake.models.vhar import VHARBaseline
+from artic_lake.models.average import AverageOracleBaseline, HistoricalAverageBaseline
+from artic_lake.models.naive_baseline import MLEBaseline, LSBaseline, QISBaseline
 from config.constants import (
     DEFAULT_ASSETS,
     DEFAULT_ARROW_PATH,

@@ -6,29 +6,26 @@ import random
 import numpy as np
 import torch
 
-# Add parent directory to path
 import sys
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).parent.parent))
-
-from src.data import (
+from artic_lake.data import (
     DataProcessor,
     ArrowDataFetcher,
     create_time_split_dataloaders,
     CacheManager,
 )
 
-from src.models import (
+from artic_lake.models import (
     SimpleNN,
     TimeSeriesTransformer,
     GraphTransformer,
     EWMABaseline,
     DCCGARCHBaseline,
 )
-from src.training import Trainer, compare_with_baseline
-from src.training.losses import OffDiagonalLoss, FisherZHuberLoss, SteinLoss
-from src.visualization import CorrelationPlotter
+from artic_lake.training import Trainer, compare_with_baseline
+from artic_lake.training.losses import OffDiagonalLoss, FisherZHuberLoss, SteinLoss
+from artic_lake.visualization import CorrelationPlotter
 from config.settings import (
     DataFetcherConfig,
     DatasetConfig,
@@ -61,7 +58,7 @@ from config.constants import (
     DEFAULT_TARGET_HORIZON,
 )
 
-from src.training.losses import WeightedOffDiagonalLoss 
+from artic_lake.training.losses import WeightedOffDiagonalLoss 
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)

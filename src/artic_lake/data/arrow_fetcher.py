@@ -12,7 +12,7 @@ from typing import Tuple, Optional, List, Iterator, Dict, Any
 from numba import njit, prange
 from torch.utils.data import Dataset, DataLoader, IterableDataset
 
-from src.data.constants import SYMBOL_MAP, MIN_VALID_TIME
+from artic_lake.data.constants import SYMBOL_MAP, MIN_VALID_TIME
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)

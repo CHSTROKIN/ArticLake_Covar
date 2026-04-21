@@ -8,7 +8,7 @@ from .dataset import (
     create_time_split_dataloaders,
 )
 
-from .cache_manager import *
+from .cache_manager import CacheManager
 
 __all__ = [
     "ArrowDataFetcher",
@@ -16,7 +16,7 @@ __all__ = [
     "DataProcessor",
     "CorrelationMatrix",
     "CorrelationDataset",
-    "create_dataloaders",
+    "CacheManager",
     "StreamingCorrelationDataset",
     "create_time_split_dataloaders",
 ]

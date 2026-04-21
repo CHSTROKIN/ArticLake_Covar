@@ -10,7 +10,7 @@ from pathlib import Path
 from tqdm import tqdm
 from datetime import datetime
 
-from src.training.losses import OffDiagonalLoss
+from artic_lake.training.losses import OffDiagonalLoss
 
 try:
     import wandb
@@ -19,14 +19,14 @@ try:
 except ImportError:
     WANDB_AVAILABLE = False
 
-from src.models.base import EWMABaseline
+from artic_lake.models.base import EWMABaseline
 
 logger = logging.getLogger(__name__)
 
 def _warmup_numba(n_assets: int = 3):
     """JIT compile"""
     import numpy as np
-    from src.data.processor import _compute_hy_matrix_numba
+    from artic_lake.data.processor import _compute_hy_matrix_numba
     logger.info("Warming up Numba JIT (one-time compilation)...")
     dummy_len = 10
     starts  = np.zeros((n_assets, dummy_len), dtype=np.int64)
