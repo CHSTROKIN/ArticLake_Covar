@@ -233,6 +233,25 @@ def main(args):
     else:
         criterion = OffDiagonalLoss()
 
+    # Collect model/data params that identify this run — embedded in the
+    # checkpoint filename and logged to WandB so every artefact is self-describing.
+    model_params = {
+        "model": args.model,
+        "window_size": args.window_size,
+        "stride": args.stride,
+        "batch_size": args.batch_size,
+        "n_assets": len(available_assets),
+        "n_metals": args.n_metals,
+        "n_tenors": args.n_tenors,
+        "bar_size": args.bar_size,
+        "target_size": args.target_size,
+        "loss": args.loss,
+        "train_start": args.train_start,
+        "train_end": args.train_end,
+        "test_start": args.test_start,
+        "test_end": args.test_end,
+    }
+
     # Trainer
     trainer = Trainer(
         model=model,
@@ -240,6 +259,7 @@ def main(args):
         test_loader=test_loader,
         n_assets=len(available_assets),
         config=train_config,
+        model_params=model_params,
         use_wandb=args.wandb,
         device=device,
         checkpoint_dir=Path(args.checkpoint_dir) if args.checkpoint_dir else None,

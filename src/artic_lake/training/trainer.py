@@ -52,6 +52,7 @@ class Trainer:
         test_loader: DataLoader,
         n_assets: int,
         config: Optional[Dict[str, Any]] = None,
+        model_params: Optional[Dict[str, Any]] = None,
         use_wandb: bool = True,
         wandb_project: str = "artic_lake",
         wandb_entity: Optional[str] = None,
@@ -73,6 +74,10 @@ class Trainer:
             "min_delta": 1e-4,
         }
 
+        # model_params carries architecture + data params (model name, window_size,
+        # stride, n_assets, etc.) that are separate from the training hyperparams.
+        self.model_params = model_params or {}
+
         self.optimizer = optim.Adam(
             self.model.parameters(),
             lr=self.config.get("learning_rate", 1e-3),
@@ -87,7 +92,11 @@ class Trainer:
 
         self.use_wandb = use_wandb and WANDB_AVAILABLE
         if self.use_wandb:
-            wandb.init(project=wandb_project, entity=wandb_entity, config=self.config)
+            wandb.init(
+                project=wandb_project,
+                entity=wandb_entity,
+                config={**self.config, **self.model_params},
+            )
             logger.info(f"WandB initialized: {wandb_project}")
 
         self.checkpoint_dir = checkpoint_dir
@@ -285,8 +294,17 @@ class Trainer:
                 self.best_loss = eval_metrics["test_loss"]
                 self.patience_counter = 0
                 if self.checkpoint_dir:
-                    model_name = self.model.__class__.__name__
-                    filename = f"{model_name}_{self.run_timestamp}_best_model.pt"
+                    model_name = self.model_params.get("model", self.model.__class__.__name__)
+                    window_size = self.model_params.get("window_size", "?")
+                    stride = self.model_params.get("stride", "?")
+                    batch_size = self.model_params.get("batch_size", "?")
+                    filename = (
+                        f"{model_name}"
+                        f"_w{window_size}"
+                        f"_s{stride}"
+                        f"_b{batch_size}"
+                        f"_{self.run_timestamp}_best.pt"
+                    )
                     self.save_checkpoint(filename)
             else:
                 self.patience_counter += 1
@@ -309,11 +327,11 @@ class Trainer:
         if not self.checkpoint_dir:
             return
         path = self.checkpoint_dir / filename
-        
+
         save_config = self.config.copy()
         if hasattr(self.model, "get_config"):
             save_config["model_config"] = self.model.get_config()
-            
+
         torch.save(
             {
                 "epoch": self.epoch,
@@ -321,6 +339,7 @@ class Trainer:
                 "optimizer_state_dict": self.optimizer.state_dict(),
                 "best_loss": self.best_loss,
                 "config": save_config,
+                "model_params": self.model_params,
             },
             path,
         )
