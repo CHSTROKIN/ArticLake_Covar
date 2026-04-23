@@ -99,6 +99,56 @@ logger = logging.getLogger(__name__)
 
 plotter = CorrelationPlotter()
 
+
+def _validate_checkpoint_params(
+    checkpoint_path: str,
+    checkpoint: dict,
+    args,
+    model_label: str,
+    n_assets: int,
+):
+    """Raise ValueError if checkpoint model_params are inconsistent with CLI args.
+
+    Only validates keys that were saved in model_params (old checkpoints without
+    the key are silently skipped with a warning).
+    """
+    if "model_params" not in checkpoint:
+        logger.warning(
+            f"[{model_label}] Checkpoint '{checkpoint_path}' has no model_params metadata — "
+            "cannot validate consistency with CLI args. Re-train to embed metadata."
+        )
+        return
+
+    saved = checkpoint["model_params"]
+
+    # Map of checkpoint key -> (CLI/runtime value, human-readable flag or description)
+    checks = {
+        "window_size": (args.window_size, "--window_size"),
+        "stride":      (args.stride,      "--stride"),
+        "batch_size":  (args.batch_size,  "--batch_size"),
+        "n_assets":    (n_assets,         "--assets (resolved asset count)"),
+        "bar_size":    (args.bar_size,    "--bar_size"),
+        "target_size": (args.target_size, "--target_size"),
+    }
+
+    mismatches = []
+    for key, (cli_val, flag) in checks.items():
+        if key not in saved:
+            continue
+        if saved[key] != cli_val:
+            mismatches.append(
+                f"  {flag}: checkpoint={saved[key]!r}, CLI={cli_val!r}"
+            )
+
+    if mismatches:
+        lines = "\n".join(mismatches)
+        raise ValueError(
+            f"[{model_label}] Checkpoint '{checkpoint_path}' is inconsistent with "
+            f"the current CLI arguments:\n{lines}\n"
+            "Either point to the correct checkpoint or adjust the CLI flags to match."
+        )
+
+
 def build_active_models(args, n_assets, n_metals, n_tenors, window_size, device):
     """Build active models based on --use_* flags.
 
@@ -115,6 +165,7 @@ def build_active_models(args, n_assets, n_metals, n_tenors, window_size, device)
         if checkpoint_path and Path(checkpoint_path).exists():
             logger.info(f"Loading GraphTransformer from {checkpoint_path}...")
             checkpoint = torch.load(checkpoint_path, map_location=device)
+            _validate_checkpoint_params(checkpoint_path, checkpoint, args, "GraphTransformer", n_assets)
             state_dict = (
                 checkpoint["model_state_dict"] if "model_state_dict" in checkpoint else checkpoint
             )
@@ -145,6 +196,7 @@ def build_active_models(args, n_assets, n_metals, n_tenors, window_size, device)
         if checkpoint_path and Path(checkpoint_path).exists():
             logger.info(f"Loading Transformer from {checkpoint_path}...")
             checkpoint = torch.load(checkpoint_path, map_location=device)
+            _validate_checkpoint_params(checkpoint_path, checkpoint, args, "Transformer", n_assets)
             state_dict = (
                 checkpoint["model_state_dict"] if "model_state_dict" in checkpoint else checkpoint
             )
@@ -169,6 +221,7 @@ def build_active_models(args, n_assets, n_metals, n_tenors, window_size, device)
         if checkpoint_path and Path(checkpoint_path).exists():
             logger.info(f"Loading SimpleNN from {checkpoint_path}...")
             checkpoint = torch.load(checkpoint_path, map_location=device)
+            _validate_checkpoint_params(checkpoint_path, checkpoint, args, "SimpleNN", n_assets)
             state_dict = (
                 checkpoint["model_state_dict"] if "model_state_dict" in checkpoint else checkpoint
             )
@@ -193,6 +246,7 @@ def build_active_models(args, n_assets, n_metals, n_tenors, window_size, device)
         if checkpoint_path and Path(checkpoint_path).exists():
             logger.info(f"Loading NeuralCovPredictor from {checkpoint_path}...")
             checkpoint = torch.load(checkpoint_path, map_location=device)
+            _validate_checkpoint_params(checkpoint_path, checkpoint, args, "NeuralCov", n_assets)
             state_dict = (
                 checkpoint["model_state_dict"] if "model_state_dict" in checkpoint else checkpoint
             )
