@@ -7,7 +7,6 @@ import numpy as np
 import pandas as pd
 import torch
 import os
-import matplotlib.dates as mdates
 from pathlib import Path
 from utils import (
     set_seed,
@@ -18,6 +17,7 @@ from utils import (
     plot_error_metrics,
     plot_returns_and_variance,
     plot_portfolio_weights,
+    plot_extra_analytics,
     diagnose_prediction_dynamics,
     generate_paired_heatmaps,
     generate_k_min_bar_charts,
@@ -34,7 +34,6 @@ from artic_lake.data import (
     DataProcessor,
     create_time_split_dataloaders,
 )
-from artic_lake.data.processor import HayashiYoshidaEstimator
 from artic_lake.models import (
     SimpleNN,
     TimeSeriesTransformer,
@@ -43,7 +42,6 @@ from artic_lake.models import (
     DCCGARCHBaseline,
     NeuralCovPredictor,
     HARDRDBaseline,
-    NeuralCovarianceCleaner,
 )
 from artic_lake.models.vhar import VHARBaseline
 from artic_lake.models.average import AverageOracleBaseline, HistoricalAverageBaseline
@@ -492,7 +490,7 @@ def main(args):
             weights_res["equal_weight"] = w_eq
 
             # Update metrics for all strategies
-            for strategy in list(vars_res.keys()) + ["equal_weight"]:
+            for strategy in vars_res.keys():
                 if strategy in metrics:
                     metrics[strategy]["vars"].append(vars_res[strategy])
                     metrics[strategy]["rets"].append(rets_res[strategy])
@@ -552,7 +550,7 @@ def main(args):
     plot_error_metrics(metrics, active_model_keys, out_dir, args)
     plot_returns_and_variance(metrics, active_model_keys, out_dir, args, n_test_samples)
     plot_portfolio_weights(metrics, active_model_keys, out_dir, args, n_test_samples, available_assets, n_assets)
-    # plot_extra_analytics(metrics, active_model_keys, out_dir, args, n_test_samples)
+    plot_extra_analytics(metrics, active_model_keys, out_dir, args, n_test_samples)
 
     if args.plot_paired_heatmaps and n_test_samples > 0 and "GraphTransformer" in metrics and metrics["GraphTransformer"]["predicted_corrs"]:
         paired_heatmap_dir = out_dir / "paired_heatmaps"

@@ -171,9 +171,12 @@ def generate_paired_heatmaps(hy_matrices, cov_matrices, timestamps,
     os.makedirs(output_dir, exist_ok=True)
 
     num_assets = len(asset_names)
-    fig_width, fig_height = calculate_figure_size(num_assets, args.heatmap_font_scale, is_combined=True)
+    # Side-by-side layout (1 row, 2 cols): swap width/height from calculate_figure_size
+    # so each subplot is roughly square rather than wide-and-flat.
+    raw_w, raw_h = calculate_figure_size(num_assets, args.heatmap_font_scale, is_combined=True)
+    fig_width, fig_height = raw_w, raw_h
     tick_fontsize, title_fontsize, label_fontsize = calculate_font_sizes(num_assets, args.heatmap_font_scale)
-    show_annot = True if num_assets <= 15 else False
+    show_annot = num_assets <= 15
 
     indices_to_plot = select_indices_to_plot(hy_matrices, args)
     image_paths = []
@@ -183,20 +186,20 @@ def generate_paired_heatmaps(hy_matrices, cov_matrices, timestamps,
         cov_matrix = cov_matrices[idx]
         timestamp = timestamps[idx]
 
-        fig, axes = plt.subplots(2, 1, figsize=(fig_width, fig_height))
+        fig, axes = plt.subplots(1, 2, figsize=(fig_width, fig_height))
 
         ax1 = axes[0]
         sns.heatmap(
             hy_matrix, annot=show_annot, fmt=".2f", cmap='coolwarm',
             vmin=-1, vmax=1, center=0, square=True,
-            cbar_kws={'label': 'Correlation', 'shrink': 0.8, 'location': 'right'},
+            cbar_kws={'label': 'Correlation', 'shrink': 0.8},
             ax=ax1,
         )
         time_str = timestamp.strftime('%Y-%m-%d %H:%M:%S') if hasattr(timestamp, 'strftime') else str(timestamp)
-        ax1.set_title(f"HY Correlation Matrix (Ground Truth)\nTime: {time_str}",
+        ax1.set_title(f"HY Correlation (Ground Truth)\nTime: {time_str}",
                       fontsize=title_fontsize, fontweight='bold')
         ax1.set_xticks(np.arange(num_assets) + 0.5)
-        ax1.set_xticklabels(asset_names, rotation=45, ha='center', fontsize=tick_fontsize)
+        ax1.set_xticklabels(asset_names, rotation=45, ha='right', fontsize=tick_fontsize)
         ax1.set_yticks(np.arange(num_assets) + 0.5)
         ax1.set_yticklabels(asset_names, rotation=0, fontsize=tick_fontsize)
 
@@ -204,17 +207,17 @@ def generate_paired_heatmaps(hy_matrices, cov_matrices, timestamps,
         sns.heatmap(
             cov_matrix, annot=show_annot, fmt=".2f", cmap='coolwarm',
             vmin=-1, vmax=1, center=0, square=True,
-            cbar_kws={'label': 'Correlation', 'shrink': 0.8, 'location': 'right'},
+            cbar_kws={'label': 'Correlation', 'shrink': 0.8},
             ax=ax2,
         )
-        ax2.set_title(f"Model Predicted Correlation Matrix\nTime: {time_str}",
+        ax2.set_title(f"Model Predicted Correlation\nTime: {time_str}",
                       fontsize=title_fontsize, fontweight='bold')
         ax2.set_xticks(np.arange(num_assets) + 0.5)
-        ax2.set_xticklabels(asset_names, rotation=45, ha='center', fontsize=tick_fontsize)
+        ax2.set_xticklabels(asset_names, rotation=45, ha='right', fontsize=tick_fontsize)
         ax2.set_yticks(np.arange(num_assets) + 0.5)
         ax2.set_yticklabels(asset_names, rotation=0, fontsize=tick_fontsize)
 
-        plt.tight_layout(h_pad=3.0)
+        plt.tight_layout(w_pad=3.0)
 
         if hasattr(timestamp, 'strftime'):
             safe_time = timestamp.strftime('%Y%m%d_%H%M%S')
@@ -274,6 +277,18 @@ def plot_error_metrics(metrics, active_models, out_dir, args):
         plt.close(fig_err)
 
 
+def _make_strategy_colors(strategies):
+    """Return a dict mapping strategy name → color using tab10 palette."""
+    import matplotlib.pyplot as plt
+    fixed = {"ground_truth": "green", "equal_weight": "red"}
+    dynamic = [s for s in strategies if s not in fixed]
+    cmap = plt.get_cmap("tab10")
+    color_map = {**fixed}
+    for i, s in enumerate(dynamic):
+        color_map[s] = cmap(i % 10)
+    return color_map
+
+
 def plot_returns_and_variance(metrics, active_models, out_dir, args, n_test_samples):
     import matplotlib.pyplot as plt
     if not args.plot_returns:
@@ -282,21 +297,17 @@ def plot_returns_and_variance(metrics, active_models, out_dir, args, n_test_samp
         logger.warning("Skipping returns and portfolio plots - no data available.")
         return
 
-    fig, axes = plt.subplots(2, 1, figsize=(12, 10))
-    colors = {
-        "ground_truth": "green",
-        "model": "blue",
-        "ewma": "orange",
-        "equal_weight": "red",
-    }
     all_strategies = ["ground_truth"] + active_models + ["equal_weight"]
     valid_strategies = [k for k in all_strategies
-                        if k in metrics and isinstance(metrics[k], dict) and "rets" in metrics[k] and len(metrics[k]["rets"]) > 0]
-    
+                        if k in metrics and isinstance(metrics[k], dict)
+                        and "rets" in metrics[k] and len(metrics[k]["rets"]) > 0]
+    colors = _make_strategy_colors(valid_strategies)
+
+    fig, axes = plt.subplots(2, 1, figsize=(12, 10))
 
     for strategy in valid_strategies:
         cum_rets = np.cumsum(metrics[strategy]["rets"])
-        axes[0].plot(cum_rets, label=strategy, color=colors.get(strategy, "black"))
+        axes[0].plot(cum_rets, label=strategy, color=colors[strategy])
 
     axes[0].set_title("Cumulative Portfolio Log Returns Out-of-Sample")
     axes[0].set_ylabel("Cumulative Return")
@@ -305,8 +316,8 @@ def plot_returns_and_variance(metrics, active_models, out_dir, args, n_test_samp
     axes[0].grid(True, alpha=0.3)
 
     for strategy in valid_strategies:
-        vars_array = metrics[strategy]["vars"]
-        axes[1].plot(vars_array, label=strategy, color=colors.get(strategy, "black"), alpha=0.7)
+        axes[1].plot(metrics[strategy]["vars"], label=strategy,
+                     color=colors[strategy], alpha=0.7)
 
     axes[1].set_title("Portfolio Variance (Risk) Out-of-Sample")
     axes[1].set_ylabel("Variance")
@@ -372,57 +383,54 @@ def plot_extra_analytics(metrics, active_models, out_dir, args, n_test_samples):
         logger.warning("Skipping extra analytics plots - no data available.")
         return
 
-    fig_extra, axes_extra = plt.subplots(3, 1, figsize=(12, 16))
-    colors = {
-        "ground_truth": "green",
-        "model": "blue",
-        "ewma": "orange",
-        "equal_weight": "red",
-    }
-
     all_strategies = ["ground_truth"] + active_models + ["equal_weight"]
     valid_strategies = [k for k in all_strategies
-                        if k in metrics and isinstance(metrics[k], dict) and "rets" in metrics[k] and len(metrics[k]["rets"]) > 0]
+                        if k in metrics and isinstance(metrics[k], dict)
+                        and "rets" in metrics[k] and len(metrics[k]["rets"]) > 0]
+    if not valid_strategies:
+        logger.warning("No valid strategies with return data; skipping extra analytics.")
+        return
 
+    colors = _make_strategy_colors(valid_strategies)
+
+    fig_extra, axes_extra = plt.subplots(3, 1, figsize=(12, 16))
+
+    # Panel 1: Risk-Return scatter
     for strategy in valid_strategies:
         mean_var = np.mean(metrics[strategy]["vars"])
         mean_ret = np.mean(metrics[strategy]["rets"])
         axes_extra[0].scatter(mean_var, mean_ret, label=strategy,
-                              color=colors.get(strategy, "black"), s=100)
+                              color=colors[strategy], s=100)
         axes_extra[0].text(mean_var, mean_ret * 1.05, f" {strategy}",
                            fontsize=10, verticalalignment="bottom")
-
     axes_extra[0].set_title("Risk-Return Trade-off")
     axes_extra[0].set_xlabel("Mean Variance (Risk)")
     axes_extra[0].set_ylabel("Mean Return")
     axes_extra[0].grid(True, alpha=0.3)
 
+    # Panel 2: Drawdowns
     for strategy in valid_strategies:
         cum_rets = np.cumsum(metrics[strategy]["rets"])
         wealth = np.exp(cum_rets)
         peak = np.maximum.accumulate(wealth)
         drawdown = (wealth - peak) / peak
-        axes_extra[1].plot(drawdown, label=strategy,
-                           color=colors.get(strategy, "black"), alpha=0.7)
-
+        axes_extra[1].plot(drawdown, label=strategy, color=colors[strategy], alpha=0.7)
     axes_extra[1].set_title("Portfolio Drawdowns Over Time")
     axes_extra[1].set_ylabel("Drawdown")
     axes_extra[1].set_xlabel("Test Steps")
     axes_extra[1].legend()
     axes_extra[1].grid(True, alpha=0.3)
 
-    rolling_window = min(50, len(metrics["model"]["rets"]) // 2 + 1)
+    # Panel 3: Rolling Sharpe — use any valid strategy to derive window size
+    n_rets = len(metrics[valid_strategies[0]]["rets"])
+    rolling_window = min(50, n_rets // 2 + 1)
     if rolling_window > 2:
         for strategy in valid_strategies:
             rets = np.array(metrics[strategy]["rets"])
-            rolling_rets = pd.Series(rets).rolling(window=rolling_window).mean()
-            rolling_std = pd.Series(rets).rolling(window=rolling_window).std()
-            rolling_sharpe = np.zeros_like(rolling_rets)
-            valid = rolling_std > 1e-8
-            rolling_sharpe[valid] = rolling_rets[valid] / rolling_std[valid]
-            axes_extra[2].plot(rolling_sharpe, label=strategy,
-                               color=colors.get(strategy, "black"), alpha=0.7)
-
+            rolling_rets = pd.Series(rets).rolling(window=rolling_window).mean().values
+            rolling_std = pd.Series(rets).rolling(window=rolling_window).std().values
+            rolling_sharpe = np.where(rolling_std > 1e-8, rolling_rets / rolling_std, np.nan)
+            axes_extra[2].plot(rolling_sharpe, label=strategy, color=colors[strategy], alpha=0.7)
         axes_extra[2].set_title(f"Rolling Sharpe Ratio ({rolling_window} steps)")
         axes_extra[2].set_ylabel("Sharpe Ratio")
         axes_extra[2].set_xlabel("Test Steps")
@@ -430,7 +438,7 @@ def plot_extra_analytics(metrics, active_models, out_dir, args, n_test_samples):
         axes_extra[2].grid(True, alpha=0.3)
     else:
         axes_extra[2].text(0.5, 0.5, "Not enough data for rolling Sharpe",
-                           ha="center", va="center")
+                           ha="center", va="center", transform=axes_extra[2].transAxes)
 
     plt.tight_layout()
     plot_extra_path = out_dir / "extra_analytics.png"
