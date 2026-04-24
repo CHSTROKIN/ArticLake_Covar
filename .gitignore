@@ -15,3 +15,13 @@ tests/__pycache__
 nohup.out 
 out.txt 
 *.pyc
+notebook/dataset_figure/
+data_metals/
+*.log
+*.txt 
+*.csv 
+*.png 
+cache_diag/ 
+src/artic_lake.egg-info
+.vscode 
+data_metals

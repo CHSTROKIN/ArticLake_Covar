@@ -1,0 +1,1 @@
+rm -rf /rds/general/user/hq122/ephemeral/cache
