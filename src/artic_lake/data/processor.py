@@ -485,8 +485,6 @@ class DataProcessor:
             V_data.append(target_vol)
             timestamps.append(bar_times_pd[t + self.target_horizon - 1])
 
-        if not X_data: raise ValueError("No samples generated.")
-
         return np.array(X_data, dtype=np.float32), np.array(Y_data, dtype=np.float32), timestamps, np.array(V_data, dtype=np.float32)
 
     def iter_process(self, raw_stream: Iterator[pd.DataFrame], available_assets: list):
@@ -515,11 +513,9 @@ class DataProcessor:
                 combined_tick = pd.concat(tick_buffer)
                 filled_prices = self.clean_data(combined_price, available_assets)
                 
-                try:
-                    X_chunk, Y_chunk, T_chunk, V_chunk = self.process_data(filled_prices, combined_tick, available_assets)
+                X_chunk, Y_chunk, T_chunk, V_chunk = self.process_data(filled_prices, combined_tick, available_assets)
+                if len(T_chunk) > 0:
                     yield X_chunk, Y_chunk, T_chunk, V_chunk
-                except ValueError:
-                    pass 
                 
                 L = len(combined_price)
 

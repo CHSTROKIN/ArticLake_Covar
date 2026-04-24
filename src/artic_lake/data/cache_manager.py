@@ -45,12 +45,12 @@ class CacheManager:
             try:
                 data = np.load(chunk_file, allow_pickle=True)
                 X, Y = data["X"], data["Y"]
-                T_loaded = data["T"].tolist() 
-                
+                T_loaded = data["T"].tolist()
+                V = data["V"]
                 if len(T_loaded) > 0:
                     last_yielded_time = pd.Timestamp(T_loaded[-1])
                     
-                yield X, Y, T_loaded
+                yield X, Y, T_loaded, V
                 chunk_idx += 1
             except Exception as e:
                 logger.warning(f"Corrupted chunk {chunk_file} (likely from an interrupted run): {e}. Stopping cache read.")
@@ -63,7 +63,7 @@ class CacheManager:
         if last_yielded_time is not None:
             logger.info(f"Cache incomplete. Fast-forwarding stream to surpass {last_yielded_time}...")
             
-        for X_stream, Y_stream, T_stream in stream_iterator:
+        for X_stream, Y_stream, T_stream, V_stream in stream_iterator:
             if len(T_stream) == 0:
                 continue
                 
@@ -79,12 +79,12 @@ class CacheManager:
             logger.info(f"Processed and caching new chunk {chunk_idx}.")
             try:
                 T_iso = np.array([t.isoformat() for t in T_stream])
-                np.savez_compressed(tmp_file, X=X_stream, Y=Y_stream, T=T_iso)
+                np.savez_compressed(tmp_file, X=X_stream, Y=Y_stream, T=T_iso, V=V_stream)
                 os.replace(tmp_file, chunk_file)
             except Exception as e:
                 logger.error(f"Failed to cache chunk {chunk_idx}: {e}")
                 
-            yield X_stream, Y_stream, T_stream
+            yield X_stream, Y_stream, T_stream, V_stream
             chunk_idx += 1
 
         logger.info(f"Stream '{stream_key}' fully processed. Writing _COMPLETE flag.")
