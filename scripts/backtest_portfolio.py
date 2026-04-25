@@ -343,7 +343,7 @@ def main(args):
     n_assets = len(available_assets)
     logger.info(f"Using {n_assets} assets: {available_assets}")
 
-    _, _, test_loader = create_time_split_dataloaders(
+    train_loader, _, test_loader = create_time_split_dataloaders(
         fetcher=fetcher,
         processor=processor,
         cache_manager=cache_manager,  # Pass the new CacheManager
@@ -370,6 +370,54 @@ def main(args):
         raise ValueError(
             "No models could be loaded. Check your --use_* flags and checkpoint paths."
         )
+
+    # ------------------------------------------------------------------
+    # Fit baselines on training data
+    # ------------------------------------------------------------------
+    logger.info("Fitting baselines on training data...")
+
+    # Determine which baselines need continuous returns
+    needs_returns = any(
+        isinstance(m, (DCCGARCHBaseline, HARDRDBaseline, VHARBaseline))
+        for m in models.values()
+    )
+    train_returns = None
+    if needs_returns:
+        logger.info("Extracting training returns for baseline fitting...")
+        train_price_chunks = []
+        for raw_chunk in fetcher.iter_raw_data(
+            start_date=args.train_start, end_date=args.train_end
+        ):
+            price_df, _ = processor._raw_to_bars_and_ticks(raw_chunk, available_assets)
+            if not price_df.empty:
+                clean_df = processor.clean_data(price_df, available_assets)
+                if isinstance(clean_df.columns, pd.MultiIndex):
+                    train_price_chunks.append(clean_df["mid_price"])
+                else:
+                    train_price_chunks.append(clean_df)
+
+        if train_price_chunks:
+            train_prices = pd.concat(train_price_chunks)
+            train_prices = train_prices[~train_prices.index.duplicated()].sort_index()
+            train_ret_df = processor.compute_log_returns(train_prices)
+            if isinstance(train_ret_df.columns, pd.MultiIndex):
+                train_ret_df = train_ret_df["mid_price"]
+            train_returns = train_ret_df.values
+            logger.info(f"Training returns shape: {train_returns.shape}")
+
+    for model_name, model in models.items():
+        if isinstance(model, DCCGARCHBaseline) and train_returns is not None:
+            model.fit(train_returns)
+        elif isinstance(model, HARDRDBaseline) and train_returns is not None:
+            model.fit(train_returns)
+        elif isinstance(model, VHARBaseline) and train_returns is not None:
+            model.fit(train_returns)
+        elif isinstance(model, HistoricalAverageBaseline):
+            model.fit_historical(train_loader)
+        elif isinstance(model, AverageOracleBaseline):
+            model.fit_oracle(test_loader)
+
+    logger.info("Baseline fitting complete.")
 
     sample_idx = 0
     ground_truth_corrs_list = []  # For paired heatmaps (GraphTransformer only)
