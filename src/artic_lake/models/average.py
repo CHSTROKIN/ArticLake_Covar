@@ -23,7 +23,7 @@ class AverageOracleBaseline:
         sum_Y = None
         count = 0
         
-        for _, Y in dataloader:
+        for _, Y, _ in dataloader:
             Y_np = Y.cpu().numpy() if Y.is_cuda else Y.numpy()
             if sum_Y is None:
                 sum_Y = np.sum(Y_np, axis=0)
@@ -45,15 +45,17 @@ class AverageOracleBaseline:
         return self
 
     def predict(self, x: torch.Tensor) -> torch.Tensor:
-        original_device = x.device
-        batch_size, _, n_assets = x.shape
-        
+        batch_size = x.shape[0]
+        if isinstance(x, torch.Tensor):
+            n_assets = x.shape[-1] if x.dim() == 4 else x.shape[2]
+        else:
+            n_assets = x.shape[2]
+
         if self.oracle_R is None:
             self.oracle_R = np.eye(n_assets)
-            
-        # Repeat the static oracle matrix for every sample in the batch
-        preds = np.tile(self.oracle_R, (batch_size, 1, 1))
-        return torch.tensor(preds, dtype=torch.float32, device=original_device)
+
+        arr = np.tile(self.oracle_R, (batch_size, 1, 1)).astype(np.float32)
+        return torch.from_numpy(arr)
 
 
 # ==========================================

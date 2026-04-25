@@ -145,15 +145,13 @@ class HARDRDBaseline:
     def predict(self, x: torch.Tensor) -> torch.Tensor:
         """Predict correlation matrices from input return windows.
 
-        Matches ``DCCGARCHBaseline.predict()`` signature.
-
         Args:
             x: Input tensor (batch, window, n_assets) of log returns.
 
         Returns:
-            Predicted correlation matrices (batch, n_assets, n_assets).
+            Predicted correlation matrices as torch.Tensor (batch, n_assets, n_assets).
+            Call .numpy() only when numpy is explicitly required.
         """
-        original_device = x.device
         x_np = x.cpu().numpy() if x.is_cuda else x.numpy()
         batch_size, window, n_assets = x_np.shape
 
@@ -163,32 +161,28 @@ class HARDRDBaseline:
         preds = []
         for i in range(batch_size):
             returns = x_np[i]  # (window, n_assets)
-            
-            # Extract components safely (if window < long_win, it caps gracefully)
+
             s_idx = max(0, window - self.short_win)
             R_s = self._compute_realized_corr(returns[s_idx:])
-            
+
             m_idx = max(0, window - self.med_win)
             R_m = self._compute_realized_corr(returns[m_idx:])
-            
+
             l_idx = max(0, window - self.long_win)
             R_l = self._compute_realized_corr(returns[l_idx:])
-            
-            # HAR scalar combination equation
+
             R_pred = (self.w_bar * self.R_bar +
-                      self.w_s * R_s + 
-                      self.w_m * R_m + 
+                      self.w_s * R_s +
+                      self.w_m * R_m +
                       self.w_l * R_l)
-            
-            # Ensure boundaries are strictly respected
+
             R_pred = np.clip(R_pred, -0.9999, 0.9999)
             R_pred = (R_pred + R_pred.T) / 2.0
             np.fill_diagonal(R_pred, 1.0)
-            
+
             preds.append(R_pred)
 
-        preds = np.array(preds, dtype=np.float32)
-        return torch.tensor(preds).to(original_device)
+        return torch.from_numpy(np.array(preds, dtype=np.float32))
 
     def __repr__(self) -> str:
         status = "fitted" if self._fitted else "not fitted"

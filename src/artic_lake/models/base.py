@@ -79,20 +79,25 @@ class BaseModel(nn.Module, ABC):
         hidden = self._encode(x)
         return self.decoder(hidden)
 
-    def predict(self, x: np.ndarray) -> np.ndarray:
-        """Predict correlation matrices from numpy input.
+    def predict(self, x: np.ndarray | torch.Tensor) -> torch.Tensor:
+        """Predict correlation matrices from numpy or tensor input.
 
         Args:
-            x: Input array of shape (batch, window, n_assets)
+            x: Input of shape (batch, window, n_assets) —
+               numpy array or torch Tensor.
 
         Returns:
-            Predicted correlation matrices
+            Predicted correlation matrices as torch.Tensor (batch, n_assets, n_assets).
+            Call .cpu().numpy() only when numpy is explicitly required.
         """
         self.eval()
         with torch.no_grad():
-            x_tensor = torch.tensor(x, dtype=torch.float32).to(self.device)
-            pred = self.forward(x_tensor)
-        return pred.cpu().numpy()
+            if isinstance(x, torch.Tensor):
+                x = x.to(dtype=torch.float32, device=self.device)
+            else:
+                x = torch.as_tensor(x, dtype=torch.float32, device=self.device)
+            pred = self.forward(x)
+        return pred.cpu()
 
     def get_config(self) -> Dict[str, Any]:
         """Get model configuration."""
@@ -246,16 +251,11 @@ class EWMABaseline:
             x: Input tensor (batch, window, n_assets)
 
         Returns:
-            Predicted correlation matrices
+            Predicted correlation matrices as torch.Tensor (batch, n_assets, n_assets).
+            Call .numpy() only when numpy is explicitly required.
         """
-        original_device = x.device
+        x_np = x.cpu().numpy() if x.is_cuda else x.numpy()
 
-        # Move to CPU for numpy operations
-        if x.is_cuda:
-            x_np = x.cpu().numpy()
-        else:
-            x_np = x.numpy()
-            
         # Extract price return feature if there are multiple features
         if len(x_np.shape) == 4:
             x_np = x_np[..., 0]
@@ -263,7 +263,6 @@ class EWMABaseline:
         preds = []
         for i in range(x_np.shape[0]):
             window = x_np[i]
-            n = window.shape[1]
 
             # Compute EWMA weights
             t = len(window)
@@ -283,8 +282,7 @@ class EWMABaseline:
 
             preds.append(corr)
 
-        preds = np.array(preds, dtype=np.float32)
-        return torch.tensor(preds).to(original_device)
+        return torch.from_numpy(np.array(preds, dtype=np.float32))
 
     def __repr__(self) -> str:
         return f"EWMABaseline(alpha={self.alpha})"

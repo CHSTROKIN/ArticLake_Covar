@@ -98,12 +98,10 @@ class VHARBaseline:
         return self
 
     def predict(self, x: torch.Tensor) -> torch.Tensor:
-        original_device = x.device
         x_np = x.cpu().numpy() if x.is_cuda else x.numpy()
         batch_size, window, n_assets = x_np.shape
 
         if not self._fitted or self.W_s is None or self.W_s.shape[0] != n_assets:
-            # Re-init weights if not fitted properly
             self.W_s = np.full((n_assets, n_assets), 0.6)
             self.W_m = np.full((n_assets, n_assets), 0.3)
             self.W_l = np.full((n_assets, n_assets), 0.1)
@@ -113,25 +111,24 @@ class VHARBaseline:
         preds = []
         for i in range(batch_size):
             ret = x_np[i]
-            
+
             s_idx = max(0, window - self.short_win)
             R_s = self._get_corr(ret[s_idx:])
-            
+
             m_idx = max(0, window - self.med_win)
             R_m = self._get_corr(ret[m_idx:])
-            
+
             l_idx = max(0, window - self.long_win)
             R_l = self._get_corr(ret[l_idx:])
-            
-            # Element-wise multiplication (Hadamard product)
+
             R_pred = (self.W_bar * self.R_bar +
-                      self.W_s * R_s + 
-                      self.W_m * R_m + 
+                      self.W_s * R_s +
+                      self.W_m * R_m +
                       self.W_l * R_l)
-            
+
             R_pred = np.clip(R_pred, -0.9999, 0.9999)
             R_pred = (R_pred + R_pred.T) / 2.0
             np.fill_diagonal(R_pred, 1.0)
             preds.append(R_pred)
 
-        return torch.tensor(np.array(preds, dtype=np.float32)).to(original_device)
+        return torch.from_numpy(np.array(preds, dtype=np.float32))

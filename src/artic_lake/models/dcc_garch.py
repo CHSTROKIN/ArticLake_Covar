@@ -302,15 +302,13 @@ class DCCGARCHBaseline:
     def predict(self, x: torch.Tensor) -> torch.Tensor:
         """Predict correlation matrices from input return windows.
 
-        Matches ``EWMABaseline.predict()`` signature.
-
         Args:
             x: Input tensor (batch, window, n_assets) of log returns.
 
         Returns:
-            Predicted correlation matrices (batch, n_assets, n_assets).
+            Predicted correlation matrices as torch.Tensor (batch, n_assets, n_assets).
+            Call .numpy() only when numpy is explicitly required.
         """
-        original_device = x.device
         x_np = x.cpu().numpy() if x.is_cuda else x.numpy()
         batch_size, window, n_assets = x_np.shape
 
@@ -333,20 +331,17 @@ class DCCGARCHBaseline:
                 with warnings.catch_warnings():
                     warnings.simplefilter("ignore", category=RuntimeWarning)
                     R = np.corrcoef(returns, rowvar=False)
-                
+
                 if R.ndim == 0:
                     R = np.array([[1.0]])
-                    
-                # 【关键修复】清理 NaN
+
                 R = np.nan_to_num(R, nan=0.0, posinf=0.0, neginf=0.0)
-                
                 R = (R + R.T) / 2.0
                 np.fill_diagonal(R, 1.0)
 
             preds.append(R)
 
-        preds = np.array(preds, dtype=np.float32)
-        return torch.tensor(preds).to(original_device)
+        return torch.from_numpy(np.array(preds, dtype=np.float32))
 
     def __repr__(self) -> str:
         status = "fitted" if self._fitted else "not fitted"
