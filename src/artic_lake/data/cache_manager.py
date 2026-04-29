@@ -5,7 +5,6 @@ import numpy as np
 import pandas as pd
 import logging
 logger = logging.getLogger(__name__)
-
 class CacheManager:
     """[MIDDLEWARE] Manages stateful disk-based chunk caching for processed streams."""
     

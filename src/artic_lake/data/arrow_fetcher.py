@@ -142,6 +142,7 @@ class ArrowDataFetcher:
     def peek_available_assets(self, force_refresh: bool = False) -> list:
         # Include the sum of file mtimes in the cache key so that the cache
         # invalidates automatically when the underlying arrow files change.
+        logger.info("Peaking the avaialble datas")
         file_paths = [fp for fp in glob.glob(self.data_path) if Path(fp).suffix == '.arrow']
         file_paths.sort()
         mtime_signature = 0.0
@@ -151,7 +152,7 @@ class ArrowDataFetcher:
             except OSError:
                 pass
         
-        cache_key = f"{self.data_path}_{self.max_tenors}_{mtime_signature:.0f}".encode('utf-8')
+        cache_key = f"{self.data_path}_{self.max_tenors}_{mtime_signature:.0f}_v2".encode('utf-8')
         cache_hash = hashlib.md5(cache_key).hexdigest()
 
         base_dir = Path('.cache')

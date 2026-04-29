@@ -88,21 +88,24 @@ class HayashiYoshidaEstimator:
             mask = asset_names == col
             prices = mid_prices[mask]
             times_masked = times[mask]
-            
-            # Filter valid prices (> 0 and not NaN)
-            valid_mask = (prices > 0.0) & ~np.isnan(prices)
+
+            is_spread = "-" in col
+            if is_spread:
+                valid_mask = ~np.isnan(prices)
+            else:
+                valid_mask = (prices > 0.0) & ~np.isnan(prices)
             clean_prices = prices[valid_mask]
             clean_times = times_masked[valid_mask]
             
             # Calculate returns need at least 2 points
             length = len(clean_prices) - 1 if len(clean_prices) >= 2 else 0
             if length > 0:
-                series = pd.Series(clean_prices, 
+                series = pd.Series(clean_prices,
                                    index=pd.DatetimeIndex(clean_times, name='time'),
                                    name='mid_price')
             else:
                 series = pd.Series([], dtype=np.float64)
-            valid_series.append((series, length))
+            valid_series.append((series, length, is_spread))
             if length > max_len:
                 max_len = length
             
@@ -113,19 +116,19 @@ class HayashiYoshidaEstimator:
         lengths = np.zeros(n, dtype=np.int64)
         
         # 3. 填充 Numba 数组
-        for i, (series, length) in enumerate(valid_series):
+        for i, (series, length, is_spread) in enumerate(valid_series):
             if length > 0:
-                # 提取底层 numpy 数组，时间戳转为 int64 以极速计算重叠区间
-                times = series.index.values.astype(np.int64) 
-                rets = np.log(series.values[1:] / series.values[:-1])
+                times = series.index.values.astype(np.int64)
+                if is_spread:
+                    rets = (series.values[1:] - series.values[:-1]) / (np.abs(series.values[:-1]) + 1e-8)
+                else:
+                    rets = np.log(series.values[1:] / series.values[:-1])
                 
                 starts[i, :length] = times[:-1]
                 ends[i, :length] = times[1:]
                 returns[i, :length] = rets
                 lengths[i] = length
                 
-        # 4. 执行 Numba 并行 JIT 编译计算
-        # 注意：外部的 _compute_hy_matrix_numba 函数无需任何修改
         return _compute_hy_matrix_numba(starts, ends, returns, lengths)
 
     @staticmethod
@@ -141,15 +144,20 @@ class HayashiYoshidaEstimator:
             mask = asset_names == col
             prices = mid_prices[mask]
             times_masked = times[mask]
-            
-            # Filter valid prices (> 0 and not NaN)
-            valid_mask = (prices > 0.0) & ~np.isnan(prices)
+
+            # Spread prices can be negative or zero (they are differentials);
+            # outright prices must be positive for log-return validity.
+            is_spread = "-" in col
+            if is_spread:
+                valid_mask = ~np.isnan(prices)
+            else:
+                valid_mask = (prices > 0.0) & ~np.isnan(prices)
             clean_prices = prices[valid_mask]
             clean_times = times_masked[valid_mask]
-            
+
             # 直接存取 Numpy 数组，完全干掉 pd.Series 实例化
             length = len(clean_prices) - 1 if len(clean_prices) >= 2 else 0
-            valid_series.append((clean_times, clean_prices, length))
+            valid_series.append((clean_times, clean_prices, length, is_spread))
             
             if length > max_len:
                 max_len = length
@@ -159,9 +167,12 @@ class HayashiYoshidaEstimator:
         returns = np.zeros((n, max_len), dtype=np.float64)
         lengths = np.zeros(n, dtype=np.int64)
         
-        for i, (clean_times, clean_prices, length) in enumerate(valid_series):
+        for i, (clean_times, clean_prices, length, is_spread) in enumerate(valid_series):
             if length > 0:
-                rets = np.log(clean_prices[1:] / clean_prices[:-1])
+                if is_spread:
+                    rets = (clean_prices[1:] - clean_prices[:-1]) / (np.abs(clean_prices[:-1]) + 1e-8)
+                else:
+                    rets = np.log(clean_prices[1:] / clean_prices[:-1])
                 starts[i, :length] = clean_times[:-1]
                 ends[i, :length] = clean_times[1:]
                 returns[i, :length] = rets
@@ -330,15 +341,19 @@ class DataProcessor:
         self.fill_method = fill_method
         self.target_horizon = target_horizon
 
-    def _raw_to_bars_and_ticks(self, df: pd.DataFrame, available_assets: list) -> Tuple[pd.DataFrame, pd.DataFrame]:
+    def _raw_to_bars_and_ticks(self, df: pd.DataFrame, available_assets: list, min_total_size: float = 1.0) -> Tuple[pd.DataFrame, pd.DataFrame]:
         mask = df["symbol"].isin(SYMBOL_MAP)
         if not mask.any():
             return pd.DataFrame(), pd.DataFrame()
 
         valid_data = df[mask].copy()
-        
-        # 丢弃脏数据
-        valid_data = valid_data[(valid_data["bestBid"] > 0) & (valid_data["bestOffer"] > 0)].copy()
+
+        # Drop ticks with non-positive prices or zero total size (no liquidity)
+        valid_data = valid_data[
+            (valid_data["bestBid"] > 0) &
+            (valid_data["bestOffer"] > 0) &
+            (valid_data["bestBidSize"] + valid_data["bestOfferSize"] >= min_total_size)
+        ].copy()
         if valid_data.empty: return pd.DataFrame(), pd.DataFrame()
 
         # 快速构建列
@@ -346,7 +361,15 @@ class DataProcessor:
         valid_data = valid_data[valid_data["asset_name"].isin(set(available_assets))].copy()
         if valid_data.empty: return pd.DataFrame(), pd.DataFrame()
 
-        valid_data["mid_price"] = (valid_data["bestBid"] + valid_data["bestOffer"]) / 2.0
+        # Micro-price: weight each side by the opposite side's size.
+        # A large bid_size signals buy pressure → fair price moves toward offer, and vice versa.
+        # This dampens price spikes caused by thin, one-sided quotes.
+        bid   = valid_data["bestBid"].values
+        ask   = valid_data["bestOffer"].values
+        bsz   = valid_data["bestBidSize"].values
+        asz   = valid_data["bestOfferSize"].values
+        total = bsz + asz
+        valid_data["mid_price"] = (bid + ask) / 2
 
         features = ["mid_price", "bestBidSize", "bestOfferSize"]
         mi = pd.MultiIndex.from_product([features, available_assets])
@@ -381,7 +404,14 @@ class DataProcessor:
         if isinstance(data.columns, pd.MultiIndex):
             if "mid_price" in data.columns.levels[0]:
                 mid = data["mid_price"].copy()
-                mid[mid <= 0.0] = np.nan
+                # Only nullify non-positive prices for outrights;
+                # spread prices can be negative or zero.
+                spread_cols = [c for c in mid.columns if "-" in c]
+                outright_cols = [c for c in mid.columns if "-" not in c]
+                if outright_cols:
+                    mid_sub = mid[outright_cols].copy()
+                    mid_sub[mid_sub <= 0.0] = np.nan
+                    mid[outright_cols] = mid_sub
                 data["mid_price"] = mid
         else:
             data[data <= 0.0] = np.nan
@@ -392,9 +422,15 @@ class DataProcessor:
         if isinstance(price_df.columns, pd.MultiIndex):
             returns = pd.DataFrame(index=price_df.index, columns=price_df.columns)
             features = price_df.columns.levels[0]
-            if "mid_price" in features: 
-                # 【修复3】安全计算对数收益率，彻底杜绝除以0导致的 inf 溢出
-                ret = np.log(price_df["mid_price"] / price_df["mid_price"].shift(1))
+            if "mid_price" in features:
+                mid = price_df["mid_price"]
+                spread_cols = [c for c in mid.columns if "-" in c]
+                outright_cols = [c for c in mid.columns if "-" not in c]
+                ret = pd.DataFrame(index=mid.index, columns=mid.columns, dtype=np.float64)
+                if outright_cols:
+                    ret[outright_cols] = np.log(mid[outright_cols] / mid[outright_cols].shift(1))
+                if spread_cols:
+                    ret[spread_cols] = (mid[spread_cols] - mid[spread_cols].shift(1)) / (mid[spread_cols].shift(1).abs() + 1e-8)
                 returns["mid_price"] = ret.replace([np.inf, -np.inf], 0).fillna(0)
             if "bestBidSize" in features: 
                 returns["bestBidSize"] = np.log(price_df["bestBidSize"].fillna(0) + 1)

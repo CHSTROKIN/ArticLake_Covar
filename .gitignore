@@ -25,3 +25,5 @@ cache_diag/
 src/artic_lake.egg-info
 .vscode 
 data_metals
+litellm_config.yaml
+.cache 
