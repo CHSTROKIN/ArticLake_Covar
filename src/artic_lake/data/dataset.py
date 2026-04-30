@@ -253,14 +253,14 @@ def create_time_split_dataloaders(
         actual_val_end = t1.isoformat()
         logger.info("n_splits<=1: using last 10%% of train window as validation.")
     else:
-        fold_idx = fold_idx % n_splits
-        # fold_idx=0 would place validation at the very start, leaving an empty
-        # training set in walk-forward validation. Guard against it explicitly.
-        if fold_idx == 0:
+        # Guard before modulo so fold_idx=n_splits doesn't silently wrap to 0.
+        if fold_idx % n_splits == 0:
             raise ValueError(
-                "fold_idx=0 produces an empty training set in walk-forward "
-                "validation. Use fold_idx>=1, or fold_idx=-1 to select the last fold."
+                f"fold_idx={fold_idx} resolves to fold 0 after modulo, which produces "
+                "an empty training set in walk-forward validation. "
+                "Use fold_idx>=1, or fold_idx=-1 to select the last fold."
             )
+        fold_idx = fold_idx % n_splits
         val_start = t0 + (total_duration / n_splits) * fold_idx
         val_end = t0 + (total_duration / n_splits) * (fold_idx + 1)
         actual_train_end = val_start.isoformat()

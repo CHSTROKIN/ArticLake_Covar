@@ -13,13 +13,13 @@ class CacheManager:
         self.cache_enabled = cache_enabled
 
     def _default_cache_dir(self) -> str:
-        return "/rds/general/user/hq122/ephemeral/cache/"
+        return os.path.join(os.getcwd(), ".cache")
 
     def make_stream_key(self, **kwargs) -> str:
         key_str = "|".join(f"{k}:{v}" for k, v in sorted(kwargs.items()))
         return hashlib.sha256(key_str.encode()).hexdigest()[:16]
 
-    def iter_cached(self, stream_iterator: Iterator, stream_key: str) -> Iterator[Tuple[np.ndarray, np.ndarray, list]]:
+    def iter_cached(self, stream_iterator: Iterator, stream_key: str) -> Iterator[Tuple[np.ndarray, np.ndarray, list, np.ndarray]]:
         """Yields from cache if available; resumes seamlessly; marks complete."""
         if not self.cache_enabled:
             yield from stream_iterator

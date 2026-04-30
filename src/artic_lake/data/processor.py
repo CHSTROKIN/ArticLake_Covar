@@ -236,7 +236,7 @@ class HayashiYoshidaEstimator:
             - Suitable for asynchronous high-frequency data
             - Returns are computed as log returns
         """
-        cov_mat = cls.compute_covariance(price_df, assets)
+        cov_mat = cls.compute_covariance_pandas(price_df, assets)
         cov_mat = cls.make_psd(cov_mat)
         return cls.covariance_to_correlation(cov_mat)
     
@@ -361,14 +361,8 @@ class DataProcessor:
         valid_data = valid_data[valid_data["asset_name"].isin(set(available_assets))].copy()
         if valid_data.empty: return pd.DataFrame(), pd.DataFrame()
 
-        # Micro-price: weight each side by the opposite side's size.
-        # A large bid_size signals buy pressure → fair price moves toward offer, and vice versa.
-        # This dampens price spikes caused by thin, one-sided quotes.
-        bid   = valid_data["bestBid"].values
-        ask   = valid_data["bestOffer"].values
-        bsz   = valid_data["bestBidSize"].values
-        asz   = valid_data["bestOfferSize"].values
-        total = bsz + asz
+        bid = valid_data["bestBid"].values
+        ask = valid_data["bestOffer"].values
         valid_data["mid_price"] = (bid + ask) / 2
 
         features = ["mid_price", "bestBidSize", "bestOfferSize"]
@@ -586,6 +580,14 @@ class DataProcessor:
                 price_buffer = [remainder_price]
                 tick_buffer = [remainder_tick]
                 accumulated_price_len = len(remainder_price)
+
+        if price_buffer and accumulated_price_len > 0:
+            logger.warning(
+                "iter_process: %d bar rows remain in the buffer at end of stream "
+                "(need %d = window_size + target_horizon). These samples are discarded.",
+                accumulated_price_len,
+                self.window_size + self.target_horizon,
+            )
 
 
 class CorrelationMatrix:
