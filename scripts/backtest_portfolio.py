@@ -20,6 +20,7 @@ from utils import (
     plot_extra_analytics,
     diagnose_prediction_dynamics,
     generate_paired_heatmaps,
+    generate_gif_from_images,
     generate_k_min_bar_charts,
     analyze_matrix_activity,
 )
@@ -656,7 +657,7 @@ def main(args):
 
         if len(hy_matrices) == len(predicted_corrs):
             logger.info(f"Generating Paired Heatmaps for {_heatmap_key} from DataLoader ground truth...")
-            generate_paired_heatmaps(
+            image_paths = generate_paired_heatmaps(
                 hy_matrices=hy_matrices,
                 cov_matrices=predicted_corrs,
                 timestamps=fake_timestamps,
@@ -664,6 +665,9 @@ def main(args):
                 output_dir=str(paired_heatmap_dir),
                 args=args
             )
+            if image_paths:
+                gif_path = paired_heatmap_dir / "heatmap_animation.gif"
+                generate_gif_from_images(image_paths, str(gif_path), fps=args.gif_fps)
         else:
             logger.error(f"Length mismatch: HY matrices ({len(hy_matrices)}) vs Predictions ({len(predicted_corrs)})")
     elif args.plot_paired_heatmaps:
@@ -989,6 +993,12 @@ if __name__ == "__main__":
         type=float,
         default=1.0,
         help="Font scale factor for heatmap text (adjusts based on number of assets)",
+    )
+    parser.add_argument(
+        "--gif_fps",
+        type=int,
+        default=2,
+        help="Frames per second for the animated GIF of paired heatmaps",
     )
     args = parser.parse_args()
     main(args)

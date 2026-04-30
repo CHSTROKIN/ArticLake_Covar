@@ -290,6 +290,27 @@ def generate_paired_heatmaps(hy_matrices, cov_matrices, timestamps,
     return image_paths
 
 
+def generate_gif_from_images(image_paths, output_path, fps=2, loop=0):
+    """Stitch a list of PNG paths into an animated GIF using Pillow."""
+    from PIL import Image
+
+    if not image_paths:
+        logger.warning("No images provided for GIF generation.")
+        return
+
+    frames = [Image.open(p).convert("RGBA") for p in image_paths]
+    duration_ms = int(1000 / fps)
+    frames[0].save(
+        output_path,
+        save_all=True,
+        append_images=frames[1:],
+        duration=duration_ms,
+        loop=loop,
+        optimize=True,
+    )
+    logger.info(f"GIF saved to {output_path} ({len(frames)} frames, {fps} fps)")
+
+
 def plot_error_metrics(metrics, active_models, out_dir, args):
     import matplotlib.pyplot as plt
     
