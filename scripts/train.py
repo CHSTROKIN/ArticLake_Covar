@@ -112,7 +112,7 @@ def main(args):
     cache_dir = args.cache_dir if args.cache_dir else None  # None → auto-detect
     cache_enabled = not args.no_cache
     
-    cache_manager = CacheManager(cache_enabled=cache_enabled) # Instantiate CacheManager
+    cache_manager = CacheManager(cache_dir=cache_dir, cache_enabled=cache_enabled)
 
     dates_provided = all([args.train_start, args.train_end, args.test_start, args.test_end])
 
