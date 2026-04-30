@@ -161,11 +161,19 @@ class GraphFactorTransformer(BaseModel):
         D_t = torch.diag_embed(F.softplus(self.diag_weights) + 1e-4)
         spec_cov = torch.inverse(P_t + D_t)
         
-        # 4. 组合成最终协方差
+        # 4. Combine systemic and idiosyncratic covariance
         systemic_cov = torch.bmm(B_t, B_t.transpose(1, 2))
         final_sigma = systemic_cov + spec_cov
-        
-        return final_sigma
+
+        # 5. Normalize covariance to correlation matrix
+        # Target Y and all other models output correlation (diagonal=1).
+        # PSD is preserved under D^{-1/2} @ Sigma @ D^{-1/2} (congruence transform).
+        diag_vals = torch.diagonal(final_sigma, dim1=1, dim2=2)
+        d = torch.sqrt(torch.clamp(diag_vals, min=1e-8))
+        d_outer = d.unsqueeze(2) * d.unsqueeze(1)
+        correlation = final_sigma / d_outer
+
+        return correlation
         
     def __repr__(self) -> str:
         return (
