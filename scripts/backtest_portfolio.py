@@ -38,6 +38,7 @@ from artic_lake.models import (
     SimpleNN,
     TimeSeriesTransformer,
     GraphTransformer,
+    GraphFactorTransformer,
     EWMABaseline,
     DCCGARCHBaseline,
     NeuralCovPredictor,
@@ -65,6 +66,7 @@ from artic_lake.config.constants import (
     DEFAULT_K_MINUTES,
     DEFAULT_TARGET_HORIZON,
     DEFAULT_USE_GRAPH_TRANSFORMER,
+    DEFAULT_USE_GRAPH_FACTOR_TRANSFORMER,
     DEFAULT_USE_TRANSFORMER,
     DEFAULT_USE_SIMPLE_NN,
     DEFAULT_USE_NEURAL_COV,
@@ -78,6 +80,7 @@ from artic_lake.config.constants import (
     DEFAULT_USE_HIST_AVG,
     DEFAULT_USE_ORACLE_AVG,
     DEFAULT_CHECKPOINT_GRAPH_TRANSFORMER,
+    DEFAULT_CHECKPOINT_GRAPH_FACTOR_TRANSFORMER,
     DEFAULT_CHECKPOINT_TRANSFORMER,
     DEFAULT_CHECKPOINT_SIMPLE_NN,
     DEFAULT_CHECKPOINT_NEURAL_COV,
@@ -188,6 +191,38 @@ def build_active_models(args, n_assets, n_metals, n_tenors, window_size, device)
             logger.info("GraphTransformer loaded successfully.")
         else:
             logger.warning(f"GraphTransformer checkpoint not found at {checkpoint_path}, skipping.")
+
+    if args.use_graph_factor_transformer:
+        checkpoint_path = args.checkpoint_graph_factor_transformer
+        if checkpoint_path and Path(checkpoint_path).exists():
+            logger.info(f"Loading GraphFactorTransformer from {checkpoint_path}...")
+            checkpoint = torch.load(checkpoint_path, map_location=device)
+            _validate_checkpoint_params(checkpoint_path, checkpoint, args, "GraphFactorTransformer", n_assets)
+            state_dict = (
+                checkpoint["model_state_dict"] if "model_state_dict" in checkpoint else checkpoint
+            )
+
+            n_features = 4
+            if "time_encoder.weight_ih_l0" in state_dict:
+                n_features = state_dict["time_encoder.weight_ih_l0"].shape[1]
+
+            model = GraphFactorTransformer(
+                n_metals=n_metals,
+                n_tenors=n_tenors,
+                window_size=window_size,
+                d_model=64,
+                n_head=4,
+                rank=4,
+                n_features=n_features,
+                device=device,
+            )
+            model.load_state_dict(state_dict)
+            model.to(device)
+            model.eval()
+            models["GraphFactorTransformer"] = model
+            logger.info("GraphFactorTransformer loaded successfully.")
+        else:
+            logger.warning(f"GraphFactorTransformer checkpoint not found at {checkpoint_path}, skipping.")
 
     if args.use_transformer:
         checkpoint_path = args.checkpoint_transformer
@@ -473,13 +508,17 @@ def main(args):
             # Prepare input for baselines (handle both 3D and 4D inputs)
             x_for_baselines = x_i[..., 0] if x_i.dim() == 4 else x_i
 
-            # Visualize GraphTransformer's attention graph on first sample
-            if sample_idx == 0 and "GraphTransformer" in models and hasattr(models["GraphTransformer"], 'last_attention'):
+            # Visualize attention graph on first sample (GraphTransformer or GraphFactorTransformer)
+            _attn_key = next(
+                (k for k in ("GraphTransformer", "GraphFactorTransformer") if k in models and hasattr(models[k], "last_attention")),
+                None,
+            )
+            if sample_idx == 0 and _attn_key is not None:
                 try:
                     out_dir = Path("data_metals")
                     out_dir.mkdir(parents=True, exist_ok=True)
                     plotter.plot_learned_graph_transformer(
-                        attention_matrix=models["GraphTransformer"].last_attention,
+                        attention_matrix=models[_attn_key].last_attention,
                         asset_names=available_assets,
                         save_path=out_dir / "learned_lead_lag_graph.png",
                     )
@@ -517,8 +556,8 @@ def main(args):
                     metrics[model_name]["frob_err"].append(get_frob_err(pred_corr, true_corr_mat))
                     metrics[model_name]["rmse_err"].append(get_rmse_err(pred_corr, true_corr_mat))
 
-                    # Save for heatmaps (GraphTransformer only)
-                    if args.plot_paired_heatmaps and model_name == "GraphTransformer":
+                    # Save for heatmaps (graph-based neural models)
+                    if args.plot_paired_heatmaps and model_name in ("GraphTransformer", "GraphFactorTransformer"):
                         metrics[model_name]["predicted_covs"].append(pred_cov)
                         metrics[model_name]["predicted_corrs"].append(pred_corr)
 
@@ -600,10 +639,15 @@ def main(args):
     plot_portfolio_weights(metrics, active_model_keys, out_dir, args, n_test_samples, available_assets, n_assets)
     plot_extra_analytics(metrics, active_model_keys, out_dir, args, n_test_samples)
 
-    if args.plot_paired_heatmaps and n_test_samples > 0 and "GraphTransformer" in metrics and metrics["GraphTransformer"]["predicted_corrs"]:
+    _heatmap_key = next(
+        (k for k in ("GraphTransformer", "GraphFactorTransformer")
+         if k in metrics and metrics[k].get("predicted_corrs")),
+        None,
+    )
+    if args.plot_paired_heatmaps and n_test_samples > 0 and _heatmap_key is not None:
         paired_heatmap_dir = out_dir / "paired_heatmaps"
 
-        predicted_corrs = metrics["GraphTransformer"]["predicted_corrs"]
+        predicted_corrs = metrics[_heatmap_key]["predicted_corrs"]
         hy_matrices = ground_truth_corrs_list
 
         fake_timestamps = [f"Step_{i}" for i in range(len(predicted_corrs))]
@@ -611,7 +655,7 @@ def main(args):
         diagnose_prediction_dynamics(predicted_corrs)
 
         if len(hy_matrices) == len(predicted_corrs):
-            logger.info("Generating Paired Heatmaps for GraphTransformer from DataLoader ground truth...")
+            logger.info(f"Generating Paired Heatmaps for {_heatmap_key} from DataLoader ground truth...")
             generate_paired_heatmaps(
                 hy_matrices=hy_matrices,
                 cov_matrices=predicted_corrs,
@@ -727,6 +771,12 @@ if __name__ == "__main__":
         help="Enable GraphTransformer model",
     )
     parser.add_argument(
+        "--use_graph_factor_transformer",
+        action="store_true",
+        default=DEFAULT_USE_GRAPH_FACTOR_TRANSFORMER,
+        help="Enable GraphFactorTransformer model",
+    )
+    parser.add_argument(
         "--use_transformer",
         action="store_true",
         default=DEFAULT_USE_TRANSFORMER,
@@ -811,6 +861,12 @@ if __name__ == "__main__":
         type=str,
         default=DEFAULT_CHECKPOINT_GRAPH_TRANSFORMER,
         help="Path to GraphTransformer checkpoint",
+    )
+    parser.add_argument(
+        "--checkpoint_graph_factor_transformer",
+        type=str,
+        default=DEFAULT_CHECKPOINT_GRAPH_FACTOR_TRANSFORMER,
+        help="Path to GraphFactorTransformer checkpoint",
     )
     parser.add_argument(
         "--checkpoint_transformer",

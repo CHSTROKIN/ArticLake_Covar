@@ -20,6 +20,7 @@ from artic_lake.models import (
     SimpleNN,
     TimeSeriesTransformer,
     GraphTransformer,
+    GraphFactorTransformer,
     EWMABaseline,
     DCCGARCHBaseline,
 )
@@ -194,6 +195,26 @@ def main(args):
             n_features=n_features,
             device=device,
         )
+    elif args.model == "GraphFactorTransformer":
+        n_metals = args.n_metals
+        n_tenors = args.n_tenors
+        if n_metals * n_tenors != n_assets:
+            logger.warning(
+                f"args.n_metals ({n_metals}) * args.n_tenors ({n_tenors}) != n_assets ({n_assets}). Overriding to n_metals={n_assets}, n_tenors=1."
+            )
+            n_metals = n_assets
+            n_tenors = 1
+
+        model = GraphFactorTransformer(
+            n_metals=n_metals,
+            n_tenors=n_tenors,
+            window_size=args.window_size,
+            d_model=64,
+            n_head=4,
+            rank=4,
+            n_features=n_features,
+            device=device,
+        )
     else:
         raise ValueError(f"Unknown model: {args.model}")
 
@@ -306,7 +327,7 @@ def main(args):
             )
 
         # Plot learned graph if GraphTransformer
-        if args.model == "GraphTransformer":
+        if args.model in ("GraphTransformer", "GraphFactorTransformer"):
             try:
                 plotter.plot_learned_graph(
                     attention_matrix=model.last_attention, 
@@ -394,7 +415,7 @@ if __name__ == "__main__":
         "--model",
         type=str,
         default=DEFAULT_MODEL,
-        choices=["SimpleNN", "Transformer", "GraphTransformer"],
+        choices=["SimpleNN", "Transformer", "GraphTransformer", "GraphFactorTransformer"],
     )
     parser.add_argument("--n_metals", type=int, default=DEFAULT_N_METALS)
     parser.add_argument("--n_tenors", type=int, default=DEFAULT_N_TENORS)

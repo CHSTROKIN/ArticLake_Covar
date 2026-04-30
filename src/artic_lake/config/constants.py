@@ -18,24 +18,24 @@ TRAIN_TEST_END = "2025-09-22"
 # Backtest Date Defaults
 BACKTEST_TRAIN_START = "2025-8-01"
 BACKTEST_TRAIN_END = "2025-8-10"
-BACKTEST_TEST_START = "2025-9-02"
-BACKTEST_TEST_END = "2025-9-22"
+BACKTEST_TEST_START = "2025-10-02"
+BACKTEST_TEST_END = "2025-11-22"
 
 # Model Defaults
-DEFAULT_MODEL = "GraphTransformer"
+DEFAULT_MODEL = "GraphFactorTransformer"
 DEFAULT_N_METALS = 5
 DEFAULT_N_TENORS = 3
 DEFAULT_N_SPLITS = 10
 
 # Hyperparameters
-DEFAULT_WINDOW_SIZE = 1024
-DEFAULT_STRIDE = 1600
+DEFAULT_WINDOW_SIZE = 2040
+DEFAULT_STRIDE = 102
 DEFAULT_BATCH_SIZE_TRAIN = 1
 DEFAULT_BATCH_SIZE_BACKTEST = 1
-DEFAULT_EPOCHS = 60
+DEFAULT_EPOCHS = 256
 DEFAULT_LR = 1e-3
 DEFAULT_SEED = 42
-DEFAULT_TARGET_HORIZON = 256
+DEFAULT_TARGET_HORIZON = 102
 
 
 # Paths
@@ -45,7 +45,8 @@ DEFAULT_CACHE_DIR = "/rds/general/user/hq122/ephemeral/cache"
 # =========================================================================
 # Backtest: Neural Model Flags (GraphTransformer default True, others False)
 # =========================================================================
-DEFAULT_USE_GRAPH_TRANSFORMER = True
+DEFAULT_USE_GRAPH_TRANSFORMER = False
+DEFAULT_USE_GRAPH_FACTOR_TRANSFORMER = True
 DEFAULT_USE_TRANSFORMER = False
 DEFAULT_USE_SIMPLE_NN = False
 DEFAULT_USE_NEURAL_COV = False
@@ -66,7 +67,8 @@ DEFAULT_USE_ORACLE_AVG = True
 # =========================================================================
 # Backtest: Neural Model Checkpoint Paths
 # =========================================================================
-DEFAULT_CHECKPOINT_GRAPH_TRANSFORMER = "/rds/general/user/hq122/home/ArticLake_Covar/model_weights/GraphTransformer_20260420_225444_best_model.pt"
+DEFAULT_CHECKPOINT_GRAPH_TRANSFORMER = "/rds/general/user/hq122/home/ArticLake_Covar/model_weights/GraphTransformer_w1024_s128_b1_20260430_000030_best.pt"
+DEFAULT_CHECKPOINT_GRAPH_FACTOR_TRANSFORMER = "/rds/general/user/hq122/home/ArticLake_Covar/model_weights/GraphFactorTransformer_w2040_t102_s102_bar5min_m5t3_Stein_20260430_111859_best.pt"
 DEFAULT_CHECKPOINT_TRANSFORMER = "model_weights/transformer.pt"
 DEFAULT_CHECKPOINT_SIMPLE_NN = "model_weights/simple_nn.pt"
 DEFAULT_CHECKPOINT_NEURAL_COV = "model_weights/neural_cov.pt"
@@ -74,13 +76,13 @@ DEFAULT_CHECKPOINT_NEURAL_COV = "model_weights/neural_cov.pt"
 # =========================================================================
 # Backtest: Classical Model Hyperparameters
 # =========================================================================
-DEFAULT_HAR_SHORT_WIN = 128
-DEFAULT_HAR_MED_WIN = 512
-DEFAULT_HAR_LONG_WIN = 1024
+DEFAULT_HAR_SHORT_WIN = 102
+DEFAULT_HAR_MED_WIN = 510
+DEFAULT_HAR_LONG_WIN = 2040
 
-DEFAULT_VHAR_SHORT_WIN = 128
-DEFAULT_VHAR_MED_WIN = 512
-DEFAULT_VHAR_LONG_WIN = 1024
+DEFAULT_VHAR_SHORT_WIN = 102
+DEFAULT_VHAR_MED_WIN = 510
+DEFAULT_VHAR_LONG_WIN = 2040
 
 DEFAULT_EWMA_ALPHA = 0.94
 

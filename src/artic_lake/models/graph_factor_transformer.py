@@ -58,14 +58,19 @@ class GraphFactorTransformer(BaseModel):
         self.row_transformer = nn.TransformerEncoder(encoder_layer, num_layers=1)
         self.col_transformer = nn.TransformerEncoder(encoder_layer, num_layers=1)
 
-        # 4. Decoder MLP to produce the unconstrained matrix A
-        self.decoder_mlp = nn.Sequential(
+        # 4. Precision MLP: pairwise [B,N,N,D] -> [B,N,N,1]
+        self.precision_mlp = nn.Sequential(
             nn.Linear(self.d_model, self.d_model // 2),
             nn.GELU(),
-            # 强烈建议顺手在这里加一个 Dropout 缓解过拟合
-            nn.Dropout(0.2), 
+            nn.Dropout(0.2),
             nn.Linear(self.d_model // 2, 1)
         )
+
+        # 5. Factor MLP: node [B,N,D] -> [B,N,rank] factor loadings
+        self.factor_mlp = nn.Linear(self.d_model, self.rank)
+
+        # 6. Idiosyncratic log-variance for the diagonal of the precision matrix
+        self.diag_weights = nn.Parameter(torch.zeros(self.n_assets))
 
         # --- 修改点：替换为固定的正弦/余弦位置编码 (Sinusoidal PE) ---
         # 原代码: self.lag_pe = nn.Parameter(torch.randn(1, 1, self.l_max, self.d_model))
@@ -164,7 +169,7 @@ class GraphFactorTransformer(BaseModel):
         
     def __repr__(self) -> str:
         return (
-            f"GraphTransformer_Axial_PSD("
+            f"GraphTransformer_Factor_PSD("
             f"n_assets={self.n_assets}, "
             f"window_size={self.window_size}, "
             f"d_model={self.d_model})"

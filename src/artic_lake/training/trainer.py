@@ -294,15 +294,22 @@ class Trainer:
                 self.best_loss = eval_metrics["test_loss"]
                 self.patience_counter = 0
                 if self.checkpoint_dir:
-                    model_name = self.model_params.get("model", self.model.__class__.__name__)
+                    model_name  = self.model_params.get("model", self.model.__class__.__name__)
                     window_size = self.model_params.get("window_size", "?")
-                    stride = self.model_params.get("stride", "?")
-                    batch_size = self.model_params.get("batch_size", "?")
+                    target_size = self.model_params.get("target_size", "?")
+                    stride      = self.model_params.get("stride", "?")
+                    bar_size    = self.model_params.get("bar_size", "?")
+                    n_metals    = self.model_params.get("n_metals", "?")
+                    n_tenors    = self.model_params.get("n_tenors", "?")
+                    loss        = self.model_params.get("loss", "?")
                     filename = (
                         f"{model_name}"
                         f"_w{window_size}"
+                        f"_t{target_size}"
                         f"_s{stride}"
-                        f"_b{batch_size}"
+                        f"_bar{bar_size}"
+                        f"_m{n_metals}t{n_tenors}"
+                        f"_{loss}"
                         f"_{self.run_timestamp}_best.pt"
                     )
                     self.save_checkpoint(filename)
