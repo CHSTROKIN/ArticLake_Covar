@@ -384,10 +384,11 @@ def plot_returns_and_variance(metrics, active_models, out_dir, args, n_test_samp
     fig, axes = plt.subplots(2, 1, figsize=(12, 10))
 
     for strategy in valid_strategies:
-        cum_rets = np.cumsum(metrics[strategy]["rets"])
+        rets = np.array(metrics[strategy]["rets"])
+        cum_rets = np.cumprod(1 + rets) - 1
         axes[0].plot(cum_rets, label=strategy, color=colors[strategy])
 
-    axes[0].set_title("Cumulative Portfolio Log Returns Out-of-Sample")
+    axes[0].set_title("Cumulative Portfolio Returns Out-of-Sample")
     axes[0].set_ylabel("Cumulative Return")
     axes[0].set_xlabel("Test Steps")
     axes[0].legend()
@@ -488,8 +489,8 @@ def plot_extra_analytics(metrics, active_models, out_dir, args, n_test_samples):
 
     # Panel 2: Drawdowns
     for strategy in valid_strategies:
-        cum_rets = np.cumsum(metrics[strategy]["rets"])
-        wealth = np.exp(cum_rets)
+        rets = np.array(metrics[strategy]["rets"])
+        wealth = np.cumprod(1 + rets)
         peak = np.maximum.accumulate(wealth)
         drawdown = (wealth - peak) / peak
         axes_extra[1].plot(drawdown, label=strategy, color=colors[strategy], alpha=0.7)

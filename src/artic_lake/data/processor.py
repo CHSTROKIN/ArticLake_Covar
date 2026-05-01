@@ -435,9 +435,9 @@ class DataProcessor:
             returns = np.log(price_df / price_df.shift(1))
             return returns.replace([np.inf, -np.inf], 0).fillna(0)
 
-    def process_data(self, filled_prices: pd.DataFrame, raw_tick_df: pd.DataFrame, asset_cols: List[str]) -> Tuple[np.ndarray, np.ndarray, List[pd.Timestamp], np.ndarray]:
+    def process_data(self, filled_prices: pd.DataFrame, raw_tick_df: pd.DataFrame, asset_cols: List[str]) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, List[pd.Timestamp]]:
         clean_returns = self.compute_log_returns(filled_prices)
-        X_data, Y_data, V_data, timestamps = [], [], [], []
+        X_data, Y_data, V_data, P_start_data, P_end_data, timestamps = [], [], [], [], [], []
         total_sampled = len(filled_prices)
 
         # ==========================================
@@ -467,6 +467,9 @@ class DataProcessor:
         # 提取时间轴用于边界判断
         bar_times_int = filled_prices.index.values.astype(np.int64)
         bar_times_pd = filled_prices.index # 用于最后的 timestamp 记录
+
+        # Extract mid-price array for target-period price access
+        mid_prices_arr = filled_prices["mid_price"][asset_cols].values  # (N_bars, n_assets)
 
         # ==========================================
         # 2. 极速循环：内部 100% 纯 Numpy 内存切片
@@ -513,9 +516,13 @@ class DataProcessor:
             X_data.append(x_window)
             Y_data.append(hy_corr)
             V_data.append(target_vol)
+            P_start_data.append(mid_prices_arr[t])
+            P_end_data.append(mid_prices_arr[t + self.target_horizon - 1])
             timestamps.append(bar_times_pd[t + self.target_horizon - 1])
 
-        return np.array(X_data, dtype=np.float32), np.array(Y_data, dtype=np.float32), timestamps, np.array(V_data, dtype=np.float32)
+        return (np.array(X_data, dtype=np.float32), np.array(Y_data, dtype=np.float32),
+                np.array(V_data, dtype=np.float32), np.array(P_start_data, dtype=np.float32),
+                np.array(P_end_data, dtype=np.float32), timestamps)
 
     def iter_process(self, raw_stream: Iterator[pd.DataFrame], available_assets: list):
         price_buffer = []
@@ -543,9 +550,9 @@ class DataProcessor:
                 combined_tick = pd.concat(tick_buffer)
                 filled_prices = self.clean_data(combined_price, available_assets)
                 
-                X_chunk, Y_chunk, T_chunk, V_chunk = self.process_data(filled_prices, combined_tick, available_assets)
+                X_chunk, Y_chunk, V_chunk, P_start_chunk, P_end_chunk, T_chunk = self.process_data(filled_prices, combined_tick, available_assets)
                 if len(T_chunk) > 0:
-                    yield X_chunk, Y_chunk, T_chunk, V_chunk
+                    yield X_chunk, Y_chunk, V_chunk, P_start_chunk, P_end_chunk, T_chunk
                 
                 L = len(combined_price)
 
@@ -559,16 +566,18 @@ class DataProcessor:
 
                 if last_t is None:
                     # Nothing was actually yielded; keep the entire buffer intact.
-                    price_buffer = [combined_price]
+                    price_buffer = [filled_prices]
                     tick_buffer = [combined_tick]
-                    accumulated_price_len = len(combined_price)
+                    accumulated_price_len = len(filled_prices)
                     continue
 
                 t_next_start = last_t + self.stride
                 # Guard against negative index when window_size exceeds t_next_start.
                 keep_start_idx = max(0, t_next_start - self.window_size)
 
-                remainder_price = combined_price.iloc[keep_start_idx:].copy()
+                # Use filled_prices (ffill'd) so illiquid assets carry their last
+                # known price into the next chunk, preventing NaN in p_start/p_end.
+                remainder_price = filled_prices.iloc[keep_start_idx:].copy()
                 if remainder_price.empty:
                     price_buffer = []
                     tick_buffer = []

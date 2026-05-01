@@ -19,7 +19,7 @@ class CacheManager:
         key_str = "|".join(f"{k}:{v}" for k, v in sorted(kwargs.items()))
         return hashlib.sha256(key_str.encode()).hexdigest()[:16]
 
-    def iter_cached(self, stream_iterator: Iterator, stream_key: str) -> Iterator[Tuple[np.ndarray, np.ndarray, list, np.ndarray]]:
+    def iter_cached(self, stream_iterator: Iterator, stream_key: str) -> Iterator[Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, list]]:
         """Yields from cache if available; resumes seamlessly; marks complete."""
         if not self.cache_enabled:
             yield from stream_iterator
@@ -44,12 +44,14 @@ class CacheManager:
             try:
                 data = np.load(chunk_file, allow_pickle=True)
                 X, Y = data["X"], data["Y"]
+                V = data.get("V", np.array([]))
+                PS = data.get("PS", np.array([]))
+                PE = data.get("PE", np.array([]))
                 T_loaded = data["T"].tolist()
-                V = data["V"]
                 if len(T_loaded) > 0:
                     last_yielded_time = pd.Timestamp(T_loaded[-1])
-                    
-                yield X, Y, T_loaded, V
+
+                yield X, Y, V, PS, PE, T_loaded
                 chunk_idx += 1
             except Exception as e:
                 logger.warning(f"Corrupted chunk {chunk_file} (likely from an interrupted run): {e}. Stopping cache read.")
@@ -62,28 +64,28 @@ class CacheManager:
         if last_yielded_time is not None:
             logger.info(f"Cache incomplete. Fast-forwarding stream to surpass {last_yielded_time}...")
             
-        for X_stream, Y_stream, T_stream, V_stream in stream_iterator:
+        for X_stream, Y_stream, V_stream, PS_stream, PE_stream, T_stream in stream_iterator:
             if len(T_stream) == 0:
                 continue
-                
+
             chunk_end_time = pd.Timestamp(T_stream[-1])
-            
+
             if last_yielded_time is not None and chunk_end_time <= last_yielded_time:
                 logger.debug(f"Skipping stream chunk ending at {chunk_end_time} (already cached).")
                 continue
-            
+
             chunk_file = os.path.join(cache_path, f"chunk_{chunk_idx:05d}.npz")
             tmp_file = chunk_file.replace(".npz", "_tmp.npz")
-            
+
             logger.info(f"Processed and caching new chunk {chunk_idx}.")
             try:
                 T_iso = np.array([t.isoformat() for t in T_stream])
-                np.savez_compressed(tmp_file, X=X_stream, Y=Y_stream, T=T_iso, V=V_stream)
+                np.savez_compressed(tmp_file, X=X_stream, Y=Y_stream, T=T_iso, V=V_stream, PS=PS_stream, PE=PE_stream)
                 os.replace(tmp_file, chunk_file)
             except Exception as e:
                 logger.error(f"Failed to cache chunk {chunk_idx}: {e}")
-                
-            yield X_stream, Y_stream, T_stream, V_stream
+
+            yield X_stream, Y_stream, V_stream, PS_stream, PE_stream, T_stream
             chunk_idx += 1
 
         logger.info(f"Stream '{stream_key}' fully processed. Writing _COMPLETE flag.")

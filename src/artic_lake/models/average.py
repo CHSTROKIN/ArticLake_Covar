@@ -23,7 +23,7 @@ class AverageOracleBaseline:
         sum_Y = None
         count = 0
         
-        for _, Y, _ in dataloader:
+        for _, Y, *_ in dataloader:
             Y_np = Y.cpu().numpy() if Y.is_cuda else Y.numpy()
             if sum_Y is None:
                 sum_Y = np.sum(Y_np, axis=0)

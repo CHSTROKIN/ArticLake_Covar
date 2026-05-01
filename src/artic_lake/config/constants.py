@@ -16,8 +16,8 @@ TRAIN_TEST_START = "2025-09-02"
 TRAIN_TEST_END = "2025-09-22"
 
 # Backtest Date Defaults
-BACKTEST_TRAIN_START = "2025-8-01"
-BACKTEST_TRAIN_END = "2025-8-10"
+BACKTEST_TRAIN_START = "2025-01-01"
+BACKTEST_TRAIN_END = "2025-03-05"
 BACKTEST_TEST_START = "2025-10-02"
 BACKTEST_TEST_END = "2025-11-22"
 
@@ -30,8 +30,8 @@ DEFAULT_N_SPLITS = 10
 # Hyperparameters
 DEFAULT_WINDOW_SIZE = 2040
 DEFAULT_STRIDE = 102
-DEFAULT_BATCH_SIZE_TRAIN = 1
-DEFAULT_BATCH_SIZE_BACKTEST = 1
+DEFAULT_BATCH_SIZE_TRAIN = 16
+DEFAULT_BATCH_SIZE_BACKTEST = 16
 DEFAULT_EPOCHS = 256
 DEFAULT_LR = 1e-3
 DEFAULT_SEED = 42
@@ -60,7 +60,7 @@ DEFAULT_USE_HAR_DRD = True
 DEFAULT_USE_VHAR = True 
 DEFAULT_USE_MLE = True
 DEFAULT_USE_LS = True
-DEFAULT_USE_QIS = False
+DEFAULT_USE_QIS = True
 DEFAULT_USE_HIST_AVG = True
 DEFAULT_USE_ORACLE_AVG = True
 
@@ -68,7 +68,7 @@ DEFAULT_USE_ORACLE_AVG = True
 # Backtest: Neural Model Checkpoint Paths
 # =========================================================================
 DEFAULT_CHECKPOINT_GRAPH_TRANSFORMER = "/rds/general/user/hq122/home/ArticLake_Covar/model_weights/GraphTransformer_w1024_s128_b1_20260430_000030_best.pt"
-DEFAULT_CHECKPOINT_GRAPH_FACTOR_TRANSFORMER = "/rds/general/user/hq122/home/ArticLake_Covar/model_weights/GraphFactorTransformer_w2040_t102_s102_bar5min_m5t3_Stein_20260430_111859_best.pt"
+DEFAULT_CHECKPOINT_GRAPH_FACTOR_TRANSFORMER = "/rds/general/user/hq122/home/ArticLake_Covar/model_weights/GraphFactorTransformer_w2040_t102_s102_bar5min_m5t3_Stein_20260501_011159_best.pt"
 DEFAULT_CHECKPOINT_TRANSFORMER = "model_weights/transformer.pt"
 DEFAULT_CHECKPOINT_SIMPLE_NN = "model_weights/simple_nn.pt"
 DEFAULT_CHECKPOINT_NEURAL_COV = "model_weights/neural_cov.pt"

@@ -153,7 +153,7 @@ class Trainer:
             total_off_diag_sse = 0.0
 
             pbar = tqdm(self.train_loader, desc="Training")
-            for X, Y, _ in pbar:  # V (volatility) is not used in training
+            for X, Y, *_ in pbar:  # V (volatility), P_start/P_end not used in training
                 X, Y = X.to(self.device), Y.to(self.device)
                 X_prepared = self._prepare_input(X)
                 
@@ -231,7 +231,7 @@ class Trainer:
         total_samples = 0
         total_min_eigval = 0.0
 
-        for X, Y, _ in self.test_loader:  # V (volatility) is not used in training
+        for X, Y, *_ in self.test_loader:  # V (volatility), P_start/P_end not used in evaluation
             X, Y = X.to(self.device), Y.to(self.device)
             X_prepared = self._prepare_input(X)
             pred = self.model(X_prepared)
@@ -375,7 +375,7 @@ def compare_with_baseline(
     off_diag_mask = None
 
     with torch.no_grad():
-        for X, Y, _ in test_loader:  # V (volatility) is not used in training
+        for X, Y, *_ in test_loader:  # V (volatility), P_start/P_end not used
             X, Y = X.to(device), Y.to(device)
             
             # Initialize mask on first batch
