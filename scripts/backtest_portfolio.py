@@ -46,7 +46,7 @@ from artic_lake.models import (
     HARDRDBaseline,
 )
 from artic_lake.models.vhar import VHARBaseline
-from artic_lake.models.average import AverageOracleBaseline, HistoricalAverageBaseline
+from artic_lake.models.average import AverageOracleBaseline, HistoricalAverageBaseline, HistoricalBasicBaseline
 from artic_lake.models.naive_baseline import MLEBaseline, LSBaseline, QISBaseline
 from artic_lake.config.constants import (
     DEFAULT_ASSETS,
@@ -77,7 +77,8 @@ from artic_lake.config.constants import (
     DEFAULT_USE_MLE,
     DEFAULT_USE_LS,
     DEFAULT_USE_QIS,
-    DEFAULT_USE_HIST_AVG,
+    DEFAULT_USE_HIST_AVG_HY,
+    DEFAULT_USE_HIST_AVG_BASIC,
     DEFAULT_USE_ORACLE_AVG,
     DEFAULT_CHECKPOINT_GRAPH_TRANSFORMER,
     DEFAULT_CHECKPOINT_GRAPH_FACTOR_TRANSFORMER,
@@ -336,9 +337,13 @@ def build_active_models(args, n_assets, n_metals, n_tenors, window_size, device)
         models["QIS"] = QISBaseline()
         logger.info("QIS (Non-linear Shrinkage) baseline activated.")
 
-    if args.use_hist_avg:
-        models["HistAvg"] = HistoricalAverageBaseline()
-        logger.info("Historical Average baseline activated.")
+    if args.use_hist_avg_hy:
+        models["HistAvgHY"] = HistoricalAverageBaseline()
+        logger.info("Historical Average (HY) baseline activated.")
+
+    if args.use_hist_avg_basic:
+        models["HistAvgBasic"] = HistoricalBasicBaseline()
+        logger.info("Historical Average (Basic sample covariance) baseline activated.")
 
     if args.use_oracle_avg:
         models["OracleAvg"] = AverageOracleBaseline()
@@ -415,7 +420,7 @@ def main(args):
 
     # Determine which baselines need continuous returns
     needs_returns = any(
-        isinstance(m, (DCCGARCHBaseline, HARDRDBaseline, VHARBaseline, HistoricalAverageBaseline))
+        isinstance(m, (DCCGARCHBaseline, HARDRDBaseline, VHARBaseline, HistoricalBasicBaseline))
         for m in models.values()
     )
     train_returns = None
@@ -441,7 +446,8 @@ def main(args):
                 train_ret_df = train_ret_df["mid_price"]
             train_returns = train_ret_df.values
             logger.info(f"Training returns shape: {train_returns.shape}")
-
+    if train_returns is None:
+        raise Exception("Train return is empty")
     for model_name, model in models.items():
         if isinstance(model, DCCGARCHBaseline) and train_returns is not None:
             model.fit(train_returns)
@@ -450,10 +456,10 @@ def main(args):
         elif isinstance(model, VHARBaseline) and train_returns is not None:
             model.fit(train_returns)
         elif isinstance(model, HistoricalAverageBaseline):
+            model.fit(train_loader)
+        elif isinstance(model, HistoricalBasicBaseline):
             if train_returns is not None:
-                model.fit_from_returns(train_returns)
-            else:
-                model.fit_historical(train_loader)
+                model.fit(train_returns)
         elif isinstance(model, AverageOracleBaseline):
             model.fit_oracle(test_loader)
 
@@ -650,7 +656,7 @@ def main(args):
         label = strategy
         if strategy == "OracleAvg":
             label = f"{strategy} (upper bound)"
-        elif strategy == "HistAvg":
+        elif strategy in ("HistAvgHY", "HistAvgBasic"):
             label = f"{strategy} (legal baseline)"
 
         print(
@@ -876,10 +882,16 @@ if __name__ == "__main__":
         help="Enable QIS (Non-linear Shrinkage) baseline",
     )
     parser.add_argument(
-        "--use_hist_avg",
+        "--use_hist_avg_hy",
         action="store_true",
-        default=DEFAULT_USE_HIST_AVG,
-        help="Enable Historical Average baseline",
+        default=DEFAULT_USE_HIST_AVG_HY,
+        help="Enable Historical Average (HY) baseline: mean of HY correlation targets from train set",
+    )
+    parser.add_argument(
+        "--use_hist_avg_basic",
+        action="store_true",
+        default=DEFAULT_USE_HIST_AVG_BASIC,
+        help="Enable Historical Average (Basic) baseline: sample covariance from training log-returns",
     )
     parser.add_argument(
         "--use_oracle_avg",
@@ -1004,7 +1016,7 @@ if __name__ == "__main__":
         "--heatmap_models",
         type=str,
         nargs="*",
-        default=["DCC-GARCH", "LS", "HistAvg", "GraphFactorTransformer","VHAR"],
+        default=["DCC-GARCH", "LS", "HistAvgHY", "HistAvgBasic", "GraphFactorTransformer", "VHAR"],
         metavar="MODEL",
         help=(
             "Models to generate paired heatmaps and GIF for (space-separated). "

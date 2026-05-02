@@ -69,16 +69,28 @@ class AverageOracleBaseline:
 # 6. Historical Average Baseline (Legal Static Baseline)
 # ==========================================
 class HistoricalAverageBaseline(AverageOracleBaseline):
-    """Unconditional Mean of the Training Set.
+    """Historical average using HY correlation targets from the train dataloader (Y).
 
-    Like the Oracle, but perfectly legal. It computes the unconditional sample
-    correlation matrix from training log-returns, and uses it as a constant
-    prediction for the test set.
+    Computes the mean of all HY correlation matrices in the training set.
+    This is the 'legal' static baseline that averages pre-computed HY estimates.
     """
-    def fit_from_returns(self, returns: np.ndarray) -> "HistoricalAverageBaseline":
-        """Fit from a (T, n_assets) log-return matrix extracted over the training period."""
-        logger.info(f"Computing Historical Average from training returns, shape={returns.shape}...")
-        # Drop all-zero columns (illiquid assets that had no data)
+    def fit(self, train_dataloader) -> "HistoricalAverageBaseline":
+        logger.info("Computing HistAvgHY from train dataloader (HY targets)...")
+        return super().fit_oracle(train_dataloader)
+
+    # Keep legacy name for backward compatibility
+    def fit_historical(self, train_dataloader) -> "HistoricalAverageBaseline":
+        return self.fit(train_dataloader)
+
+
+class HistoricalBasicBaseline(AverageOracleBaseline):
+    """Historical average using sample covariance estimated from raw bar log-returns.
+
+    Computes np.cov() over the full training return series and normalises to a
+    correlation matrix. Does not use HY tick-level estimates.
+    """
+    def fit(self, returns: np.ndarray) -> "HistoricalBasicBaseline":
+        logger.info(f"Computing HistAvgBasic from training returns, shape={returns.shape}...")
         active = np.where(returns.std(axis=0) > 0)[0]
         n = returns.shape[1]
         corr = np.eye(n)
@@ -94,10 +106,9 @@ class HistoricalAverageBaseline(AverageOracleBaseline):
                 for jj, j in enumerate(active):
                     corr[i, j] = sub_corr[ii, jj]
         self.oracle_R = corr
-        logger.info(f"HistAvg fitted; mean off-diagonal magnitude: {np.abs(corr - np.eye(n)).mean():.4f}")
+        logger.info(f"HistAvgBasic fitted; mean off-diagonal magnitude: {np.abs(corr - np.eye(n)).mean():.4f}")
         return self
 
-    def fit_historical(self, train_dataloader) -> "HistoricalAverageBaseline":
-        """Fit on the train dataloader targets (fallback if returns are unavailable)."""
-        logger.info("Computing Historical Average from train dataloader...")
-        return super().fit_oracle(train_dataloader)
+    # Keep legacy name for backward compatibility
+    def fit_from_returns(self, returns: np.ndarray) -> "HistoricalBasicBaseline":
+        return self.fit(returns)

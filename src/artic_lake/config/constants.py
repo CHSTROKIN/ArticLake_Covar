@@ -64,7 +64,8 @@ DEFAULT_USE_VHAR = True
 DEFAULT_USE_MLE = True
 DEFAULT_USE_LS = True
 DEFAULT_USE_QIS = True
-DEFAULT_USE_HIST_AVG = True
+DEFAULT_USE_HIST_AVG_HY = True
+DEFAULT_USE_HIST_AVG_BASIC = True
 DEFAULT_USE_ORACLE_AVG = True
 
 # =========================================================================
