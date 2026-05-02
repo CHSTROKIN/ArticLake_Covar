@@ -28,7 +28,7 @@ class CacheManager:
         cache_path = os.path.join(self.cache_dir, stream_key)
         os.makedirs(cache_path, exist_ok=True)
         
-        # 状态标志：是否已经完全跑完此流
+        # State flag: whether this stream has been fully processed
         complete_flag = os.path.join(cache_path, "_COMPLETE")
         is_complete = os.path.exists(complete_flag)
         

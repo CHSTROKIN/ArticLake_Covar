@@ -3,7 +3,7 @@ import torch.nn as nn
 import math
 import torch.nn.functional as F
 
-from .base import BaseModel  # 继承你的 BaseModel
+from .base import BaseModel
 
 class GraphFactorTransformer(BaseModel):
     """Pairwise Axial Transformer with Mathematical PSD Guarantee.
@@ -18,7 +18,7 @@ class GraphFactorTransformer(BaseModel):
         n_head: int = 4,
         rank: int = 4,
         l_max: int = 128,
-        n_features: int = 4, # 对齐你的 4 维特征
+        n_features: int = 4, # Aligned with the 4-dim feature input
         device: str = "cuda",
     ):
         self.n_metals = n_metals
@@ -29,9 +29,9 @@ class GraphFactorTransformer(BaseModel):
         self.rank = rank
         self.l_max = l_max
         self.n_features = n_features
-        self.alpha = 0.05 # 下一阶段可以变成 nn.Parameter(torch.tensor(0.05))
+        self.alpha = 0.05 # Could be turned into nn.Parameter(torch.tensor(0.05)) in a later stage
 
-        # 初始化基类
+        # Initialize base class
         super().__init__(self.n_assets, window_size, device)
 
     def _init_decoder(self):
@@ -72,8 +72,8 @@ class GraphFactorTransformer(BaseModel):
         # 6. Idiosyncratic log-variance for the diagonal of the precision matrix
         self.diag_weights = nn.Parameter(torch.zeros(self.n_assets))
 
-        # --- 修改点：替换为固定的正弦/余弦位置编码 (Sinusoidal PE) ---
-        # 原代码: self.lag_pe = nn.Parameter(torch.randn(1, 1, self.l_max, self.d_model))
+        # --- Replaced learned PE with fixed sinusoidal positional encoding ---
+        # Original: self.lag_pe = nn.Parameter(torch.randn(1, 1, self.l_max, self.d_model))
         
         pe = torch.zeros(self.l_max, self.d_model)
         position = torch.arange(0, self.l_max, dtype=torch.float).unsqueeze(1)
@@ -85,10 +85,10 @@ class GraphFactorTransformer(BaseModel):
         self.metal_emb = nn.Embedding(self.n_metals, self.d_model)
         self.tenor_emb = nn.Embedding(self.n_tenors, self.d_model)
         
-        # 调整形状对齐原本的 (1, 1, l_max, d_model) 以便直接广播
-        pe = pe.unsqueeze(0).unsqueeze(0) 
-        
-        # 使用 register_buffer 注册，不参与梯度更新，但会随模型保存和移动(to device)
+        # Reshape to (1, 1, l_max, d_model) so it can broadcast directly
+        pe = pe.unsqueeze(0).unsqueeze(0)
+
+        # Register as a buffer: not a trainable parameter, but moves with the model (state_dict / to device)
         self.register_buffer('lag_pe', pe)
         self.register_buffer('tril_mask', torch.tril(torch.ones(self.n_assets, self.n_assets)))
         self.register_buffer('diag_mask', torch.eye(self.n_assets))
@@ -118,17 +118,17 @@ class GraphFactorTransformer(BaseModel):
         K = H[:, :, -actual_l_max:, :]
         V = K 
         
-        # --- 改进点：注入滞后时间信息 ---
-        # 截取对应的 Positional Encoding 并加上去
-        pe = self.lag_pe[:, :, -actual_l_max:, :] 
-        K = K + pe  
-        V = K # 让 V 也带上时间戳信息
+        # --- Inject lag/time information ---
+        # Slice the matching positional encoding and add it on
+        pe = self.lag_pe[:, :, -actual_l_max:, :]
+        K = K + pe
+        V = K # Carry timestamp information into V as well
         # --------------------------------
 
         A_attn = torch.einsum('b i d, b j l d -> b i j l', Q_proj, K) / math.sqrt(self.d_model)
         W = torch.softmax(A_attn, dim=-1)
 
-        # 缓存 Attention 用于你的 plot_learned_graph 画图
+        # Cache attention for use by plot_learned_graph
         self.last_attention = W.detach().mean(dim=(0, 3))
         
         Z = torch.einsum('b i j l, b j l d -> b i j d', W, V)
@@ -147,38 +147,38 @@ class GraphFactorTransformer(BaseModel):
         b, t_win, n, f = x.shape
         Z = self._encode(x) # [B, N, N, D]
         
-        # 1. 因子分支：系统性风险
-        node_features = torch.diagonal(Z, dim1=1, dim2=2).transpose(1, 2) 
-        B_t = self.factor_mlp(node_features) 
-        systemic_cov = torch.bmm(B_t, B_t.transpose(1, 2)) # 必定 PSD
-        
-        # 2. 精度矩阵分支：提取纯粹的非对角线交互
-        raw_P = self.precision_mlp(Z).squeeze(-1) 
-        P_t = (raw_P + raw_P.transpose(1, 2)) / 2 
-        # 强行挖空对角线，让 P_t 只负责 off-diagonal
+        # 1. Factor branch: systematic risk
+        node_features = torch.diagonal(Z, dim1=1, dim2=2).transpose(1, 2)
+        B_t = self.factor_mlp(node_features)
+        systemic_cov = torch.bmm(B_t, B_t.transpose(1, 2)) # Always PSD
+
+        # 2. Precision matrix branch: extract purely off-diagonal interactions
+        raw_P = self.precision_mlp(Z).squeeze(-1)
+        P_t = (raw_P + raw_P.transpose(1, 2)) / 2
+        # Zero out the diagonal so P_t only encodes off-diagonal terms
         P_t = P_t * (1 - self.diag_mask)
-        
-        # 3. 构造特质风险的精度矩阵 (Precision Matrix) -> 必须保证 PSD
-        # 计算每行非对角线元素的绝对值之和
+
+        # 3. Build the idiosyncratic precision matrix; must be guaranteed PSD.
+        # Sum of absolute off-diagonal elements per row.
         row_sum_abs = torch.sum(torch.abs(P_t), dim=-1) # [B, N]
-        
-        # 运用盖尔果圆定理构造严格对角占优矩阵
-        # 对角线元素 = 基础权重 + 绝对值之和 + 极小值安全垫
+
+        # Use the Gershgorin circle theorem to build a strictly diagonally dominant matrix.
+        # diagonal = base weight + row abs-sum + small safety epsilon
         D_t_vals = F.softplus(self.diag_weights) + row_sum_abs + 1e-4
         D_t = torch.diag_embed(D_t_vals)
-        
-        precision_matrix = P_t + D_t # 此时它 100% 正定且可逆
-        
-        # 求逆得到协方差矩阵 (因为 precision_matrix 是 PSD，其逆必定也是 PSD)
+
+        precision_matrix = P_t + D_t # Now strictly PD and invertible
+
+        # Invert to get the covariance (PSD precision => PSD covariance)
         spec_cov = torch.inverse(precision_matrix)
-        
-        # 暴露精度矩阵供外部算 L1 Loss (非常重要)
-        self.last_precision_off_diag = P_t 
-        
-        # 4. 合并协方差
+
+        # Expose the precision matrix so external code can compute the L1 loss (important)
+        self.last_precision_off_diag = P_t
+
+        # 4. Combine covariances
         final_sigma = systemic_cov + spec_cov # PSD + PSD = PSD
 
-        # 5. 归一化为相关性矩阵
+        # 5. Normalize to a correlation matrix
         diag_vals = torch.diagonal(final_sigma, dim1=1, dim2=2)
         d = torch.sqrt(torch.clamp(diag_vals, min=1e-8))
         d_outer = torch.bmm(d.unsqueeze(2), d.unsqueeze(1))

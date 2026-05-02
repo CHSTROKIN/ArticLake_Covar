@@ -348,7 +348,7 @@ class CorrelationPlotter:
 
     def plot_learned_graph_transformer(
         self,
-        attention_matrix: torch.Tensor, # 参数名改为 attention_matrix
+        attention_matrix: torch.Tensor,
         asset_names: List[str],
         title: str = "Learned Lead-Lag Attention Graph",
         save_path: Optional[Path] = None,
@@ -360,7 +360,7 @@ class CorrelationPlotter:
 
         fig, axes = plt.subplots(1, 2, figsize=(16, 7))
 
-        # 【修改点 1】：直接使用传入的概率矩阵，不需要 exp 转换了
+        # Use the passed-in probability matrix directly; no exp conversion needed
         weights = attention_matrix.detach().cpu().numpy()
 
         # --- Left Subplot: Heatmap of Weights ---
@@ -377,16 +377,16 @@ class CorrelationPlotter:
 
         # --- Right Subplot: Network Graph ---
         ax_graph = axes[1]
-        # Attention 通常是不对称的（A看B 不等于 B看A），所以用有向图 DiGraph
-        G = nx.DiGraph() 
+        # Attention is generally asymmetric (A->B != B->A), so use a directed graph
+        G = nx.DiGraph()
 
         n_assets = len(asset_names)
         for i in range(n_assets):
             G.add_node(i, label=asset_names[i])
 
-        # 【修改点 2】：阈值调整。因为 Softmax 会把权重分散，0.05 可能不够过滤噪声
-        # 可以根据资产数量动态算一个基础阈值 (比如平均权重的 1.5 倍)
-        threshold = (1.0 / n_assets) * 1.5 
+        # Threshold tuning: softmax spreads weights, so 0.05 may not filter noise enough.
+        # Compute a dynamic baseline threshold from the number of assets (e.g. 1.5x mean weight).
+        threshold = (1.0 / n_assets) * 1.5
         for i in range(n_assets):
             for j in range(n_assets):
                 if i != j and weights[i, j] > threshold:  
@@ -398,12 +398,12 @@ class CorrelationPlotter:
         # Edge widths based on weight
         edges = G.edges()
         if edges:
-            # 放大线宽让视觉更明显
-            edge_widths = [G[u][v]["weight"] * 10 for u, v in edges] 
+            # Scale line width up for better visibility
+            edge_widths = [G[u][v]["weight"] * 10 for u, v in edges]
             nx.draw_networkx_edges(
                 G, pos, ax=ax_graph, edgelist=edges, 
                 width=edge_widths, alpha=0.6, edge_color="gray", 
-                arrows=True, arrowsize=20, connectionstyle="arc3,rad=0.1" # 加点弧度防止双向边重叠
+                arrows=True, arrowsize=20, connectionstyle="arc3,rad=0.1" # Curve edges to avoid bidirectional overlap
             )
 
             edge_labels = {(u, v): f"{G[u][v]['weight']:.2f}" for u, v in edges}

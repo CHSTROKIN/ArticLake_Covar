@@ -273,21 +273,21 @@ class DCCGARCHBaseline:
 
         logger.info("Stage 1 (GARCH) complete.")
 
-        # ---------------- 替换原来的 Q_bar 计算逻辑 ----------------
-        
-        # 捕获并忽略 np.corrcoef 除以零的警告
+        # ---------------- Replacement Q_bar computation ----------------
+
+        # Suppress np.corrcoef divide-by-zero warnings
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", category=RuntimeWarning)
             self.Q_bar = np.corrcoef(all_std_res, rowvar=False)
-        
-        # 处理单资产边界情况
+
+        # Handle the single-asset edge case
         if self.Q_bar.ndim == 0:
             self.Q_bar = np.array([[1.0]])
-            
-        # 【关键修复】将除以零产生的 NaN 和 Inf 替换为 0.0 (表示无相关性)
+
+        # Critical fix: replace NaN/Inf produced by divide-by-zero with 0.0 (i.e. no correlation)
         self.Q_bar = np.nan_to_num(self.Q_bar, nan=0.0, posinf=0.0, neginf=0.0)
-        
-        # 强制对称与对角线为 1
+
+        # Enforce symmetry and unit diagonal
         self.Q_bar = (self.Q_bar + self.Q_bar.T) / 2.0
         np.fill_diagonal(self.Q_bar, 1.0)
         

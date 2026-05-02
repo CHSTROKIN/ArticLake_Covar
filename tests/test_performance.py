@@ -6,12 +6,12 @@ from artic_lake.data.processor import HayashiYoshidaEstimator
 
 def generate_async_hf_data(n_assets=30, n_ticks=3000, missing_rate=0.6):
     """
-    生成模拟的非同步高频价格数据。
+    Generate simulated asynchronous high-frequency price data.
 
     Args:
-        n_assets: 资产数量
-        n_ticks: 总时间刻度数量
-        missing_rate: 数据缺失率（模拟异步，数值越大表示不同时交易的情况越严重）
+        n_assets: Number of assets
+        n_ticks: Total number of time ticks
+        missing_rate: Data missing rate (simulates asynchrony; higher means more non-simultaneous trading)
     """
     print(f"Generating simulated data: {n_assets} assets, {n_ticks} ticks (Missing rate: {missing_rate*100}%)")
     np.random.seed(42)
