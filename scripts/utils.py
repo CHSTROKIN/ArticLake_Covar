@@ -29,41 +29,78 @@ def compute_portfolio_return(weights: np.ndarray, mean_returns: np.ndarray) -> f
     return float(weights.T @ mean_returns)
 
 
-def get_min_variance_weights(cov_matrix: np.ndarray) -> np.ndarray:
-    """Computes the weights for the Global Minimum Variance Portfolio.
+# def get_min_variance_weights(cov_matrix: np.ndarray) -> np.ndarray:
+#     """Computes the weights for the Global Minimum Variance Portfolio.
 
-    Uses the analytical solution w = Σ⁻¹1 / (1ᵀΣ⁻¹1) with pinv for
-    numerical stability. If the resulting weights are extreme (>5x
-    leverage on any asset), falls back to a ridge-regularised solution.
-    """
+#     Uses the analytical solution w = Σ⁻¹1 / (1ᵀΣ⁻¹1) with pinv for
+#     numerical stability. If the resulting weights are extreme (>5x
+#     leverage on any asset), falls back to a ridge-regularised solution.
+#     """
+#     n = cov_matrix.shape[0]
+#     if np.any(np.isnan(cov_matrix)) or np.any(np.isinf(cov_matrix)):
+#         return np.ones(n) / n
+
+#     def _solve(mat: np.ndarray) -> np.ndarray:
+#         inv = np.linalg.pinv(mat)
+#         ones = np.ones(n)
+#         w = inv @ ones
+#         w_sum = ones.T @ inv @ ones
+#         if w_sum == 0 or np.isnan(w_sum):
+#             return np.ones(n) / n
+#         return w / w_sum
+
+#     try:
+#         weights = _solve(cov_matrix)
+#     except np.linalg.LinAlgError:
+#         return np.ones(n) / n
+
+#     # Post-hoc guard: if weights are extreme, fall back to ridge
+#     if np.max(np.abs(weights)) > 5.0:
+#         ridge = (np.trace(cov_matrix) / n) * 1e-4
+#         try:
+#             weights = _solve(cov_matrix + np.eye(n) * max(ridge, 1e-12))
+#         except np.linalg.LinAlgError:
+#             return np.ones(n) / n
+
+#     return weights
+def get_min_variance_weights(cov_matrix: np.ndarray, vol_threshold=1e-5) -> np.ndarray:
     n = cov_matrix.shape[0]
-    if np.any(np.isnan(cov_matrix)) or np.any(np.isinf(cov_matrix)):
+    weights = np.zeros(n)
+    
+    # 提取对角线上的方差
+    variances = np.diag(cov_matrix)
+    
+    # 找到正常的资产（方差大于阈值的）
+    live_assets = variances > vol_threshold
+    
+    # 如果所有资产全死机了，直接返回等权重
+    if not np.any(live_assets):
         return np.ones(n) / n
-
+        
+    # 只提取正常资产的协方差矩阵子集
+    sub_cov = cov_matrix[np.ix_(live_assets, live_assets)]
+    
+    # 只对正常资产跑优化器
     def _solve(mat: np.ndarray) -> np.ndarray:
         inv = np.linalg.pinv(mat)
-        ones = np.ones(n)
+        ones = np.ones(mat.shape[0])
         w = inv @ ones
         w_sum = ones.T @ inv @ ones
         if w_sum == 0 or np.isnan(w_sum):
-            return np.ones(n) / n
+            return np.ones(mat.shape[0]) / mat.shape[0]
         return w / w_sum
 
-    try:
-        weights = _solve(cov_matrix)
-    except np.linalg.LinAlgError:
-        return np.ones(n) / n
-
-    # Post-hoc guard: if weights are extreme, fall back to ridge
-    if np.max(np.abs(weights)) > 5.0:
-        ridge = (np.trace(cov_matrix) / n) * 1e-4
-        try:
-            weights = _solve(cov_matrix + np.eye(n) * max(ridge, 1e-12))
-        except np.linalg.LinAlgError:
-            return np.ones(n) / n
-
+    sub_weights = _solve(sub_cov)
+    
+    # 后处理防极端杠杆...
+    if np.max(np.abs(sub_weights)) > 5.0:
+        ridge = (np.trace(sub_cov) / sub_cov.shape[0]) * 1e-4
+        sub_weights = _solve(sub_cov + np.eye(sub_cov.shape[0]) * max(ridge, 1e-12))
+        
+    # 把算出来的权重塞回原来的位置（死资产保留0权重）
+    weights[live_assets] = sub_weights
+    
     return weights
-
 
 def get_equal_weights(n: int) -> np.ndarray:
     """Computes equal weights wrapper."""

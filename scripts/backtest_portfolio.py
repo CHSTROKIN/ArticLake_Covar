@@ -29,7 +29,6 @@ from tqdm import tqdm
 from artic_lake.visualization.plotter import CorrelationPlotter
 from artic_lake.data.cache_manager import CacheManager
 
-
 from artic_lake.data import (
     ArrowDataFetcher,
     DataProcessor,
@@ -419,50 +418,78 @@ def main(args):
     logger.info("Fitting baselines on training data...")
 
     # Determine which baselines need continuous returns
+    _tr_cache_key = cache_manager.make_stream_key(
+        data=fetcher.data_path,
+        start=args.train_start,
+        end=args.train_end,
+        assets=",".join(sorted(available_assets)),
+        bar=args.bar_size,
+    )
+    _tr_cache_path = Path(cache_manager.cache_dir) / f"train_returns_{_tr_cache_key}.npz"
+
     needs_returns = any(
         isinstance(m, (DCCGARCHBaseline, HARDRDBaseline, VHARBaseline, HistoricalBasicBaseline))
         for m in models.values()
     )
     train_returns = None
-    if needs_returns:
-        logger.info("Extracting training returns for baseline fitting...")
-        train_price_chunks = []
-        for raw_chunk in fetcher.iter_raw_data(
-            start_date=args.train_start, end_date=args.train_end
-        ):
-            price_df, _ = processor._raw_to_bars_and_ticks(raw_chunk, available_assets)
-            if not price_df.empty:
-                clean_df = processor.clean_data(price_df, available_assets)
-                if isinstance(clean_df.columns, pd.MultiIndex):
-                    train_price_chunks.append(clean_df["mid_price"])
-                else:
-                    train_price_chunks.append(clean_df)
 
-        if train_price_chunks:
-            train_prices = pd.concat(train_price_chunks)
-            train_prices = train_prices[~train_prices.index.duplicated()].sort_index()
-            train_ret_df = processor.compute_log_returns(train_prices)
-            if isinstance(train_ret_df.columns, pd.MultiIndex):
-                train_ret_df = train_ret_df["mid_price"]
-            train_returns = train_ret_df.values
-            logger.info(f"Training returns shape: {train_returns.shape}")
-    if train_returns is None:
+    if needs_returns:
+        loaded_from_cache = False
+        if not args.no_cache_train_returns and _tr_cache_path.exists():
+            logger.info(f"Loading train_returns from cache: {_tr_cache_path}")
+            train_returns = np.load(_tr_cache_path)["train_returns"]
+            logger.info(f"Loaded train_returns from cache, shape: {train_returns.shape}")
+            loaded_from_cache = True
+
+        if not loaded_from_cache:
+            logger.info("Extracting training returns for baseline fitting...")
+            train_price_chunks = []
+            for raw_chunk in tqdm(fetcher.iter_raw_data(
+                start_date=args.train_start, end_date=args.train_end
+            )):
+                price_df, _ = processor._raw_to_bars_and_ticks(raw_chunk, available_assets)
+                if not price_df.empty:
+                    clean_df = processor.clean_data(price_df, available_assets)
+                    if isinstance(clean_df.columns, pd.MultiIndex):
+                        train_price_chunks.append(clean_df["mid_price"])
+                    else:
+                        train_price_chunks.append(clean_df)
+
+            if train_price_chunks:
+                train_prices = pd.concat(train_price_chunks)
+                train_prices = train_prices[~train_prices.index.duplicated()].sort_index()
+                train_ret_df = processor.compute_log_returns(train_prices)
+                if isinstance(train_ret_df.columns, pd.MultiIndex):
+                    train_ret_df = train_ret_df["mid_price"]
+                train_returns = train_ret_df.values
+                logger.info(f"Training returns shape: {train_returns.shape}")
+
+                _tr_cache_path.parent.mkdir(parents=True, exist_ok=True)
+                np.savez(_tr_cache_path, train_returns=train_returns)
+                logger.info(f"train_returns saved to cache: {_tr_cache_path}")
+
+    if train_returns is None and needs_returns:
         raise Exception("Train return is empty")
     for model_name, model in models.items():
         if isinstance(model, DCCGARCHBaseline) and train_returns is not None:
             model.fit(train_returns)
+            logger.info("DCC-GARCH fitted")
         elif isinstance(model, HARDRDBaseline) and train_returns is not None:
             model.fit(train_returns)
+            logger.info("HARDRD fitted")
         elif isinstance(model, VHARBaseline) and train_returns is not None:
             model.fit(train_returns)
+            logger.info("VHAR fitted")
         elif isinstance(model, HistoricalAverageBaseline):
             model.fit(train_loader)
+            logger.info("HISTORICAL AVERAGE fitted")
         elif isinstance(model, HistoricalBasicBaseline):
             if train_returns is not None:
                 model.fit(train_returns)
+                logger.info("HISTORICAL BASIC  fitted")
         elif isinstance(model, AverageOracleBaseline):
             model.fit_oracle(test_loader)
-
+            logger.info("AVERAGE ORACLE fitted")
     logger.info("Baseline fitting complete.")
 
     sample_idx = 0
@@ -560,19 +587,21 @@ def main(args):
             actual_return[outright_mask] = (p_end[outright_mask] - p_start[outright_mask]) / p_start[outright_mask]
             actual_return[spread_mask] = (p_end[spread_mask] - p_start[spread_mask]) / (np.abs(p_start[spread_mask]) + 1e-8)
 
-            # Real-price volatility for covariance (USD/tonne)
-            price_vol = np.zeros(n_assets)
-            price_vol[outright_mask] = target_vol[outright_mask] * p_start[outright_mask]
-            price_vol[spread_mask] = target_vol[spread_mask] * np.abs(p_start[spread_mask])
-            price_vol = np.clip(price_vol, a_min=1e-8, a_max=None)
-
-            D_real = np.diag(price_vol)
-            true_cov_real = D_real @ true_corr_mat @ D_real  # (USD/tonne)^2
+            # Return-space covariance (dimensionless, consistent with actual_return).
+            # target_vol is the HY-realized log-return / semi-elasticity vol over the
+            # target period, so D_ret @ corr @ D_ret has units (fraction return)^2 —
+            # the same units as actual_return, making variance and return comparable.
+            # Using price-space vol (target_vol * p_start) instead would bias the
+            # min-var optimizer toward low-priced spread contracts (large return vol,
+            # small price vol) and produce variance metrics in incompatible units.
+            target_vol = np.clip(target_vol, a_min=1e-8, a_max=None)
+            D_ret = np.diag(target_vol)
+            true_cov_ret = D_ret @ true_corr_mat @ D_ret
 
             # Initialize results dictionary for this sample
-            vars_res = {"ground_truth": compute_portfolio_variance(get_min_variance_weights(true_cov_real), true_cov_real)}
-            rets_res = {"ground_truth": compute_portfolio_return(get_min_variance_weights(true_cov_real), actual_return)}
-            weights_res = {"ground_truth": get_min_variance_weights(true_cov_real)}
+            vars_res = {"ground_truth": compute_portfolio_variance(get_min_variance_weights(true_cov_ret), true_cov_ret)}
+            rets_res = {"ground_truth": compute_portfolio_return(get_min_variance_weights(true_cov_ret), actual_return)}
+            weights_res = {"ground_truth": get_min_variance_weights(true_cov_ret)}
 
             # Run inference for all active models
             for model_name, model in models.items():
@@ -586,7 +615,7 @@ def main(args):
                         else:
                             pred_corr = pred_output[0]
 
-                    pred_cov_real = D_real @ pred_corr @ D_real
+                    pred_cov_ret = D_ret @ pred_corr @ D_ret
 
                     # Compute errors (correlation-level, unchanged)
                     metrics[model_name]["frob_err"].append(get_frob_err(pred_corr, true_corr_mat))
@@ -594,12 +623,12 @@ def main(args):
 
                     # Save predictions for any model requested via --heatmap_models
                     if model_name in heatmap_model_set:
-                        metrics[model_name]["predicted_covs"].append(pred_cov_real)
+                        metrics[model_name]["predicted_covs"].append(pred_cov_ret)
                         metrics[model_name]["predicted_corrs"].append(pred_corr)
 
-                    # Portfolio optimization with real-price covariance
-                    w_model = get_min_variance_weights(pred_cov_real)
-                    vars_res[model_name] = compute_portfolio_variance(w_model, true_cov_real)
+                    # Portfolio optimization with return-space covariance
+                    w_model = get_min_variance_weights(pred_cov_ret)
+                    vars_res[model_name] = compute_portfolio_variance(w_model, true_cov_ret)
                     rets_res[model_name] = compute_portfolio_return(w_model, actual_return)
                     weights_res[model_name] = w_model
                 except Exception as e:
@@ -608,7 +637,7 @@ def main(args):
 
             # Equal weight strategy
             w_eq = get_equal_weights(n_assets)
-            vars_res["equal_weight"] = compute_portfolio_variance(w_eq, true_cov_real)
+            vars_res["equal_weight"] = compute_portfolio_variance(w_eq, true_cov_ret)
             rets_res["equal_weight"] = compute_portfolio_return(w_eq, actual_return)
             weights_res["equal_weight"] = w_eq
 
@@ -982,9 +1011,15 @@ if __name__ == "__main__":
 
     # Plot control arguments
     parser.add_argument(
+        "--no_cache_train_returns",
+        action="store_true",
+        default=False,
+        help="Force recompute training returns even if a cache file exists.",
+    )
+    parser.add_argument(
         "--plot_bar_charts",
         action="store_true",
-        default=True,
+        default=False,
         help="Generate K-minute bar charts for assets",
     )
     parser.add_argument(
@@ -1016,7 +1051,7 @@ if __name__ == "__main__":
         "--heatmap_models",
         type=str,
         nargs="*",
-        default=["DCC-GARCH", "LS", "HistAvgHY", "HistAvgBasic", "GraphFactorTransformer", "VHAR"],
+        default=["GraphTransformer"],
         metavar="MODEL",
         help=(
             "Models to generate paired heatmaps and GIF for (space-separated). "
@@ -1035,7 +1070,7 @@ if __name__ == "__main__":
     parser.add_argument(
         "--active_window_k",
         type=int,
-        default=25,
+        default=20,
         help="Number of steps before and after most active window to show",
     )
     parser.add_argument(
