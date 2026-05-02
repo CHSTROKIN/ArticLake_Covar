@@ -11,7 +11,7 @@ import logging
 from numba import njit, prange
 from typing import Tuple, Optional, List, Iterator, Dict, Any
 
-from artic_lake.data.constants import SYMBOL_MAP
+from artic_lake.data.constants import SYMBOL_MAP, FEATURE_RETURN_SCALE, FEATURE_SIZE_SCALE
 
 logger = logging.getLogger(__name__)
 
@@ -482,12 +482,11 @@ class DataProcessor:
             start_x = t - self.window_size
             if is_multi:
                 x_window = np.zeros((self.window_size, len(asset_cols), 3), dtype=np.float32)
-                # 纯粹的连续内存拷贝，纳秒级！
-                x_window[:, :, 0] = arr_mid[start_x:t]
-                x_window[:, :, 1] = arr_bid[start_x:t]
-                x_window[:, :, 2] = arr_off[start_x:t]
+                x_window[:, :, 0] = arr_mid[start_x:t] * FEATURE_RETURN_SCALE
+                x_window[:, :, 1] = arr_bid[start_x:t] / FEATURE_SIZE_SCALE
+                x_window[:, :, 2] = arr_off[start_x:t] / FEATURE_SIZE_SCALE
             else:
-                x_window = arr_single[start_x:t]
+                x_window = arr_single[start_x:t] * FEATURE_RETURN_SCALE
 
             # --- 构建 Y 窗口 ---
             target_start_time_int = bar_times_int[t]

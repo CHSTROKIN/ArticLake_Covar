@@ -21,7 +21,7 @@ from utils import (
     diagnose_prediction_dynamics,
     generate_paired_heatmaps,
     generate_gif_from_images,
-    generate_k_min_bar_charts,
+    generate_price_line_charts,
     analyze_matrix_activity,
 )
 from tqdm import tqdm
@@ -64,7 +64,6 @@ from artic_lake.config.constants import (
     DEFAULT_BATCH_SIZE_BACKTEST,
     DEFAULT_SEED,
     DEFAULT_N_SPLITS,
-    DEFAULT_K_MINUTES,
     DEFAULT_TARGET_HORIZON,
     DEFAULT_USE_GRAPH_TRANSFORMER,
     DEFAULT_USE_GRAPH_FACTOR_TRANSFORMER,
@@ -355,6 +354,8 @@ def main(args):
     device = "cuda" if torch.cuda.is_available() else "cpu"
     logger.info(f"Using device: {device}")
 
+    heatmap_model_set = set(args.heatmap_models) if args.heatmap_models else set()
+
     fetcher = ArrowDataFetcher(
         data_path=args.arrow_path, max_tenors=args.n_tenors  # bar_size removed
     )
@@ -364,10 +365,10 @@ def main(args):
         stride=args.stride, 
         target_horizon=args.target_size
     )
-    cache_manager = CacheManager(cache_enabled=False) # Instantiate CacheManager
+    cache_manager = CacheManager(cache_enabled=True) # Instantiate CacheManager
     
 
-    discovered_assets = fetcher.peek_available_assets()
+    discovered_assets = fetcher.peek_available_assets(force_refresh=False)
     available_assets = [col for col in args.assets if col in discovered_assets]
     if not available_assets:
         for asset in args.assets:
@@ -414,7 +415,7 @@ def main(args):
 
     # Determine which baselines need continuous returns
     needs_returns = any(
-        isinstance(m, (DCCGARCHBaseline, HARDRDBaseline, VHARBaseline))
+        isinstance(m, (DCCGARCHBaseline, HARDRDBaseline, VHARBaseline, HistoricalAverageBaseline))
         for m in models.values()
     )
     train_returns = None
@@ -449,14 +450,17 @@ def main(args):
         elif isinstance(model, VHARBaseline) and train_returns is not None:
             model.fit(train_returns)
         elif isinstance(model, HistoricalAverageBaseline):
-            model.fit_historical(train_loader)
+            if train_returns is not None:
+                model.fit_from_returns(train_returns)
+            else:
+                model.fit_historical(train_loader)
         elif isinstance(model, AverageOracleBaseline):
             model.fit_oracle(test_loader)
 
     logger.info("Baseline fitting complete.")
 
     sample_idx = 0
-    ground_truth_corrs_list = []  # For paired heatmaps (GraphTransformer only)
+    ground_truth_corrs_list = []  # For paired heatmaps
     logger.info("Starting backtest loop over test_loader...")
 
     # Initialize metrics for all models
@@ -481,29 +485,24 @@ def main(args):
         return np.sqrt(np.mean((pred_c[mask] - true_c[mask]) ** 2))
 
     sample_idx = 0
-    for batch_x, batch_y, batch_v in tqdm(test_loader):
+    for batch_x, batch_y, batch_v, batch_ps, batch_pe in tqdm(test_loader):
         # batch_x: (B, window, n_assets) or (B, window, n_assets, n_features)
         # batch_y: (B, n_assets, n_assets) - HY correlation from target period
-        # batch_v: (B, n_assets) - volatility from target period
+        # batch_v: (B, n_assets) - log-return / semi-elasticity vol from target period
+        # batch_ps: (B, n_assets) - mid-price at target period start
+        # batch_pe: (B, n_assets) - mid-price at target period end
 
         for i in range(batch_x.shape[0]):
             x_i = batch_x[i].unsqueeze(0).to(device)   # (1, window, ...)
             y_i = batch_y[i]                             # (n_assets, n_assets)
             v_i = batch_v[i]                             # (n_assets,)
 
-            if x_i.dim() == 4:
-                price_returns_i = x_i[0, :, :, 0]       # (window, n_assets)
-            else:
-                price_returns_i = x_i[0]                 # (window, n_assets)
-
-            price_returns_np = price_returns_i.cpu().numpy()  # (window, n_assets)
-
-            # Use target period's volatility instead of historical volatility
+            # Target period's HY volatility (log-return / semi-elasticity units)
             target_vol = v_i.cpu().numpy()
             target_vol = np.clip(target_vol, a_min=1e-8, a_max=None)
 
             true_corr_mat = y_i.cpu().numpy()
-            if args.plot_paired_heatmaps:
+            if heatmap_model_set:
                 ground_truth_corrs_list.append(true_corr_mat)
 
             # Prepare input for baselines (handle both 3D and 4D inputs)
@@ -527,45 +526,75 @@ def main(args):
                 except Exception as e:
                     logger.error(f"Failed to visualize learned graph: {e}")
 
-            # Use target period's volatility to construct true covariance
-            D = np.diag(target_vol)
-            true_cov = D @ true_corr_mat @ D
-            # For portfolio returns, still use historical window's mean return as proxy
-            true_mean_ret = price_returns_np.mean(axis=0)  # (n_assets,)
+            # ---- Real-price P&L computation ----
+            # Raw LME prices are stored as nano-USD/tonne (integer * 1e-9).
+            # Divide by 1e9 to convert to USD/tonne.
+            PRICE_SCALE = 1e9
+            p_start = batch_ps[i].cpu().numpy() / PRICE_SCALE
+            p_end = batch_pe[i].cpu().numpy() / PRICE_SCALE
+
+            # For illiquid contracts with no price data:
+            # - if p_start is NaN, force p_end = p_start fallback too → return = 0
+            # - if only p_end is NaN, set p_end = p_start → return = 0
+            # This prevents a NaN start price paired with a real end price
+            # from generating a spurious return of (real_price / 1.0 - 1) ≈ 1e4.
+            nan_start_mask = np.isnan(p_start)
+            if nan_start_mask.any():
+                logger.warning(f"Sample {sample_idx}: NaN p_start for {[available_assets[j] for j in np.where(nan_start_mask)[0]]}, zeroing return.")
+            p_start = np.where(nan_start_mask, 1.0, p_start)
+            p_end = np.where(nan_start_mask, p_start, p_end)   # force return=0 for NaN-start assets
+            p_end = np.where(np.isnan(p_end), p_start, p_end)  # also handle NaN-only p_end
+
+            # Distinguish spread vs outright contracts
+            spread_mask = np.array(['-' in name for name in available_assets])
+            outright_mask = ~spread_mask
+
+            # Actual target-period returns (dimensionless, consistent with training convention)
+            actual_return = np.zeros(n_assets)
+            actual_return[outright_mask] = (p_end[outright_mask] - p_start[outright_mask]) / p_start[outright_mask]
+            actual_return[spread_mask] = (p_end[spread_mask] - p_start[spread_mask]) / (np.abs(p_start[spread_mask]) + 1e-8)
+
+            # Real-price volatility for covariance (USD/tonne)
+            price_vol = np.zeros(n_assets)
+            price_vol[outright_mask] = target_vol[outright_mask] * p_start[outright_mask]
+            price_vol[spread_mask] = target_vol[spread_mask] * np.abs(p_start[spread_mask])
+            price_vol = np.clip(price_vol, a_min=1e-8, a_max=None)
+
+            D_real = np.diag(price_vol)
+            true_cov_real = D_real @ true_corr_mat @ D_real  # (USD/tonne)^2
 
             # Initialize results dictionary for this sample
-            vars_res = {"ground_truth": compute_portfolio_variance(get_min_variance_weights(true_cov), true_cov)}
-            rets_res = {"ground_truth": compute_portfolio_return(get_min_variance_weights(true_cov), true_mean_ret)}
-            weights_res = {"ground_truth": get_min_variance_weights(true_cov)}
+            vars_res = {"ground_truth": compute_portfolio_variance(get_min_variance_weights(true_cov_real), true_cov_real)}
+            rets_res = {"ground_truth": compute_portfolio_return(get_min_variance_weights(true_cov_real), actual_return)}
+            weights_res = {"ground_truth": get_min_variance_weights(true_cov_real)}
 
             # Run inference for all active models
             for model_name, model in models.items():
                 try:
-                    # All models should have predict() method returning (batch, n_assets, n_assets), hard code for torch 4d, other 3d
+                    # All models should have predict() method returning (batch, n_assets, n_assets)
                     input_x = x_i if isinstance(model, torch.nn.Module) else x_for_baselines
                     with torch.no_grad():
                         pred_output = model.predict(input_x)
-                        # Handle both torch.Tensor and numpy array returns
                         if isinstance(pred_output, torch.Tensor):
                             pred_corr = pred_output.cpu().numpy()[0]
                         else:
                             pred_corr = pred_output[0]
 
-                    pred_cov = D @ pred_corr @ D
+                    pred_cov_real = D_real @ pred_corr @ D_real
 
-                    # Compute errors
+                    # Compute errors (correlation-level, unchanged)
                     metrics[model_name]["frob_err"].append(get_frob_err(pred_corr, true_corr_mat))
                     metrics[model_name]["rmse_err"].append(get_rmse_err(pred_corr, true_corr_mat))
 
-                    # Save for heatmaps (graph-based neural models)
-                    if args.plot_paired_heatmaps and model_name in ("GraphTransformer", "GraphFactorTransformer"):
-                        metrics[model_name]["predicted_covs"].append(pred_cov)
+                    # Save predictions for any model requested via --heatmap_models
+                    if model_name in heatmap_model_set:
+                        metrics[model_name]["predicted_covs"].append(pred_cov_real)
                         metrics[model_name]["predicted_corrs"].append(pred_corr)
 
-                    # Portfolio optimization
-                    w_model = get_min_variance_weights(pred_cov)
-                    vars_res[model_name] = compute_portfolio_variance(w_model, true_cov)
-                    rets_res[model_name] = compute_portfolio_return(w_model, true_mean_ret)
+                    # Portfolio optimization with real-price covariance
+                    w_model = get_min_variance_weights(pred_cov_real)
+                    vars_res[model_name] = compute_portfolio_variance(w_model, true_cov_real)
+                    rets_res[model_name] = compute_portfolio_return(w_model, actual_return)
                     weights_res[model_name] = w_model
                 except Exception as e:
                     logger.error(f"Error running inference for {model_name} on sample {sample_idx}: {e}")
@@ -573,8 +602,8 @@ def main(args):
 
             # Equal weight strategy
             w_eq = get_equal_weights(n_assets)
-            vars_res["equal_weight"] = compute_portfolio_variance(w_eq, true_cov)
-            rets_res["equal_weight"] = compute_portfolio_return(w_eq, true_mean_ret)
+            vars_res["equal_weight"] = compute_portfolio_variance(w_eq, true_cov_real)
+            rets_res["equal_weight"] = compute_portfolio_return(w_eq, actual_return)
             weights_res["equal_weight"] = w_eq
 
             # Update metrics for all strategies
@@ -605,15 +634,15 @@ def main(args):
         if strategy not in metrics:
             continue
 
-        mean_var = np.mean(metrics[strategy]["vars"])
-        mean_ret = np.mean(metrics[strategy]["rets"])
+        mean_var = np.nanmean(metrics[strategy]["vars"])
+        mean_ret = np.nanmean(metrics[strategy]["rets"])
 
         frob_str = (
-            f"{np.mean(metrics[strategy]['frob_err']):.6f}"
+            f"{np.nanmean(metrics[strategy]['frob_err']):.6f}"
             if "frob_err" in metrics[strategy] and metrics[strategy]["frob_err"] else "N/A"
         )
         rmse_str = (
-            f"{np.mean(metrics[strategy]['rmse_err']):.6f}"
+            f"{np.nanmean(metrics[strategy]['rmse_err']):.6f}"
             if "rmse_err" in metrics[strategy] and metrics[strategy]["rmse_err"] else "N/A"
         )
 
@@ -640,40 +669,44 @@ def main(args):
     plot_portfolio_weights(metrics, active_model_keys, out_dir, args, n_test_samples, available_assets, n_assets)
     plot_extra_analytics(metrics, active_model_keys, out_dir, args, n_test_samples)
 
-    _heatmap_key = next(
-        (k for k in ("GraphTransformer", "GraphFactorTransformer")
-         if k in metrics and metrics[k].get("predicted_corrs")),
-        None,
-    )
-    if args.plot_paired_heatmaps and n_test_samples > 0 and _heatmap_key is not None:
-        paired_heatmap_dir = out_dir / "paired_heatmaps"
+    for heatmap_key in heatmap_model_set:
+        predicted_corrs = metrics.get(heatmap_key, {}).get("predicted_corrs", [])
+        if not predicted_corrs:
+            logger.warning(
+                f"[{heatmap_key}] No predicted_corrs collected — skipping heatmap generation. "
+                "Ensure the model is active (--use_* flag) and the name matches exactly."
+            )
+            continue
 
-        predicted_corrs = metrics[_heatmap_key]["predicted_corrs"]
         hy_matrices = ground_truth_corrs_list
+        if len(hy_matrices) != len(predicted_corrs):
+            logger.error(
+                f"[{heatmap_key}] Length mismatch: ground_truth={len(hy_matrices)}, "
+                f"predictions={len(predicted_corrs)}"
+            )
+            continue
+
+        safe_name = heatmap_key.replace(" ", "_")
+        paired_heatmap_dir = out_dir / f"paired_heatmaps_{safe_name}"
 
         fake_timestamps = [f"Step_{i}" for i in range(len(predicted_corrs))]
-
         diagnose_prediction_dynamics(predicted_corrs)
 
-        if len(hy_matrices) == len(predicted_corrs):
-            logger.info(f"Generating Paired Heatmaps for {_heatmap_key} from DataLoader ground truth...")
-            image_paths = generate_paired_heatmaps(
-                hy_matrices=hy_matrices,
-                cov_matrices=predicted_corrs,
-                timestamps=fake_timestamps,
-                asset_names=available_assets,
-                output_dir=str(paired_heatmap_dir),
-                args=args
-            )
-            if image_paths:
-                gif_path = paired_heatmap_dir / "heatmap_animation.gif"
-                generate_gif_from_images(image_paths, str(gif_path), fps=args.gif_fps)
-        else:
-            logger.error(f"Length mismatch: HY matrices ({len(hy_matrices)}) vs Predictions ({len(predicted_corrs)})")
-    elif args.plot_paired_heatmaps:
-        logger.info("Paired heatmaps skipped (GraphTransformer not active or no predictions collected).")
+        logger.info(f"[{heatmap_key}] Generating paired heatmaps → {paired_heatmap_dir}")
+        image_paths = generate_paired_heatmaps(
+            hy_matrices=hy_matrices,
+            cov_matrices=predicted_corrs,
+            timestamps=fake_timestamps,
+            asset_names=available_assets,
+            output_dir=str(paired_heatmap_dir),
+            args=args,
+        )
+        if image_paths:
+            gif_path = paired_heatmap_dir / "heatmap_animation.gif"
+            generate_gif_from_images(image_paths, str(gif_path), fps=args.gif_fps)
+            logger.info(f"[{heatmap_key}] GIF saved to {gif_path}")
     if args.plot_bar_charts:
-        logger.info(f"Fetching raw price data to generate {args.k_minutes}m Bar Charts for Test Set...")
+        logger.info("Fetching raw price data to generate mid-price line charts for test set...")
         try:
             test_price_chunks = []
             for raw_chunk in fetcher.iter_raw_data(
@@ -694,10 +727,9 @@ def main(args):
                 full_test_prices = pd.concat(test_price_chunks)
                 full_test_prices = full_test_prices[~full_test_prices.index.duplicated()].sort_index()
                 logger.info(f"Full test prices shape: {full_test_prices.shape}, columns: {list(full_test_prices.columns)}")
-                generate_k_min_bar_charts(
-                    df=full_test_prices, 
+                generate_price_line_charts(
+                    df=full_test_prices,
                     targets=list(full_test_prices.columns),
-                    k_min=args.k_minutes, 
                     output_dir=str(out_dir / "asset_picture")
                 )
             else:
@@ -757,7 +789,6 @@ if __name__ == "__main__":
         default=-1,
         help="Which fold to use as validation (-1 = last / most recent)",
     )
-    parser.add_argument("--k_minutes", type=int, default=DEFAULT_K_MINUTES)
     parser.add_argument(
         "--heatmap_stride_minutes",
         type=int,
@@ -970,10 +1001,17 @@ if __name__ == "__main__":
     )
 
     parser.add_argument(
-        "--plot_paired_heatmaps",
-        action="store_true",
-        default=True,
-        help="Generate paired heatmaps (HY correlation vs predicted covariance)",
+        "--heatmap_models",
+        type=str,
+        nargs="*",
+        default=["DCC-GARCH", "LS", "HistAvg", "GraphFactorTransformer","VHAR"],
+        metavar="MODEL",
+        help=(
+            "Models to generate paired heatmaps and GIF for (space-separated). "
+            "Each model saves to data_metals/paired_heatmaps_{model_name}/. "
+            "Valid names match the active --use_* model keys, e.g.: "
+            "GraphFactorTransformer GraphTransformer DCC-GARCH LS EWMA HistAvg OracleAvg HAR-DRD VHAR MLE"
+        ),
     )
     parser.add_argument(
         "--heatmap_mode",

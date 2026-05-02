@@ -37,7 +37,14 @@ class AverageOracleBaseline:
             self.oracle_R = (self.oracle_R + self.oracle_R.T) / 2.0
             np.fill_diagonal(self.oracle_R, 1.0)
             self.oracle_R = np.clip(self.oracle_R, -0.9999, 0.9999)
-            
+            logger.info(f"Fitted on {count} samples; mean off-diagonal magnitude: {np.abs(self.oracle_R - np.eye(self.oracle_R.shape[0])).mean():.4f}")
+        else:
+            logger.warning(
+                "fit_oracle: dataloader yielded 0 batches — oracle_R not fitted. "
+                "predict() will fall back to identity matrix. "
+                "Check that the dataloader date range has sufficient data."
+            )
+
         return self
 
     def fit(self, returns: np.ndarray) -> "AverageOracleBaseline":
@@ -63,12 +70,34 @@ class AverageOracleBaseline:
 # ==========================================
 class HistoricalAverageBaseline(AverageOracleBaseline):
     """Unconditional Mean of the Training Set.
-    
-    Like the Oracle, but perfectly legal. It computes the average target matrix 
-    from the TRAIN set, and uses it as a constant prediction for the test set.
+
+    Like the Oracle, but perfectly legal. It computes the unconditional sample
+    correlation matrix from training log-returns, and uses it as a constant
+    prediction for the test set.
     """
+    def fit_from_returns(self, returns: np.ndarray) -> "HistoricalAverageBaseline":
+        """Fit from a (T, n_assets) log-return matrix extracted over the training period."""
+        logger.info(f"Computing Historical Average from training returns, shape={returns.shape}...")
+        # Drop all-zero columns (illiquid assets that had no data)
+        active = np.where(returns.std(axis=0) > 0)[0]
+        n = returns.shape[1]
+        corr = np.eye(n)
+        if len(active) >= 2:
+            sub = returns[:, active]
+            cov = np.cov(sub.T)
+            std = np.sqrt(np.diag(cov))
+            std = np.where(std == 0, 1.0, std)
+            sub_corr = cov / np.outer(std, std)
+            np.fill_diagonal(sub_corr, 1.0)
+            sub_corr = np.clip(sub_corr, -0.9999, 0.9999)
+            for ii, i in enumerate(active):
+                for jj, j in enumerate(active):
+                    corr[i, j] = sub_corr[ii, jj]
+        self.oracle_R = corr
+        logger.info(f"HistAvg fitted; mean off-diagonal magnitude: {np.abs(corr - np.eye(n)).mean():.4f}")
+        return self
+
     def fit_historical(self, train_dataloader) -> "HistoricalAverageBaseline":
-        """Fit on the train dataloader targets."""
+        """Fit on the train dataloader targets (fallback if returns are unavailable)."""
         logger.info("Computing Historical Average from train dataloader...")
-        # Reuses the oracle fit logic but applied to training data
         return super().fit_oracle(train_dataloader)

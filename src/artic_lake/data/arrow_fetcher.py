@@ -5,6 +5,7 @@ import glob
 import hashlib
 import logging
 import pandas as pd
+import pyarrow as pa
 import pyarrow.dataset as ds
 import pyarrow.compute as pc
 from pathlib import Path
@@ -139,12 +140,13 @@ class ArrowDataFetcher:
         logger.info(f"There are {len(self._file_index)} arrow file, {len(matched_files)} match the range between {range_start}, {range_end}")
         return matched_files
         
-    def peek_available_assets(self, force_refresh: bool = False) -> list:
-        # Include the sum of file mtimes in the cache key so that the cache
-        # invalidates automatically when the underlying arrow files change.
-        logger.info("Peaking the avaialble datas")
+    def peek_available_assets(self, force_refresh: bool = False, min_total_size: float = 1.0) -> list:
+        # Include the sum of file mtimes AND min_total_size in the cache key.
+        # This ensures the cache invalidates if you change your liquidity threshold.
+        logger.info(f"Peeking available data and filtering for liquidity (min_size={min_total_size})...")
         file_paths = [fp for fp in glob.glob(self.data_path) if Path(fp).suffix == '.arrow']
         file_paths.sort()
+        
         mtime_signature = 0.0
         for fp in file_paths:
             try:
@@ -152,14 +154,13 @@ class ArrowDataFetcher:
             except OSError:
                 pass
         
-        cache_key = f"{self.data_path}_{self.max_tenors}_{mtime_signature:.0f}_v2".encode('utf-8')
+        cache_key = f"{self.data_path}_{self.max_tenors}_{mtime_signature:.0f}_liq{min_total_size}_v3".encode('utf-8')
         cache_hash = hashlib.md5(cache_key).hexdigest()
 
         base_dir = Path('.cache')
-
         base_dir.mkdir(parents=True, exist_ok=True)
         cache_file = base_dir / f"arrow_assets_cache_{cache_hash}.json"
-
+        print(f'cache file is:{cache_file}, does it exist:{cache_file.exists()}')
         if not force_refresh and cache_file.exists():
             logger.info("Using the cache file to read the discovered assets")
             with open(cache_file, 'r') as f:
@@ -169,19 +170,37 @@ class ArrowDataFetcher:
         if not file_paths: 
             logger.warning("No arrow files found.")
             return []
-        logger.info(f"There are {len(file_paths)} arrow files, building the file index.")
+            
+        logger.info(f"Scanning {len(file_paths)} arrow files to build liquidity-weighted index, reading from scratch.")
         dataset = ds.dataset(file_paths, format="ipc")
-        scanner = dataset.scanner(columns=["symbol", "contract"])
+        
+        # 1. Filter bid/ask presence in PyArrow; size check is deferred to pandas
+        # because bestBidSize/bestOfferSize are stored as int24 and their sum overflows
+        # the type during PyArrow expression evaluation.
+        liquidity_filter = (
+            (pc.field("bestBid") > 0) &
+            (pc.field("bestOffer") > 0)
+        )
+
+        scanner = dataset.scanner(
+            columns=["symbol", "contract", "bestBidSize", "bestOfferSize"],
+            filter=liquidity_filter
+        )
+
         global_counts = {}
         for batch in scanner.to_batches():
-            for (sym, cont), count in batch.to_pandas().groupby(["symbol", "contract"]).size().items():
+            df = batch.to_pandas()
+            df = df[(df["bestBidSize"].astype("int64") + df["bestOfferSize"].astype("int64")) >= min_total_size]
+            for (sym, cont), count in df.groupby(["symbol", "contract"]).size().items():
                 if sym not in SYMBOL_MAP: continue
                 if sym not in global_counts: global_counts[sym] = {}
+                # This count is now "number of highly liquid ticks", not just raw rows
                 global_counts[sym][cont] = global_counts[sym].get(cont, 0) + count
 
         all_assets = []
         for sym, contracts in global_counts.items():
             mapped_name = SYMBOL_MAP[sym]
+            # 3. Select top contracts based on liquid tick counts
             top_contracts = [c[0] for c in sorted(contracts.items(), key=lambda x: x[1], reverse=True)[: self.max_tenors]]
             top_contracts.sort()
             for cont in top_contracts:
@@ -190,6 +209,8 @@ class ArrowDataFetcher:
         all_assets.sort()
         self._discovered_assets = all_assets
         with open(cache_file, 'w') as f: json.dump({"assets": all_assets}, f)
+        logging.info(f'Saving cache to {cache_file}')
+        logger.info(f"Discovered {len(all_assets)} liquid assets.")
         return all_assets
 
     def iter_raw_data(self, start_date: str = None, end_date: str = None, use_file_index: bool = True) -> Iterator[pd.DataFrame]:

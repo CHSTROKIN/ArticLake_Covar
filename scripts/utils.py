@@ -70,76 +70,28 @@ def get_equal_weights(n: int) -> np.ndarray:
     return np.ones(n) / n
 
 
-def generate_k_min_bar_charts(df, targets, k_min=5, output_dir="data_metals/asset_picture"):
-    """Generate K-minute OHLC bar charts for each asset from resampled price data."""
+def generate_price_line_charts(df, targets, output_dir="data_metals/asset_picture"):
+    """Generate mid-price line charts for each asset."""
     import matplotlib.pyplot as plt
-    logger.info(f"Generating {k_min} minute Bar Charts...")
+    logger.info("Generating mid-price line charts...")
     os.makedirs(output_dir, exist_ok=True)
 
     for target in targets:
         if target not in df.columns:
-            logger.warning(f"generate_k_min_bar_charts: target '{target}' NOT found in df.columns, skipping.")
+            logger.warning(f"generate_price_line_charts: target '{target}' NOT found in df.columns, skipping.")
             continue
 
         mid_price = df[target].dropna()
         if mid_price.empty:
-            logger.warning(f"generate_k_min_bar_charts: no data for '{target}' after dropna, skipping.")
+            logger.warning(f"generate_price_line_charts: no data for '{target}' after dropna, skipping.")
             continue
 
-        # Resample to K-minute OHLC
-        ohlc = mid_price.resample(f'{k_min}min').ohlc().dropna()
-        if ohlc.empty:
-            logger.warning(f"generate_k_min_bar_charts: no OHLC data for '{target}' after resample, skipping.")
-            continue
-
-        logger.info(
-            f"  {target}: {len(ohlc)} OHLC bars, "
-            f"price range [{ohlc['low'].min():.4g}, {ohlc['high'].max():.4g}]"
-        )
-
-        # --- Bug fix 1: convert DatetimeIndex -> matplotlib float dates ---
-        # Passing a Pandas DatetimeIndex directly to ax.vlines() bypasses
-        # matplotlib's date conversion layer and leaves xlim at (0, 1),
-        # rendering all lines outside the visible canvas.
-        x_num = mdates.date2num(ohlc.index.to_pydatetime())
-
-        open_  = ohlc['open'].values.copy()
-        high   = ohlc['high'].values.copy()
-        low    = ohlc['low'].values.copy()
-        close_ = ohlc['close'].values.copy()
-
-        # --- Bug fix 2: make flat candles (open == high == low == close) visible ---
-        # When every bar has only one tick (common with pre-aggregated bar data),
-        # the wick and body are both zero-length -> completely invisible.
-        # Apply a tiny offset so the body spans at least 1 "pip".
-        price_range = high.max() - low.min()
-        if price_range > 0:
-            min_tick = price_range * 1e-4
-        else:
-            # All prices identical; use 0.01% of absolute price level
-            avg_price = abs(close_.mean())
-            min_tick = avg_price * 1e-4 if avg_price > 0 else 1e-6
-
-        flat_body = open_ == close_
-        open_[flat_body]  -= min_tick / 2
-        close_[flat_body] += min_tick / 2
-
-        flat_wick = high == low
-        high[flat_wick] += min_tick / 2
-        low[flat_wick]  -= min_tick / 2
-
-        colors = ['green' if c >= o else 'red' for o, c in zip(open_, close_)]
+        logger.info(f"  {target}: {len(mid_price)} points, price range [{mid_price.min():.4g}, {mid_price.max():.4g}]")
 
         fig, ax = plt.subplots(figsize=(14, 6))
+        ax.plot(mid_price.index, mid_price.values, linewidth=0.8, color='steelblue')
 
-        ax.vlines(x_num, low, high,     color=colors, linewidth=0.8, alpha=0.9)
-        ax.vlines(x_num, open_, close_, color=colors, linewidth=3,   alpha=0.9)
-
-        # --- Bug fix 3: tell matplotlib the x-axis carries dates, then autoscale ---
-        ax.xaxis_date()
-        ax.autoscale_view()
-
-        ax.set_title(f"Bar Chart ({k_min}m) | {target}", fontsize=12, fontweight='bold')
+        ax.set_title(f"Mid Price | {target}", fontsize=12, fontweight='bold')
         ax.set_ylabel("Mid Price")
         ax.xaxis.set_major_formatter(mdates.DateFormatter('%m-%d %H:%M'))
         ax.grid(True, alpha=0.3, linestyle='--')
@@ -147,12 +99,12 @@ def generate_k_min_bar_charts(df, targets, k_min=5, output_dir="data_metals/asse
 
         safe_name = target.replace(" - ", "_").replace(" ", "_")
         plt.tight_layout()
-        save_path = os.path.join(output_dir, f"BarChart_{safe_name}_{k_min}m.png")
+        save_path = os.path.join(output_dir, f"MidPrice_{safe_name}.png")
         plt.savefig(save_path, dpi=100, bbox_inches='tight')
         plt.close(fig)
         logger.info(f"  Saved: {save_path}")
 
-    logger.info(f"Bar charts saved to {output_dir}")
+    logger.info(f"Mid-price charts saved to {output_dir}")
 
 
 def calculate_figure_size(num_assets, font_scale=1.0, is_combined=True):
