@@ -77,7 +77,7 @@ class HayashiYoshidaEstimator:
         valid_series = []
         max_len = 0
         
-        # 1. 从长表中提取各资产的独立异步事件流，并寻找最大长度用于矩阵填充
+        # 1. Extract per-asset asynchronous event series from the long table and find the max length for matrix padding
         # Optimized: pre-compute asset_name as numpy array for fast comparison
         asset_names = price_df["asset_name"].values
         mid_prices = price_df["mid_price"].values
@@ -109,13 +109,13 @@ class HayashiYoshidaEstimator:
             if length > max_len:
                 max_len = length
             
-        # 2. 预分配连续的 numpy 内存块供 Numba 高效计算
+        # 2. Pre-allocate contiguous numpy buffers for efficient Numba computation
         starts = np.zeros((n, max_len), dtype=np.int64)
         ends = np.zeros((n, max_len), dtype=np.int64)
         returns = np.zeros((n, max_len), dtype=np.float64)
         lengths = np.zeros(n, dtype=np.int64)
         
-        # 3. 填充 Numba 数组
+        # 3. Populate the Numba-friendly arrays
         for i, (series, length, is_spread) in enumerate(valid_series):
             if length > 0:
                 times = series.index.values.astype(np.int64)
@@ -155,7 +155,7 @@ class HayashiYoshidaEstimator:
             clean_prices = prices[valid_mask]
             clean_times = times_masked[valid_mask]
 
-            # 直接存取 Numpy 数组，完全干掉 pd.Series 实例化
+            # Operate directly on numpy arrays; avoid pd.Series instantiation entirely
             length = len(clean_prices) - 1 if len(clean_prices) >= 2 else 0
             valid_series.append((clean_times, clean_prices, length, is_spread))
             
@@ -178,7 +178,7 @@ class HayashiYoshidaEstimator:
                 returns[i, :length] = rets
                 lengths[i] = length
                 
-        # Numba 多核计算：这才是真正的性能核心
+        # Numba multi-core computation: the real performance hot path
         return _compute_hy_matrix_numba(starts, ends, returns, lengths)
 
     @classmethod
@@ -356,7 +356,7 @@ class DataProcessor:
         ].copy()
         if valid_data.empty: return pd.DataFrame(), pd.DataFrame()
 
-        # 快速构建列
+        # Fast column construction
         valid_data["asset_name"] = [SYMBOL_MAP[s] + "_" + str(c) for s, c in zip(valid_data["symbol"], valid_data["contract"])]
         valid_data = valid_data[valid_data["asset_name"].isin(set(available_assets))].copy()
         if valid_data.empty: return pd.DataFrame(), pd.DataFrame()
@@ -368,15 +368,15 @@ class DataProcessor:
         features = ["mid_price", "bestBidSize", "bestOfferSize"]
         mi = pd.MultiIndex.from_product([features, available_assets])
         
-        # 提取 Tick (set_index 默认不排序，完美利用有序性)
+        # Extract ticks (set_index does not sort by default, leveraging existing ordering)
         tick_df = valid_data[["time", "asset_name", "mid_price"]].set_index("time")
 
-        # 降频 -> C层去重(无排序O(N)) -> 纯二维重塑
+        # Downsample -> C-level dedup (sort-free O(N)) -> 2D reshape
         valid_data["bar_time"] = valid_data["time"].dt.floor(self.bar_size)
         last_ticks = valid_data.drop_duplicates(subset=["bar_time", "asset_name"], keep="last")
         
-        # 注意：pivot 方法在 Pandas 源码中会有一个轻量级的 index 重组
-        # 但因为此时 last_ticks 已经被极度压缩（例如1秒只有几行），这个开销已近乎为0
+        # Note: pivot performs a lightweight index reshuffle internally in Pandas,
+        # but since last_ticks is already heavily compressed (e.g. only a few rows per second), the cost is negligible
         price_df = last_ticks.pivot(index="bar_time", columns="asset_name", values=features)
         
         price_df = price_df.reindex(columns=mi)
@@ -441,13 +441,13 @@ class DataProcessor:
         total_sampled = len(filled_prices)
 
         # ==========================================
-        # 1. 循环前：将所有 Pandas 数据彻底降级为 NumPy 数组
+        # 1. Pre-loop: downgrade all Pandas data to NumPy arrays
         # ==========================================
-        
-        # 提取特征数组 (X)
+
+        # Extract feature arrays (X)
         is_multi = isinstance(clean_returns.columns, pd.MultiIndex)
         if is_multi:
-            # 提前取好 numpy 的 values，杜绝循环内的 iloc
+            # Pre-fetch numpy .values to eliminate any .iloc inside the loop
             def get_arr(feat):
                 if feat in clean_returns.columns.levels[0]:
                     return clean_returns[feat][asset_cols].values
@@ -459,26 +459,26 @@ class DataProcessor:
         else:
             arr_single = clean_returns[asset_cols].values
 
-        # 提取目标数组 (Y)
+        # Extract target arrays (Y)
         tick_times = raw_tick_df.index.values.astype(np.int64)
         tick_assets = raw_tick_df["asset_name"].values
         tick_prices = raw_tick_df["mid_price"].values
         
-        # 提取时间轴用于边界判断
+        # Extract the time axis for boundary checks
         bar_times_int = filled_prices.index.values.astype(np.int64)
-        bar_times_pd = filled_prices.index # 用于最后的 timestamp 记录
+        bar_times_pd = filled_prices.index # Used for the final timestamp record
 
         # Extract mid-price array for target-period price access
         mid_prices_arr = filled_prices["mid_price"][asset_cols].values  # (N_bars, n_assets)
 
         # ==========================================
-        # 2. 极速循环：内部 100% 纯 Numpy 内存切片
+        # 2. Hot loop: 100% pure NumPy memory slicing inside
         # ==========================================
         for t in range(self.window_size, total_sampled, self.stride):
             if t + self.target_horizon - 1 >= total_sampled: 
                 break
                 
-            # --- 构建 X 窗口 (彻底抛弃 .iloc) ---
+            # --- Build the X window (no .iloc at all) ---
             start_x = t - self.window_size
             if is_multi:
                 x_window = np.zeros((self.window_size, len(asset_cols), 3), dtype=np.float32)
@@ -488,7 +488,7 @@ class DataProcessor:
             else:
                 x_window = arr_single[start_x:t] * FEATURE_RETURN_SCALE
 
-            # --- 构建 Y 窗口 ---
+            # --- Build the Y window ---
             target_start_time_int = bar_times_int[t]
             target_end_time_int = bar_times_int[t + self.target_horizon - 1]
             
@@ -502,7 +502,7 @@ class DataProcessor:
             window_assets = tick_assets[start_idx:end_idx]
             window_prices = tick_prices[start_idx:end_idx]
 
-            # 计算 HY 矩阵和目标期间的标准差
+            # Compute the HY matrix and the target-period standard deviation
             hy_cov = HayashiYoshidaEstimator.compute_covariance(window_times, window_assets, window_prices, assets=asset_cols)
 
             # Extract target period's volatility BEFORE make_psd (since make_psd reshapes the matrix)
@@ -529,20 +529,20 @@ class DataProcessor:
         accumulated_price_len = 0
         
         for raw_chunk in raw_stream:
-            # 1. 转换当前小块
+            # 1. Convert the current chunk
             price_df, tick_df = self._raw_to_bars_and_ticks(raw_chunk, available_assets)
             
             if price_df.empty:
                 continue
                 
-            # 2. 追加到纯 Python 列表，避免 Pandas 内存拷贝
+            # 2. Append to a plain Python list to avoid Pandas memory copies
             price_buffer.append(price_df)
             tick_buffer.append(tick_df)
             accumulated_price_len += len(price_df)
             
             required_len = self.window_size + self.target_horizon
             
-            # 3. 只有当积累的数据长度达标时，才进行一次 pd.concat
+            # 3. Only run pd.concat once enough data has accumulated
             if accumulated_price_len >= required_len:
                 combined_price = pd.concat(price_buffer)
                 combined_price = combined_price[~combined_price.index.duplicated(keep="last")].sort_index()

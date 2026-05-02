@@ -8,7 +8,7 @@ import logging
 logger = logging.getLogger(__name__)
 
 # ==========================================
-# 辅助函数：安全转换为相关性矩阵
+# Helper: safely convert to correlation matrix
 # ==========================================
 def cov_to_corr(cov_mat: np.ndarray) -> np.ndarray:
     """Safely convert a covariance matrix to a correlation matrix."""

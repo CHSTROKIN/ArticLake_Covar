@@ -50,16 +50,16 @@ class BaseModel(nn.Module, ABC):
     @staticmethod
     def _normalize_features(x: torch.Tensor) -> torch.Tensor:
         """
-        针对金融高频数据的静态缩放。
+        Static feature scaling tailored for high-frequency financial data.
         x shape: [B, W, N, F] (Batch, Window, Assets, Features)
         """
         x_norm = x.clone()
         if x_norm.dim() == 4 and x_norm.shape[-1] >= 3:
-            x_norm[..., 0] = x[..., 0] * 1000.0 
+            x_norm[..., 0] = x[..., 0] * 1000.0
             x_norm[..., 1] = x[..., 1] / 20.0
             x_norm[..., 2] = x[..., 2] / 20.0
-            
-        # 兼容只输入 Return (3D) 的旧逻辑
+
+        # Backward compatibility: returns-only input (3D)
         elif x_norm.dim() == 3 or (x_norm.dim() == 4 and x_norm.shape[-1] == 1):
             x_norm = x_norm * 100.0
             
