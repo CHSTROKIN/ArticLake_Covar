@@ -47,6 +47,7 @@ logger = logging.getLogger(__name__)
 
 from artic_lake.data.cache_manager import CacheManager
 from artic_lake.data import ArrowDataFetcher, DataProcessor, create_time_split_dataloaders
+from artic_lake.data.constants import FEATURE_RETURN_SCALE, FEATURE_SIZE_SCALE
 from artic_lake.config.constants import (
     DEFAULT_ASSETS,
     DEFAULT_ARROW_PATH,
@@ -55,17 +56,12 @@ from artic_lake.config.constants import (
     BACKTEST_TRAIN_END,
     BACKTEST_TEST_START,
     BACKTEST_TEST_END,
-    TRAIN_START,
-    TRAIN_END,
-    DEFAULT_MODEL,
-    DEFAULT_N_METALS,
     DEFAULT_N_TENORS,
     DEFAULT_WINDOW_SIZE,
     DEFAULT_STRIDE,
     DEFAULT_BATCH_SIZE_BACKTEST,
     DEFAULT_SEED,
     DEFAULT_N_SPLITS,
-    DEFAULT_K_MINUTES,
     DEFAULT_TARGET_HORIZON,
     DEFAULT_OUTPUT_DIR,
 )
@@ -105,14 +101,8 @@ def set_seed(seed: int = DEFAULT_SEED):
         torch.cuda.manual_seed_all(seed)
 
 def normalize_features(x: torch.Tensor) -> torch.Tensor:
-    x_norm = x.clone()
-    if x_norm.dim() == 4 and x_norm.shape[-1] >= 3:
-        x_norm[..., 0] = x[..., 0]
-        x_norm[..., 1] = x[..., 1] / 25.0
-        x_norm[..., 2] = x[..., 2] / 25.0
-    elif x_norm.dim() == 3 or (x_norm.dim() == 4 and x_norm.shape[-1] == 1):
-        x_norm = x_norm * 100.0
-    return x_norm
+    # Normalization is now applied inside DataProcessor.process_data; nothing to do here.
+    return x
 
 def _save(fig, name: str):
     path = OUT_DIR / name
@@ -1110,6 +1100,126 @@ def plot_x_return_distributions(
 
 
 # ─────────────────────────────────────────────────────────────────────────────
+# Test 18 – Feature Value Distributions
+# ─────────────────────────────────────────────────────────────────────────────
+
+def plot_feature_distributions(
+    dataloader,
+    asset_names: list,
+    max_batches: int = 50,
+):
+    try:
+        from scipy.stats import norm, gaussian_kde
+        from scipy.stats import kurtosis as scipy_kurt, skew as scipy_skew
+        has_scipy = True
+    except ImportError:
+        logger.warning("scipy not found; KDE and fitted normal will be skipped.")
+        has_scipy = False
+
+    from matplotlib.gridspec import GridSpec
+
+    logger.info("[Exp: Feature Distributions] Running (max_batches=%d) ...", max_batches)
+
+    FEATURE_META = [
+        {"name": "Feature 0: Mid-Price Log Returns", "xlabel": f"Log Return (×{FEATURE_RETURN_SCALE:.0f})", "cmap": "Blues"},
+        {"name": "Feature 1: Best Bid Size",          "xlabel": f"Bid Size (÷{FEATURE_SIZE_SCALE:.0f})",    "cmap": "Greens"},
+        {"name": "Feature 2: Best Offer Size",        "xlabel": f"Offer Size (÷{FEATURE_SIZE_SCALE:.0f})",  "cmap": "Oranges"},
+    ]
+    n_features = len(FEATURE_META)
+
+    raw: list = [{a: [] for a in asset_names} for _ in range(n_features)]
+    collected = 0
+    for batch in dataloader:
+        X_np = batch[0].numpy()
+        if X_np.ndim != 4:
+            logger.warning("Feature Distributions SKIPPED: expected 4-D tensor, got %s", X_np.shape)
+            return
+        for f in range(n_features):
+            for i, asset in enumerate(asset_names):
+                raw[f][asset].append(X_np[:, :, i, f].ravel())
+        collected += 1
+        if collected >= max_batches:
+            break
+
+    if collected == 0:
+        logger.warning("Feature Distributions SKIPPED: DataLoader is empty.")
+        return
+
+    arrays: list = [{a: np.concatenate(raw[f][a]) for a in asset_names} for f in range(n_features)]
+    n_assets  = len(asset_names)
+    n_cols    = n_assets
+    MAX_KDE_PTS = 100_000
+    rng = np.random.default_rng(42)
+
+    for feat_idx, meta in enumerate(FEATURE_META):
+        cmap   = plt.get_cmap(meta["cmap"])
+        colors = cmap(np.linspace(0.45, 0.85, n_assets))
+
+        fig = plt.figure(figsize=(4.5 * n_cols, 9))
+        gs  = GridSpec(2, n_cols, figure=fig, hspace=0.55, wspace=0.35)
+
+        n_total = sum(len(arrays[feat_idx][a]) for a in asset_names)
+
+        for col, asset in enumerate(asset_names):
+            ax   = fig.add_subplot(gs[0, col])
+            vals = arrays[feat_idx][asset]
+            color = colors[col]
+
+            p1, p99 = np.percentile(vals, 1), np.percentile(vals, 99)
+            display = vals[(vals >= p1) & (vals <= p99)]
+
+            ax.hist(display, bins=80, density=True, alpha=0.35, color=color)
+
+            if has_scipy and len(display) > 10 and np.std(display) > 1e-12:
+                kde_in = display if len(display) <= MAX_KDE_PTS else rng.choice(display, MAX_KDE_PTS, replace=False)
+                kde    = gaussian_kde(kde_in)
+                x_g    = np.linspace(p1, p99, 300)
+                ax.plot(x_g, kde(x_g), color=color, linewidth=1.5, label="KDE")
+                mu, sigma = np.mean(vals), np.std(vals)
+                ax.plot(x_g, norm.pdf(x_g, mu, sigma), "k--", linewidth=0.9, alpha=0.6, label="N(μ,σ)")
+                stats_txt = (f"μ={mu:.2e}\nσ={sigma:.2e}\n"
+                             f"skew={float(scipy_skew(vals)):.2f}\n"
+                             f"kurt={float(scipy_kurt(vals)):.1f}")
+                ax.text(0.97, 0.97, stats_txt, transform=ax.transAxes,
+                        fontsize=6.5, va="top", ha="right",
+                        bbox=dict(boxstyle="round,pad=0.2", fc="white", alpha=0.75))
+
+            if feat_idx == 0:
+                ax.axvline(0, color="grey", linewidth=0.7, linestyle=":")
+            ax.set_title(asset, fontsize=8, pad=3)
+            ax.set_xlabel(meta["xlabel"], fontsize=7)
+            ax.set_ylabel("Density", fontsize=7)
+            ax.tick_params(labelsize=6)
+            ax.grid(True, alpha=0.2)
+
+        ax_sum = fig.add_subplot(gs[1, :])
+        for col, asset in enumerate(asset_names):
+            vals = arrays[feat_idx][asset]
+            p1, p99 = np.percentile(vals, 1), np.percentile(vals, 99)
+            display = vals[(vals >= p1) & (vals <= p99)]
+            if has_scipy and len(display) > 10 and np.std(display) > 1e-12:
+                kde_in = display if len(display) <= MAX_KDE_PTS else rng.choice(display, MAX_KDE_PTS, replace=False)
+                x_g = np.linspace(p1, p99, 300)
+                ax_sum.plot(x_g, gaussian_kde(kde_in)(x_g), color=colors[col],
+                            linewidth=1.2, label=asset, alpha=0.85)
+        if feat_idx == 0:
+            ax_sum.axvline(0, color="grey", linewidth=0.8, linestyle=":")
+        ax_sum.set_xlabel(meta["xlabel"], fontsize=8)
+        ax_sum.set_ylabel("Density", fontsize=8)
+        ax_sum.set_title("Summary — All Asset KDE Overlay", fontsize=9)
+        ax_sum.legend(fontsize=7, ncol=n_assets, loc="upper right")
+        ax_sum.grid(True, alpha=0.25)
+
+        fig.suptitle(
+            f"X {meta['name']}: Value Distributions  "
+            f"({collected} batches · {n_total:,} total values)",
+            fontsize=11, fontweight="bold"
+        )
+        plt.tight_layout()
+        _save(fig, f"18_{feat_idx}_feature_dist.png")
+
+
+# ─────────────────────────────────────────────────────────────────────────────
 # Tests 11-16 – Market Analysis Charts
 # ─────────────────────────────────────────────────────────────────────────────
 
@@ -1162,11 +1272,11 @@ def main():
     # ── Explicit experiment toggles
     parser.add_argument("--exp-data-verification", type=str2bool, default=False,
                         help="[Experiment 1] Verify data shape, check NaNs, and visualize basic return heatmaps.")
-    parser.add_argument("--exp-features-viz", type=str2bool, default=False,
+    parser.add_argument("--exp-features-viz", type=str2bool, default=True,
                         help="[Experiment 2] Visualize all inputs: returns, bid size, offer size, and target matrix.")
     parser.add_argument("--exp-matrix-diagnostics", type=str2bool, default=False,
                         help="[Experiment 3] Analyze activity, symmetry, PSD ratio, and condition numbers of Y matrices.")
-    parser.add_argument("--exp-feature-inspection", type=str2bool, default=False,
+    parser.add_argument("--exp-feature-inspection", type=str2bool, default=True,
                         help="[Experiment 4] Inspect sparsity and min/max ranges of features, plus heatmap.")
     parser.add_argument("--exp-returns-prices", type=str2bool, default=False,
                         help="[Experiment 5] Plot log returns / percentage returns and reconstructed prices for the full date range.")
@@ -1176,7 +1286,7 @@ def main():
                         help="[Experiment 7] Plot mid-prices distinguishing outrights vs spreads.")
     parser.add_argument("--exp-price-diagnosis", type=str2bool, default=False,
                         help="[Experiment 8] Diagnose price anomalies: spikes, gaps, and missing data stats.")
-    parser.add_argument("--exp-liquidity-scan", type=str2bool, default=True,
+    parser.add_argument("--exp-liquidity-scan", type=str2bool, default=False,
                         help="[Experiment 9] Output console report on top assets by tick count and spread vs outright.")
     parser.add_argument("--exp-liquidity-timeline", type=str2bool, default=False,
                         help="[Experiment 10] Generate a heatmap of active trading windows for outright contracts.")
@@ -1184,6 +1294,8 @@ def main():
                         help="[Experiment 11-16] Generate standard market analysis charts (MACD, Volatility, Correlation).")
     parser.add_argument("--exp-x-distributions", type=str2bool, default=False,
                         help="[Experiment 17] Plot per-asset return value distributions (histogram + KDE + fitted normal).")
+    parser.add_argument("--exp-feature-distributions", type=str2bool, default=True,
+                        help="[Experiment 18] Per-asset histogram+KDE for all 3 X features (log returns, bid size, offer size).")
 
     args = parser.parse_args()
 
@@ -1261,6 +1373,9 @@ def main():
 
     if args.exp_x_distributions:
         plot_x_return_distributions(test_loader, available_assets)
+
+    if args.exp_feature_distributions:
+        plot_feature_distributions(test_loader, available_assets)
 
     logger.info("All selected diagnostic tests complete. Check %s/ for plots.", OUT_DIR.resolve())
 
