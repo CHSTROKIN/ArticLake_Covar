@@ -59,10 +59,31 @@ from artic_lake.config.constants import (
     DEFAULT_TARGET_HORIZON,
 )
 
-from artic_lake.training.losses import WeightedOffDiagonalLoss, GMVPortfolioLoss, CombinedCorrelationLoss
+from artic_lake.training.losses import WeightedOffDiagonalLoss, GMVPortfolioLoss, WeightedSumLoss
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
+
+
+def build_loss_module(name: str, args) -> torch.nn.Module:
+    if name == "OffDiagonal":
+        return OffDiagonalLoss()
+    elif name == "FisherZHuber":
+        return FisherZHuberLoss(delta=args.loss_delta)
+    elif name == "Stein":
+        return SteinLoss(eps=args.loss_eps)
+    elif name == "WeightedOffDiagonal":
+        return WeightedOffDiagonalLoss(
+            threshold=args.loss_threshold,
+            active_weight=args.active_weight,
+            base_weight=args.base_weight,
+        )
+    elif name == "GMVPortfolio":
+        return GMVPortfolioLoss(eps=args.gmv_eps, scale_by_n=not args.no_scale_by_n)
+    else:
+        raise ValueError(
+            f"Unknown loss '{name}'. Valid: OffDiagonal, FisherZHuber, Stein, WeightedOffDiagonal, GMVPortfolio"
+        )
 
 
 def set_seed(seed: int = 42):
@@ -244,31 +265,33 @@ def main(args):
         "patience": args.patience,
     }
 
-    # Criterion — build base loss first, then optionally wrap in CombinedCorrelationLoss
-    if args.loss == "FisherZHuber":
-        base_criterion = FisherZHuberLoss(delta=args.loss_delta)
-    elif args.loss == "Stein":
-        base_criterion = SteinLoss(eps=args.loss_eps)
-    elif args.loss == "WeightedOffDiagonal":
-        base_criterion = WeightedOffDiagonalLoss(threshold=args.loss_threshold, active_weight=args.active_weight, base_weight=args.base_weight)
-    else:
-        base_criterion = OffDiagonalLoss()
+    # Criterion
+    if args.losses is not None:
+        weights = args.loss_weights if args.loss_weights is not None else [1.0] * len(args.losses)
+        if len(weights) != len(args.losses):
+            raise ValueError(
+                f"--losses ({len(args.losses)} items) and --loss_weights ({len(weights)} items) must have the same length"
+            )
+        modules = [build_loss_module(n, args) for n in args.losses]
+        criterion = WeightedSumLoss(list(zip(args.losses, modules, weights)))
+        loss_name = "+".join(f"{n}x{w}" for n, w in zip(args.losses, weights))
+        logger.info(f"Using WeightedSumLoss: {loss_name}")
 
-    if args.portfolio_weight > 0.0:
-        criterion = CombinedCorrelationLoss(
-            recon_loss=base_criterion,
-            recon_weight=args.recon_weight,
-            portfolio_weight=args.portfolio_weight,
-            gmv_eps=args.gmv_eps,
-            scale_by_n=not args.no_scale_by_n,
-        )
+    elif args.portfolio_weight > 0.0:
+        base_module = build_loss_module(args.loss, args)
+        gmv_module = GMVPortfolioLoss(eps=args.gmv_eps, scale_by_n=not args.no_scale_by_n)
+        criterion = WeightedSumLoss([
+            (args.loss, base_module, args.recon_weight),
+            ("GMVPortfolio", gmv_module, args.portfolio_weight),
+        ])
         loss_name = f"Combined_{args.loss}_p{args.portfolio_weight}_r{args.recon_weight}"
         logger.info(
-            f"Using CombinedCorrelationLoss: recon={args.loss} (w={args.recon_weight}), "
-            f"portfolio (w={args.portfolio_weight})"
+            f"Using WeightedSumLoss (combined): recon={args.loss} (w={args.recon_weight}), "
+            f"GMVPortfolio (w={args.portfolio_weight})"
         )
+
     else:
-        criterion = base_criterion
+        criterion = build_loss_module(args.loss, args)
         loss_name = args.loss
 
     # Collect model/data params that identify this run — embedded in the
@@ -455,9 +478,17 @@ if __name__ == "__main__":
     parser.add_argument("--loss_threshold", type=float, default=0.05, help="Threshold for WeightedOffDiagonal loss")
     parser.add_argument("--active_weight", type=float, default=10.0, help="Weight for active elements in WeightedOffDiagonal loss")
     parser.add_argument("--base_weight", type=float, default=1.0, help="Weight for inactive elements in WeightedOffDiagonal loss")
+    parser.add_argument("--losses", type=str, nargs="+", default=["Stein", "GMVPortfolio"],
+                        metavar="LOSS_NAME",
+                        help="Space-separated list of loss names for multi-loss mode (e.g. --losses GMVPortfolio Stein OffDiagonal). "
+                             "Valid: OffDiagonal FisherZHuber Stein WeightedOffDiagonal GMVPortfolio. "
+                             "Use with --loss_weights. Takes precedence over --loss/--portfolio_weight.")
+    parser.add_argument("--loss_weights", type=float, nargs="+", default=[1.0, 1.0],
+                        metavar="W",
+                        help="Space-separated weights for each loss in --losses (same order). Defaults to 1.0 for each.")
 
     # Portfolio / combined loss args
-    parser.add_argument("--portfolio_weight", type=float, default=1.0, help="Weight for GMV portfolio loss term. When > 0, wraps the base --loss in CombinedCorrelationLoss")
+    parser.add_argument("--portfolio_weight", type=float, default=10.0, help="Weight for GMV portfolio loss term. When > 0, wraps --loss + GMVPortfolio in WeightedSumLoss")
     parser.add_argument("--recon_weight", type=float, default=1.0, help="Weight for reconstruction loss term when using --portfolio_weight > 0")
     parser.add_argument("--gmv_eps", type=float, default=1e-4, help="Tikhonov epsilon for matrix regularisation in GMVPortfolioLoss")
     parser.add_argument("--no_scale_by_n", action="store_true", default=False, help="Disable n-asset dimensional scaling in GMVPortfolioLoss")

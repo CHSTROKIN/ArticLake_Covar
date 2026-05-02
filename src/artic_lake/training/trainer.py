@@ -214,12 +214,16 @@ class Trainer:
                 )
 
 
-            return {
+            metrics = {
                 "train_loss": total_loss / total_samples,
                 "train_full_rmse": (total_full_sse / (total_samples * num_total_elements)) ** 0.5,
                 "train_off_diag_rmse": (total_off_diag_sse / (total_samples * num_off_diag_elements)) ** 0.5,
-                "train_min_eigval": total_min_eigval / total_samples
+                "train_min_eigval": total_min_eigval / total_samples,
             }
+            if hasattr(self.criterion, "get_loss_components"):
+                for k, v in self.criterion.get_loss_components().items():
+                    metrics[f"train_{k}"] = v
+            return metrics
 
 
     @torch.no_grad()
@@ -257,11 +261,15 @@ class Trainer:
         num_off_diag_elements_per_matrix = self.off_diag_mask.sum().item()
         total_off_diag_elements = total_samples * num_off_diag_elements_per_matrix
 
-        return {
-            "test_loss": total_loss / total_samples, 
+        metrics = {
+            "test_loss": total_loss / total_samples,
             "test_off_diag_rmse": (total_off_diag_sse / total_off_diag_elements) ** 0.5,
-            "test_min_eigval": total_min_eigval / total_samples
+            "test_min_eigval": total_min_eigval / total_samples,
         }
+        if hasattr(self.criterion, "get_loss_components"):
+            for k, v in self.criterion.get_loss_components().items():
+                metrics[f"test_{k}"] = v
+        return metrics
 
     def train(self, epochs: Optional[int] = None, early_stopping: bool = False) -> Dict[str, Any]:
         epochs = epochs or self.config.get("epochs", 50)

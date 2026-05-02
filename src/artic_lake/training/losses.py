@@ -330,56 +330,36 @@ class GMVPortfolioLoss(nn.Module):
         return port_var.mean()
 
 
-class CombinedCorrelationLoss(nn.Module):
-    """Combined reconstruction + GMV portfolio loss.
+class WeightedSumLoss(nn.Module):
+    """Weighted sum of N loss functions sharing the (pred, target) -> scalar interface."""
 
-    total = recon_weight * recon_loss(pred, target)
-          + portfolio_weight * GMVPortfolioLoss(pred, target)
-
-    Keeps the standard forward(pred, target) -> scalar interface so it works
-    as a drop-in replacement for any existing criterion in the Trainer.
-
-    Component values are stored as instance attributes after each forward()
-    call for optional external logging without changing the return type.
-    """
-
-    def __init__(
-        self,
-        recon_loss: nn.Module,
-        recon_weight: float = 1.0,
-        portfolio_weight: float = 1.0,
-        gmv_eps: float = 1e-4,
-        scale_by_n: bool = True,
-    ):
+    def __init__(self, components: list):
+        """
+        Args:
+            components: list of (name, module, weight) tuples
+        """
         super().__init__()
-        self.recon_loss = recon_loss
-        self.recon_weight = recon_weight
-        self.portfolio_weight = portfolio_weight
-        self.gmv_loss = GMVPortfolioLoss(eps=gmv_eps, scale_by_n=scale_by_n)
-
-        # Populated after every forward(); read externally for logging
-        self.last_recon_loss: float = 0.0
-        self.last_portfolio_loss: float = 0.0
-        self.last_total_loss: float = 0.0
+        names = [n for n, _, _ in components]
+        if len(names) != len(set(names)):
+            raise ValueError(f"Duplicate loss names in WeightedSumLoss: {names}")
+        self._names = names
+        self._weights = [w for _, _, w in components]
+        self._loss_modules = nn.ModuleDict({n: m for n, m, _ in components})
+        self._last_components: dict = {}
 
     def forward(self, pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
-        recon = self.recon_loss(pred, target)
-        portfolio = self.gmv_loss(pred, target)
-        total = self.recon_weight * recon + self.portfolio_weight * portfolio
-
-        self.last_recon_loss = recon.item()
-        self.last_portfolio_loss = portfolio.item()
-        self.last_total_loss = total.item()
-
+        total = torch.tensor(0.0, device=pred.device, dtype=pred.dtype)
+        self._last_components = {}
+        for name, weight in zip(self._names, self._weights):
+            raw = self._loss_modules[name](pred, target)
+            self._last_components[f"loss/{name}"] = raw.item()
+            self._last_components[f"loss/{name}_weighted"] = (weight * raw).item()
+            total = total + weight * raw
+        self._last_components["loss/total"] = total.item()
         return total
 
     def get_loss_components(self) -> dict:
-        """Return last computed component values for WandB logging."""
-        return {
-            "loss/total": self.last_total_loss,
-            "loss/recon": self.last_recon_loss,
-            "loss/portfolio": self.last_portfolio_loss,
-        }
+        return dict(self._last_components)
 
 
 class WeightedOffDiagonalLoss(torch.nn.Module):
