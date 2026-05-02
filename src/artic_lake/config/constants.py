@@ -25,7 +25,7 @@ BACKTEST_TEST_START = "2025-10-02"
 BACKTEST_TEST_END = "2025-12-22"
 
 # Model Defaults
-DEFAULT_MODEL = "GraphFactorTransformer"
+DEFAULT_MODEL = "GraphTransformer"
 DEFAULT_N_METALS = 5
 DEFAULT_N_TENORS = 10
 DEFAULT_N_SPLITS = 10
@@ -49,7 +49,7 @@ DEFAULT_CACHE_DIR = "/rds/general/user/hq122/ephemeral/cache"
 # Backtest: Neural Model Flags (GraphTransformer default True, others False)
 # =========================================================================
 DEFAULT_USE_GRAPH_TRANSFORMER = False
-DEFAULT_USE_GRAPH_FACTOR_TRANSFORMER = True
+DEFAULT_USE_GRAPH_FACTOR_TRANSFORMER = False
 DEFAULT_USE_TRANSFORMER = False
 DEFAULT_USE_SIMPLE_NN = False
 DEFAULT_USE_NEURAL_COV = False

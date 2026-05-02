@@ -272,6 +272,116 @@ class SteinLoss(nn.Module):
         
         return loss
         
+class GMVPortfolioLoss(nn.Module):
+    """GMV portfolio loss.
+
+    Computes GMV weights from the predicted correlation matrix, then evaluates
+    realized portfolio variance against the target correlation matrix.
+
+    L = mean( n * w^T @ C_target @ w )
+    where w = C_pred^{-1} @ 1 / (1^T @ C_pred^{-1} @ 1)
+    """
+
+    def __init__(self, eps: float = 1e-4, scale_by_n: bool = True):
+        super().__init__()
+        self.eps = eps
+        self.scale_by_n = scale_by_n
+
+    def forward(self, pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+        """Compute GMV portfolio variance loss.
+
+        Args:
+            pred:   (batch, n, n) predicted correlation matrix
+            target: (batch, n, n) realized correlation matrix
+
+        Returns:
+            Scalar loss value
+        """
+        batch_size, n, _ = pred.shape
+        device = pred.device
+        eye = torch.eye(n, dtype=pred.dtype, device=device).unsqueeze(0)
+        diag_idx = torch.arange(n, device=device)
+
+        # Symmetrise and fix diagonal, then regularise
+        pred_c = pred.clone()
+        pred_c = (pred_c + pred_c.transpose(-1, -2)) * 0.5
+        pred_c[:, diag_idx, diag_idx] = 1.0
+        pred_reg = pred_c + self.eps * eye
+
+        target_c = target.clone()
+        target_c = (target_c + target_c.transpose(-1, -2)) * 0.5
+        target_c[:, diag_idx, diag_idx] = 1.0
+        target_reg = target_c + self.eps * eye
+
+        # GMV weights: solve pred_reg @ sol = ones, then normalise
+        ones = torch.ones(batch_size, n, 1, dtype=pred.dtype, device=device)
+        sol = torch.linalg.solve(pred_reg, ones)                              # (batch, n, 1)
+        denom = torch.bmm(ones.transpose(1, 2), sol).view(batch_size).clamp(min=self.eps)
+        w = sol.squeeze(-1) / denom.unsqueeze(-1)                             # (batch, n)
+
+        # Realized portfolio variance: w^T @ target_reg @ w
+        port_var = torch.bmm(
+            w.unsqueeze(1),
+            torch.bmm(target_reg, w.unsqueeze(2)),
+        ).view(-1)                                                             # (batch,)
+
+        if self.scale_by_n:
+            port_var = n * port_var
+        return port_var.mean()
+
+
+class CombinedCorrelationLoss(nn.Module):
+    """Combined reconstruction + GMV portfolio loss.
+
+    total = recon_weight * recon_loss(pred, target)
+          + portfolio_weight * GMVPortfolioLoss(pred, target)
+
+    Keeps the standard forward(pred, target) -> scalar interface so it works
+    as a drop-in replacement for any existing criterion in the Trainer.
+
+    Component values are stored as instance attributes after each forward()
+    call for optional external logging without changing the return type.
+    """
+
+    def __init__(
+        self,
+        recon_loss: nn.Module,
+        recon_weight: float = 1.0,
+        portfolio_weight: float = 1.0,
+        gmv_eps: float = 1e-4,
+        scale_by_n: bool = True,
+    ):
+        super().__init__()
+        self.recon_loss = recon_loss
+        self.recon_weight = recon_weight
+        self.portfolio_weight = portfolio_weight
+        self.gmv_loss = GMVPortfolioLoss(eps=gmv_eps, scale_by_n=scale_by_n)
+
+        # Populated after every forward(); read externally for logging
+        self.last_recon_loss: float = 0.0
+        self.last_portfolio_loss: float = 0.0
+        self.last_total_loss: float = 0.0
+
+    def forward(self, pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+        recon = self.recon_loss(pred, target)
+        portfolio = self.gmv_loss(pred, target)
+        total = self.recon_weight * recon + self.portfolio_weight * portfolio
+
+        self.last_recon_loss = recon.item()
+        self.last_portfolio_loss = portfolio.item()
+        self.last_total_loss = total.item()
+
+        return total
+
+    def get_loss_components(self) -> dict:
+        """Return last computed component values for WandB logging."""
+        return {
+            "loss/total": self.last_total_loss,
+            "loss/recon": self.last_recon_loss,
+            "loss/portfolio": self.last_portfolio_loss,
+        }
+
+
 class WeightedOffDiagonalLoss(torch.nn.Module):
     """
     加权非对角线损失函数。

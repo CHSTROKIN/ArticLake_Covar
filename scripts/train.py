@@ -59,7 +59,7 @@ from artic_lake.config.constants import (
     DEFAULT_TARGET_HORIZON,
 )
 
-from artic_lake.training.losses import WeightedOffDiagonalLoss 
+from artic_lake.training.losses import WeightedOffDiagonalLoss, GMVPortfolioLoss, CombinedCorrelationLoss
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -244,15 +244,32 @@ def main(args):
         "patience": args.patience,
     }
 
-    # Criterion
+    # Criterion — build base loss first, then optionally wrap in CombinedCorrelationLoss
     if args.loss == "FisherZHuber":
-        criterion = FisherZHuberLoss(delta=args.loss_delta)
+        base_criterion = FisherZHuberLoss(delta=args.loss_delta)
     elif args.loss == "Stein":
-        criterion = SteinLoss(eps=args.loss_eps)
+        base_criterion = SteinLoss(eps=args.loss_eps)
     elif args.loss == "WeightedOffDiagonal":
-        criterion = WeightedOffDiagonalLoss(threshold=args.loss_threshold, active_weight=args.active_weight, base_weight=args.base_weight)
+        base_criterion = WeightedOffDiagonalLoss(threshold=args.loss_threshold, active_weight=args.active_weight, base_weight=args.base_weight)
     else:
-        criterion = OffDiagonalLoss()
+        base_criterion = OffDiagonalLoss()
+
+    if args.portfolio_weight > 0.0:
+        criterion = CombinedCorrelationLoss(
+            recon_loss=base_criterion,
+            recon_weight=args.recon_weight,
+            portfolio_weight=args.portfolio_weight,
+            gmv_eps=args.gmv_eps,
+            scale_by_n=not args.no_scale_by_n,
+        )
+        loss_name = f"Combined_{args.loss}_p{args.portfolio_weight}_r{args.recon_weight}"
+        logger.info(
+            f"Using CombinedCorrelationLoss: recon={args.loss} (w={args.recon_weight}), "
+            f"portfolio (w={args.portfolio_weight})"
+        )
+    else:
+        criterion = base_criterion
+        loss_name = args.loss
 
     # Collect model/data params that identify this run — embedded in the
     # checkpoint filename and logged to WandB so every artefact is self-describing.
@@ -266,7 +283,7 @@ def main(args):
         "n_tenors": args.n_tenors,
         "bar_size": args.bar_size,
         "target_size": args.target_size,
-        "loss": args.loss,
+        "loss": loss_name,
         "train_start": args.train_start,
         "train_end": args.train_end,
         "test_start": args.test_start,
@@ -438,6 +455,12 @@ if __name__ == "__main__":
     parser.add_argument("--loss_threshold", type=float, default=0.05, help="Threshold for WeightedOffDiagonal loss")
     parser.add_argument("--active_weight", type=float, default=10.0, help="Weight for active elements in WeightedOffDiagonal loss")
     parser.add_argument("--base_weight", type=float, default=1.0, help="Weight for inactive elements in WeightedOffDiagonal loss")
+
+    # Portfolio / combined loss args
+    parser.add_argument("--portfolio_weight", type=float, default=1.0, help="Weight for GMV portfolio loss term. When > 0, wraps the base --loss in CombinedCorrelationLoss")
+    parser.add_argument("--recon_weight", type=float, default=1.0, help="Weight for reconstruction loss term when using --portfolio_weight > 0")
+    parser.add_argument("--gmv_eps", type=float, default=1e-4, help="Tikhonov epsilon for matrix regularisation in GMVPortfolioLoss")
+    parser.add_argument("--no_scale_by_n", action="store_true", default=False, help="Disable n-asset dimensional scaling in GMVPortfolioLoss")
 
     # Options
     parser.add_argument("--wandb", action="store_true", default=True)

@@ -2,13 +2,15 @@
 
 from .trainer import Trainer, compare_with_baseline
 from .neural_cov_trainer import NeuralCovarianceTrainer
-from .losses import PortfolioVarianceLoss, CombinedCovarianceLoss, FrobeniusCovarianceLoss
+from .losses import PortfolioVarianceLoss, CombinedCovarianceLoss, FrobeniusCovarianceLoss, GMVPortfolioLoss, CombinedCorrelationLoss
 
 __all__ = [
-    "Trainer", 
+    "Trainer",
     "compare_with_baseline",
     "NeuralCovarianceTrainer",
     "PortfolioVarianceLoss",
     "CombinedCovarianceLoss",
     "FrobeniusCovarianceLoss",
+    "GMVPortfolioLoss",
+    "CombinedCorrelationLoss",
 ]
