@@ -147,31 +147,45 @@ class GraphFactorTransformer(BaseModel):
         b, t_win, n, f = x.shape
         Z = self._encode(x) # [B, N, N, D]
         
-        # 1. 因子分支：取 Z 的对角线特征推导 Factor Loadings
-        node_features = torch.diagonal(Z, dim1=1, dim2=2).transpose(1, 2) # [B, N, D]
-        B_t = self.factor_mlp(node_features) # 输出 [B, N, K], K=3
+        # 1. 因子分支：系统性风险
+        node_features = torch.diagonal(Z, dim1=1, dim2=2).transpose(1, 2) 
+        B_t = self.factor_mlp(node_features) 
+        systemic_cov = torch.bmm(B_t, B_t.transpose(1, 2)) # 必定 PSD
         
-        # 2. 精度矩阵分支：取 Z 的交互特征推导 Sparse Precision
-        raw_P = self.precision_mlp(Z).squeeze(-1) # [B, N, N]
-        # 强制对称并进行 L1 稀疏化诱导 (通过正则化或 SoftThresholding)
+        # 2. 精度矩阵分支：提取纯粹的非对角线交互
+        raw_P = self.precision_mlp(Z).squeeze(-1) 
         P_t = (raw_P + raw_P.transpose(1, 2)) / 2 
+        # 强行挖空对角线，让 P_t 只负责 off-diagonal
+        P_t = P_t * (1 - self.diag_mask)
         
-        # 3. 计算特质风险部分的协方差 (求逆)
-        # 加上微小对角线 D_t 确保可逆性
-        D_t = torch.diag_embed(F.softplus(self.diag_weights) + 1e-4)
-        spec_cov = torch.inverse(P_t + D_t)
+        # 3. 构造特质风险的精度矩阵 (Precision Matrix) -> 必须保证 PSD
+        # 计算每行非对角线元素的绝对值之和
+        row_sum_abs = torch.sum(torch.abs(P_t), dim=-1) # [B, N]
         
-        # 4. Combine systemic and idiosyncratic covariance
-        systemic_cov = torch.bmm(B_t, B_t.transpose(1, 2))
-        final_sigma = systemic_cov + spec_cov
+        # 运用盖尔果圆定理构造严格对角占优矩阵
+        # 对角线元素 = 基础权重 + 绝对值之和 + 极小值安全垫
+        D_t_vals = F.softplus(self.diag_weights) + row_sum_abs + 1e-4
+        D_t = torch.diag_embed(D_t_vals)
+        
+        precision_matrix = P_t + D_t # 此时它 100% 正定且可逆
+        
+        # 求逆得到协方差矩阵 (因为 precision_matrix 是 PSD，其逆必定也是 PSD)
+        spec_cov = torch.inverse(precision_matrix)
+        
+        # 暴露精度矩阵供外部算 L1 Loss (非常重要)
+        self.last_precision_off_diag = P_t 
+        
+        # 4. 合并协方差
+        final_sigma = systemic_cov + spec_cov # PSD + PSD = PSD
 
-        # 5. Normalize covariance to correlation matrix
-        # Target Y and all other models output correlation (diagonal=1).
-        # PSD is preserved under D^{-1/2} @ Sigma @ D^{-1/2} (congruence transform).
+        # 5. 归一化为相关性矩阵
         diag_vals = torch.diagonal(final_sigma, dim1=1, dim2=2)
         d = torch.sqrt(torch.clamp(diag_vals, min=1e-8))
-        d_outer = d.unsqueeze(2) * d.unsqueeze(1)
-        correlation = final_sigma / d_outer
+        d_outer = torch.bmm(d.unsqueeze(2), d.unsqueeze(1))
+        
+        correlation = final_sigma / d_outer.clamp(min=1e-8)
+        correlation = torch.clamp(correlation, min=-0.999, max=0.999)
+        correlation = correlation * (1 - self.diag_mask) + self.diag_mask
 
         return correlation
         

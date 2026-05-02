@@ -29,7 +29,7 @@ class GraphTransformer(BaseModel):
         self.rank = rank
         self.l_max = l_max
         self.n_features = n_features
-        self.alpha = 0.05 # 下一阶段可以变成 nn.Parameter(torch.tensor(0.05))
+        self.alpha = 0.05 
 
         # 初始化基类
         super().__init__(self.n_assets, window_size, device)
@@ -67,9 +67,7 @@ class GraphTransformer(BaseModel):
             nn.Linear(self.d_model // 2, 1)
         )
 
-        # --- 修改点：替换为固定的正弦/余弦位置编码 (Sinusoidal PE) ---
-        # 原代码: self.lag_pe = nn.Parameter(torch.randn(1, 1, self.l_max, self.d_model))
-        
+        # --- 固定的正弦/余弦位置编码 (Sinusoidal PE) ---
         pe = torch.zeros(self.l_max, self.d_model)
         position = torch.arange(0, self.l_max, dtype=torch.float).unsqueeze(1)
         div_term = torch.exp(torch.arange(0, self.d_model, 2).float() * (-math.log(10000.0) / self.d_model))
@@ -83,12 +81,11 @@ class GraphTransformer(BaseModel):
         # 调整形状对齐原本的 (1, 1, l_max, d_model) 以便直接广播
         pe = pe.unsqueeze(0).unsqueeze(0) 
         
-        # 使用 register_buffer 注册，不参与梯度更新，但会随模型保存和移动(to device)
+        # 使用 register_buffer 注册，不参与梯度更新
         self.register_buffer('lag_pe', pe)
         self.register_buffer('tril_mask', torch.tril(torch.ones(self.n_assets, self.n_assets)))
         self.register_buffer('diag_mask', torch.eye(self.n_assets))
         
-        # -------------------------------------------------------------
     
     def _encode(self, x: torch.Tensor) -> torch.Tensor:
         """Implement abstract method: returning the processed pairwise grid Z."""
@@ -111,19 +108,16 @@ class GraphTransformer(BaseModel):
         Q_proj = self.node_mlp(Q)
         
         K = H[:, :, -actual_l_max:, :]
-        V = K 
         
-        # --- 改进点：注入滞后时间信息 ---
-        # 截取对应的 Positional Encoding 并加上去
+        # 注入滞后时间信息
         pe = self.lag_pe[:, :, -actual_l_max:, :] 
         K = K + pe  
         V = K # 让 V 也带上时间戳信息
-        # --------------------------------
 
         A_attn = torch.einsum('b i d, b j l d -> b i j l', Q_proj, K) / math.sqrt(self.d_model)
         W = torch.softmax(A_attn, dim=-1)
 
-        # 缓存 Attention 用于你的 plot_learned_graph 画图
+        # 缓存 Attention 用于画图
         self.last_attention = W.detach().mean(dim=(0, 3))
         
         Z = torch.einsum('b i j l, b j l d -> b i j d', W, V)
@@ -145,30 +139,37 @@ class GraphTransformer(BaseModel):
         
         Z = self._encode(x)
         
-        # 1. Map to raw unbounded scores
+        # 1. 映射为无界的原始分数
         raw_scores = self.decoder_mlp(Z).squeeze(-1) # Shape: [B, N, N]
 
-        # 2. Force Lower Triangular structure (L)
-        # Multiply by tril_mask so everything above the diagonal is exactly 0
+        # 2. 强制下三角结构 (L)
         L = raw_scores * self.tril_mask
 
-        # 3. Force the diagonal elements to be strictly positive
-        # This guarantees the matrix is invertible and strictly Positive Definite
+        # 3. 强制对角线元素严格为正 (使用 1e-2 防止极小值下溢)
         off_diag = L * (1 - self.diag_mask)
-        positive_diag = F.softplus(L) * self.diag_mask + 1e-3  # 1e-6 prevents dead zeros
+        positive_diag = (F.softplus(L) + 1e-2) * self.diag_mask
         L = off_diag + positive_diag
 
-        # 4. Row-wise L2 Normalization
-        # By forcing each row to have a length of 1, we guarantee that L @ L^T
-        # will have exactly 1.0 on the diagonal.
-        L_norm = F.normalize(L, p=2, dim=-1)
-
-        # 5. Compute Final Correlation Matrix: C = L * L^T
-        final_corr = torch.bmm(L_norm, L_norm.transpose(1, 2))
+        # 4. 计算正定协方差矩阵 (Covariance Matrix): C = L @ L^T
+        # 因为 L 的对角线严格为正，L @ L^T 必定严格正定
+        cov = torch.bmm(L, L.transpose(1, 2))
         
-        # 6. Safety check: extremely minor floating point errors can make the diagonal 1.0000001
-        # We manually clamp it strictly to [-1, 1] to prevent downstream inverse errors
-        final_corr = torch.clamp(final_corr, min=-1.0, max=1.0)
+        # 5. 绝对安全垫 (Tikhonov Regularization)
+        # 为防止某些罕见的极端浮点舍入误差导致奇异矩阵，在对角线再加一个极小的扰动
+        cov = cov + 1e-4 * self.diag_mask.unsqueeze(0)
+
+        # 6. 将协方差矩阵转化为相关性矩阵 (Correlation Matrix)
+        # 公式: R_ij = C_ij / sqrt(C_ii * C_jj)
+        std = torch.sqrt(torch.diagonal(cov, dim1=1, dim2=2)) # Shape: [B, N]
+        std_matrix = torch.bmm(std.unsqueeze(2), std.unsqueeze(1)) # Shape: [B, N, N]
+        
+        final_corr = cov / std_matrix.clamp(min=1e-8) # 钳制分母防止除 0 报错
+        
+        # 7. 处理浮点截断误差，钳制在 [-0.999, 0.999] 之间，给后续 Loss 的矩阵求逆留出呼吸空间
+        final_corr = torch.clamp(final_corr, min=-0.999, max=0.999)
+        
+        # 8. 强行把对角线抹平并重置为绝对完美的 1.0
+        final_corr = final_corr * (1 - self.diag_mask) + self.diag_mask
         
         return final_corr
         

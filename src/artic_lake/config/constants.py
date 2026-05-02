@@ -12,7 +12,7 @@ TRAIN_START = "2025-01-01"
 TRAIN_END = "2025-09-01"
 
 TRAIN_TEST_START = "2025-09-02"
-TRAIN_TEST_END = "2025-09-22"
+TRAIN_TEST_END = "2025-10-22"
 
 # Backtest Date Defaults
 # Training window starts May 2025: LME contract naming switched from calendar
@@ -33,8 +33,8 @@ DEFAULT_N_SPLITS = 10
 # Hyperparameters
 DEFAULT_WINDOW_SIZE = 2040
 DEFAULT_STRIDE = 102 
-DEFAULT_BATCH_SIZE_TRAIN = 1
-DEFAULT_BATCH_SIZE_BACKTEST = 1
+DEFAULT_BATCH_SIZE_TRAIN = 32
+DEFAULT_BATCH_SIZE_BACKTEST = DEFAULT_BATCH_SIZE_TRAIN
 DEFAULT_EPOCHS = 256
 DEFAULT_LR = 1e-3
 DEFAULT_SEED = 42
@@ -48,7 +48,7 @@ DEFAULT_CACHE_DIR = "/rds/general/user/hq122/ephemeral/cache"
 # =========================================================================
 # Backtest: Neural Model Flags (GraphTransformer default True, others False)
 # =========================================================================
-DEFAULT_USE_GRAPH_TRANSFORMER = False
+DEFAULT_USE_GRAPH_TRANSFORMER = True
 DEFAULT_USE_GRAPH_FACTOR_TRANSFORMER = False
 DEFAULT_USE_TRANSFORMER = False
 DEFAULT_USE_SIMPLE_NN = False
@@ -71,7 +71,7 @@ DEFAULT_USE_ORACLE_AVG = True
 # =========================================================================
 # Backtest: Neural Model Checkpoint Paths
 # =========================================================================
-DEFAULT_CHECKPOINT_GRAPH_TRANSFORMER = "/rds/general/user/hq122/home/ArticLake_Covar/model_weights/GraphTransformer_w1024_s128_b1_20260430_000030_best.pt"
+DEFAULT_CHECKPOINT_GRAPH_TRANSFORMER = "/rds/general/user/hq122/home/ArticLake_Covar/model_weights/GraphTransformer_w2040_t102_s102_bar5min_m5t10_Combined_Stein_p1.0_r1.0_20260502_175621_best.pt"
 DEFAULT_CHECKPOINT_GRAPH_FACTOR_TRANSFORMER = "/rds/general/user/hq122/home/ArticLake_Covar/model_weights/GraphFactorTransformer_w2040_t102_s102_bar5min_m5t3_Stein_20260502_011013_best.pt"
 DEFAULT_CHECKPOINT_TRANSFORMER = "model_weights/transformer.pt"
 DEFAULT_CHECKPOINT_SIMPLE_NN = "model_weights/simple_nn.pt"
