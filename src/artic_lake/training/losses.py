@@ -414,5 +414,24 @@ class WeightedOffDiagonalLoss(torch.nn.Module):
 
         # Apply weights to MSE
         weighted_loss = (element_mse * weights).mean()
-        
+
         return weighted_loss
+
+
+class EigenvalueBarrierLoss(nn.Module):
+    """Hinge barrier on minimum eigenvalue of predicted correlation matrix.
+
+    Penalises samples where the minimum eigenvalue of the predicted matrix
+    falls below `tau`, encouraging a well-conditioned positive-definite output.
+
+    L = mean(relu(tau - lambda_min(pred)))
+    """
+
+    def __init__(self, tau: float = 0.05):
+        super().__init__()
+        self.tau = tau
+
+    def forward(self, pred: torch.Tensor, _target: torch.Tensor) -> torch.Tensor:
+        eigvals = torch.linalg.eigvalsh(pred)  # (batch, n), ascending order
+        min_eigvals = eigvals[:, 0]             # (batch,)
+        return torch.mean(F.relu(self.tau - min_eigvals))

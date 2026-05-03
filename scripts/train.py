@@ -59,7 +59,7 @@ from artic_lake.config.constants import (
     DEFAULT_TARGET_HORIZON,
 )
 
-from artic_lake.training.losses import WeightedOffDiagonalLoss, GMVPortfolioLoss, WeightedSumLoss, PrecisionL1Loss
+from artic_lake.training.losses import WeightedOffDiagonalLoss, GMVPortfolioLoss, WeightedSumLoss, PrecisionL1Loss, EigenvalueBarrierLoss
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -80,9 +80,11 @@ def build_loss_module(name: str, args) -> torch.nn.Module:
         )
     elif name == "GMVPortfolio":
         return GMVPortfolioLoss(eps=args.gmv_eps, scale_by_n=not args.no_scale_by_n)
+    elif name == "EigenvalueBarrier":
+        return EigenvalueBarrierLoss(tau=args.eigen_barrier_tau)
     else:
         raise ValueError(
-            f"Unknown loss '{name}'. Valid: OffDiagonal, FisherZHuber, Stein, WeightedOffDiagonal, GMVPortfolio"
+            f"Unknown loss '{name}'. Valid: OffDiagonal, FisherZHuber, Stein, WeightedOffDiagonal, GMVPortfolio, EigenvalueBarrier"
         )
 
 
@@ -488,12 +490,12 @@ if __name__ == "__main__":
     parser.add_argument("--loss_threshold", type=float, default=0.05, help="Threshold for WeightedOffDiagonal loss")
     parser.add_argument("--active_weight", type=float, default=10.0, help="Weight for active elements in WeightedOffDiagonal loss")
     parser.add_argument("--base_weight", type=float, default=1.0, help="Weight for inactive elements in WeightedOffDiagonal loss")
-    parser.add_argument("--losses", type=str, nargs="+", default=["Stein", "GMVPortfolio"],
+    parser.add_argument("--losses", type=str, nargs="+", default=["Stein", "GMVPortfolio","EigenvalueBarrier"],
                         metavar="LOSS_NAME",
                         help="Space-separated list of loss names for multi-loss mode (e.g. --losses GMVPortfolio Stein OffDiagonal). "
-                             "Valid: OffDiagonal FisherZHuber Stein WeightedOffDiagonal GMVPortfolio. "
+                             "Valid: OffDiagonal FisherZHuber Stein WeightedOffDiagonal GMVPortfolio EigenvalueBarrier. "
                              "Use with --loss_weights. Takes precedence over --loss/--portfolio_weight.")
-    parser.add_argument("--loss_weights", type=float, nargs="+", default=[1.0, 1.0],
+    parser.add_argument("--loss_weights", type=float, nargs="+", default=[1.0, 1.0, 0.1],
                         metavar="W",
                         help="Space-separated weights for each loss in --losses (same order). Defaults to 1.0 for each.")
 
@@ -502,6 +504,9 @@ if __name__ == "__main__":
     parser.add_argument("--recon_weight", type=float, default=1.0, help="Weight for reconstruction loss term when using --portfolio_weight > 0")
     parser.add_argument("--gmv_eps", type=float, default=1e-4, help="Tikhonov epsilon for matrix regularisation in GMVPortfolioLoss")
     parser.add_argument("--no_scale_by_n", action="store_true", default=False, help="Disable n-asset dimensional scaling in GMVPortfolioLoss")
+    parser.add_argument("--eigen_barrier_tau", type=float, default=0.05,
+                        help="Minimum eigenvalue threshold tau for EigenvalueBarrierLoss. "
+                             "Penalises lambda_min(C_pred) < tau via relu hinge. Only used when EigenvalueBarrier is in --losses.")
     parser.add_argument("--precision_l1", type=float, default=1.0,
                         help="Lambda for PrecisionL1Loss sparsity regularizer on off-diagonal precision matrix. "
                              "Only used with --model GraphFactorTransformer. 0 = disabled.")
