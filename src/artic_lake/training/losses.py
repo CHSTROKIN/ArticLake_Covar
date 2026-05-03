@@ -362,6 +362,24 @@ class WeightedSumLoss(nn.Module):
         return dict(self._last_components)
 
 
+class PrecisionL1Loss(nn.Module):
+    """L1 sparsity penalty on the off-diagonal precision matrix elements.
+
+    Reads model.last_precision_off_diag cached during GraphFactorTransformer.forward().
+    Acts as a model regularizer (forward takes the model, not pred/target) — pass it
+    to Trainer as model_regularizer, not as the main criterion.
+    """
+
+    def __init__(self, lambda_l1: float = 0.01):
+        super().__init__()
+        self.lambda_l1 = lambda_l1
+
+    def forward(self, model: nn.Module) -> torch.Tensor:
+        if not hasattr(model, "last_precision_off_diag"):
+            return torch.tensor(0.0, device=next(model.parameters()).device)
+        return self.lambda_l1 * torch.mean(torch.abs(model.last_precision_off_diag))
+
+
 class WeightedOffDiagonalLoss(torch.nn.Module):
     """
     Weighted off-diagonal loss.

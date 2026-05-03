@@ -59,6 +59,7 @@ class Trainer:
         device: str = "cuda",
         checkpoint_dir: Optional[Path] = None,
         criterion: Optional[nn.Module] = None,
+        model_regularizer: Optional[nn.Module] = None,
     ):
         self.model = model.to(device)
         self.train_loader = train_loader
@@ -88,6 +89,9 @@ class Trainer:
         else:
             logger.info(f"We are using: {criterion} as loss")
         self.criterion = criterion if criterion is not None else OffDiagonalLoss()
+        self.model_regularizer = model_regularizer
+        if model_regularizer is not None:
+            logger.info(f"Model regularizer: {model_regularizer}")
 
 
         self.use_wandb = use_wandb and WANDB_AVAILABLE
@@ -160,23 +164,26 @@ class Trainer:
                 self.optimizer.zero_grad()
                 pred = self.model(X_prepared)
                 loss = self.criterion(pred, Y)
-                
+                if self.model_regularizer is not None:
+                    reg_loss = self.model_regularizer(self.model)
+                    loss = loss + reg_loss
+
                 if torch.isnan(loss):
                     logger.error("NaN loss detected! Saving debug state...")
                     save_dir = self.checkpoint_dir if self.checkpoint_dir else Path(".")
                     save_path = save_dir / f"nan_debug_state_{self.run_timestamp}.pt"
                     debug_state = {
-                        "X_raw": X.cpu(),                      
-                        "X_prepared": X_prepared.cpu(),        
-                        "Y": Y.cpu(),                         
-                        "pred": pred.detach().cpu(),           
+                        "X_raw": X.cpu(),
+                        "X_prepared": X_prepared.cpu(),
+                        "Y": Y.cpu(),
+                        "pred": pred.detach().cpu(),
                         "model_state_dict": self.model.state_dict(),
                         "optimizer_state_dict": self.optimizer.state_dict(),
                     }
                     torch.save(debug_state, save_path)
                     logger.error(f"Debug state successfully saved to: {save_path}")
                     raise ValueError(f"Training aborted due to NaN loss. Debug state saved at {save_path}")
-                    
+
                 loss.backward()
                 torch.nn.utils.clip_grad_norm_(self.model.parameters(), max_norm=1.0)
                 self.optimizer.step()
@@ -239,10 +246,12 @@ class Trainer:
             X, Y = X.to(self.device), Y.to(self.device)
             X_prepared = self._prepare_input(X)
             pred = self.model(X_prepared)
-            
+
             batch_size = X.size(0)
             loss = self.criterion(pred, Y)
-            
+            if self.model_regularizer is not None:
+                loss = loss + self.model_regularizer(self.model)
+
             total_loss += loss.item() * batch_size
             total_samples += batch_size
 

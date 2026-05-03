@@ -59,7 +59,7 @@ from artic_lake.config.constants import (
     DEFAULT_TARGET_HORIZON,
 )
 
-from artic_lake.training.losses import WeightedOffDiagonalLoss, GMVPortfolioLoss, WeightedSumLoss
+from artic_lake.training.losses import WeightedOffDiagonalLoss, GMVPortfolioLoss, WeightedSumLoss, PrecisionL1Loss
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -294,6 +294,15 @@ def main(args):
         criterion = build_loss_module(args.loss, args)
         loss_name = args.loss
 
+    # Optional model regularizer (GraphFactorTransformer only)
+    model_regularizer = None
+    if args.precision_l1 > 0.0:
+        if args.model != "GraphFactorTransformer":
+            logger.warning("--precision_l1 is only supported for GraphFactorTransformer; ignoring.")
+        else:
+            model_regularizer = PrecisionL1Loss(lambda_l1=args.precision_l1)
+            logger.info(f"PrecisionL1Loss enabled: lambda_l1={args.precision_l1}")
+
     # Collect model/data params that identify this run — embedded in the
     # checkpoint filename and logged to WandB so every artefact is self-describing.
     model_params = {
@@ -325,6 +334,7 @@ def main(args):
         device=device,
         checkpoint_dir=Path(args.checkpoint_dir) if args.checkpoint_dir else None,
         criterion=criterion,
+        model_regularizer=model_regularizer,
     )
 
     # Train
@@ -492,6 +502,9 @@ if __name__ == "__main__":
     parser.add_argument("--recon_weight", type=float, default=1.0, help="Weight for reconstruction loss term when using --portfolio_weight > 0")
     parser.add_argument("--gmv_eps", type=float, default=1e-4, help="Tikhonov epsilon for matrix regularisation in GMVPortfolioLoss")
     parser.add_argument("--no_scale_by_n", action="store_true", default=False, help="Disable n-asset dimensional scaling in GMVPortfolioLoss")
+    parser.add_argument("--precision_l1", type=float, default=1.0,
+                        help="Lambda for PrecisionL1Loss sparsity regularizer on off-diagonal precision matrix. "
+                             "Only used with --model GraphFactorTransformer. 0 = disabled.")
 
     # Options
     parser.add_argument("--wandb", action="store_true", default=True)
