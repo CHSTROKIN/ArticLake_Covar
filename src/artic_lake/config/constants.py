@@ -67,12 +67,14 @@ DEFAULT_USE_QIS = True
 DEFAULT_USE_HIST_AVG_HY = True
 DEFAULT_USE_HIST_AVG_BASIC = True
 DEFAULT_USE_ORACLE_AVG = True
+DEFAULT_USE_PREV_DAY_HY = True
+DEFAULT_USE_IDENTITY = True
 
 # =========================================================================
 # Backtest: Neural Model Checkpoint Paths
 # =========================================================================
-DEFAULT_CHECKPOINT_GRAPH_TRANSFORMER = "/rds/general/user/hq122/home/ArticLake_Covar/model_weights/GraphTransformer_w2040_t102_s102_bar5min_m5t10_Combined_Stein_p1.0_r1.0_20260502_175621_best.pt"
-DEFAULT_CHECKPOINT_GRAPH_FACTOR_TRANSFORMER = "/rds/general/user/hq122/home/ArticLake_Covar/model_weights/GraphFactorTransformer_w2040_t102_s102_bar5min_m5t10_Steinx1.0+GMVPortfoliox1.0_20260503_005825_best.pt"
+DEFAULT_CHECKPOINT_GRAPH_TRANSFORMER = "/rds/general/user/hq122/home/ArticLake_Covar/model_weights/GraphTransformer_w2040_t102_s102_bar5min_m5t10_GMVPortfoliox2.0+EigenvalueBarrierx0.25+WeightedOffDiagonalx1.0_20260503_154128_best.pt"
+DEFAULT_CHECKPOINT_GRAPH_FACTOR_TRANSFORMER = "/rds/general/user/hq122/home/ArticLake_Covar/model_weights/GraphFactorTransformer_w2040_t102_s102_bar5min_m5t10_Steinx1.0+GMVPortfoliox1.0+EigenvalueBarrierx0.1_20260503_015510_best.pt"
 DEFAULT_CHECKPOINT_TRANSFORMER = "model_weights/transformer.pt"
 DEFAULT_CHECKPOINT_SIMPLE_NN = "model_weights/simple_nn.pt"
 DEFAULT_CHECKPOINT_NEURAL_COV = "model_weights/neural_cov.pt"

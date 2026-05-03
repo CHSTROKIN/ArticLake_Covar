@@ -317,7 +317,8 @@ class GMVPortfolioLoss(nn.Module):
         ones = torch.ones(batch_size, n, 1, dtype=pred.dtype, device=device)
         sol = torch.linalg.solve(pred_reg, ones)                              # (batch, n, 1)
         denom = torch.bmm(ones.transpose(1, 2), sol).view(batch_size).clamp(min=self.eps)
-        w = sol.squeeze(-1) / denom.unsqueeze(-1)                             # (batch, n)
+        w = sol.squeeze(-1) / denom.unsqueeze(-1)  
+        w = torch.clamp(w, min=-10.0, max=10.0)# (batch, n)
 
         # Realized portfolio variance: w^T @ target_reg @ w
         port_var = torch.bmm(

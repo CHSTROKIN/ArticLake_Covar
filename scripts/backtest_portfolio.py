@@ -45,7 +45,7 @@ from artic_lake.models import (
     HARDRDBaseline,
 )
 from artic_lake.models.vhar import VHARBaseline
-from artic_lake.models.average import AverageOracleBaseline, HistoricalAverageBaseline, HistoricalBasicBaseline
+from artic_lake.models.average import AverageOracleBaseline, HistoricalAverageBaseline, HistoricalBasicBaseline, PreviousDayHYBaseline, IdentityBaseline
 from artic_lake.models.naive_baseline import MLEBaseline, LSBaseline, QISBaseline
 from artic_lake.config.constants import (
     DEFAULT_ASSETS,
@@ -79,6 +79,8 @@ from artic_lake.config.constants import (
     DEFAULT_USE_HIST_AVG_HY,
     DEFAULT_USE_HIST_AVG_BASIC,
     DEFAULT_USE_ORACLE_AVG,
+    DEFAULT_USE_PREV_DAY_HY,
+    DEFAULT_USE_IDENTITY,
     DEFAULT_CHECKPOINT_GRAPH_TRANSFORMER,
     DEFAULT_CHECKPOINT_GRAPH_FACTOR_TRANSFORMER,
     DEFAULT_CHECKPOINT_TRANSFORMER,
@@ -347,6 +349,14 @@ def build_active_models(args, n_assets, n_metals, n_tenors, window_size, device)
     if args.use_oracle_avg:
         models["OracleAvg"] = AverageOracleBaseline()
         logger.info("Oracle Average baseline activated.")
+
+    if args.use_prev_day_hy:
+        models["PrevDayHY"] = PreviousDayHYBaseline()
+        logger.info("PreviousDayHY (lag-1 rolling) baseline activated.")
+
+    if args.use_identity:
+        models["Identity"] = IdentityBaseline()
+        logger.info("Identity baseline activated.")
 
     if not models:
         logger.warning("No models activated! GraphTransformer is enabled by default, please ensure its checkpoint exists.")
@@ -634,6 +644,11 @@ def main(args):
                 except Exception as e:
                     logger.error(f"Error running inference for {model_name} on sample {sample_idx}: {e}")
                     continue
+
+            # Advance stateful baselines (e.g. PrevDayHY) with the true correlation
+            for model in models.values():
+                if hasattr(model, "update"):
+                    model.update(true_corr_mat)
 
             # Equal weight strategy
             w_eq = get_equal_weights(n_assets)
@@ -928,6 +943,18 @@ if __name__ == "__main__":
         default=DEFAULT_USE_ORACLE_AVG,
         help="Enable Oracle Average baseline (theoretical upper bound)",
     )
+    parser.add_argument(
+        "--use_prev_day_hy",
+        action="store_true",
+        default=DEFAULT_USE_PREV_DAY_HY,
+        help="Enable PreviousDayHY baseline: lag-1 rolling HY estimator",
+    )
+    parser.add_argument(
+        "--use_identity",
+        action="store_true",
+        default=DEFAULT_USE_IDENTITY,
+        help="Enable Identity baseline: always predicts the identity correlation matrix",
+    )
 
     # =========================================================================
     # Checkpoint Paths (NEW)
@@ -1051,7 +1078,7 @@ if __name__ == "__main__":
         "--heatmap_models",
         type=str,
         nargs="*",
-        default=["GraphTransformer"],
+        default=["GraphFactorTransformer"],
         metavar="MODEL",
         help=(
             "Models to generate paired heatmaps and GIF for (space-separated). "

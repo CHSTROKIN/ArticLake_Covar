@@ -112,3 +112,45 @@ class HistoricalBasicBaseline(AverageOracleBaseline):
     # Keep legacy name for backward compatibility
     def fit_from_returns(self, returns: np.ndarray) -> "HistoricalBasicBaseline":
         return self.fit(returns)
+
+
+# ==========================================
+# 7. Previous-Day HY Baseline (Lag-1 Rolling)
+# ==========================================
+class PreviousDayHYBaseline:
+    """Predicts next period's correlation as the most recently observed HY estimate.
+
+    On the first sample (no history yet) falls back to the identity matrix.
+    Call update(corr) after each sample to advance the internal state.
+    """
+
+    def __init__(self):
+        self._last_corr = None
+
+    def predict(self, x) -> torch.Tensor:
+        batch = x.shape[0]
+        n = x.shape[-1] if (isinstance(x, torch.Tensor) and x.dim() == 3) else x.shape[-1]
+        if self._last_corr is None:
+            mat = torch.eye(n, dtype=torch.float32)
+        else:
+            mat = torch.as_tensor(self._last_corr, dtype=torch.float32)
+        return mat.unsqueeze(0).expand(batch, -1, -1)
+
+    def update(self, corr: np.ndarray) -> None:
+        self._last_corr = corr.copy()
+
+
+# ==========================================
+# 8. Identity Baseline (Inverse Risk / Equal Vol)
+# ==========================================
+class IdentityBaseline:
+    """Always predicts the identity correlation matrix.
+
+    Equivalent to assuming all assets have equal and uncorrelated volatility.
+    Serves as the simplest possible covariance model (inverse-risk weighting).
+    """
+
+    def predict(self, x) -> torch.Tensor:
+        batch = x.shape[0]
+        n = x.shape[-1] if (isinstance(x, torch.Tensor) and x.dim() == 3) else x.shape[-1]
+        return torch.eye(n, dtype=torch.float32).unsqueeze(0).expand(batch, -1, -1)

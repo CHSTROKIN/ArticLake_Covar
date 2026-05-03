@@ -9,6 +9,7 @@ from .har_drd import HARDRDBaseline
 from .neural_cov_cleaner import NeuralCovarianceCleaner, NeuralCovPredictor
 from .gat import GraphAttention
 from .graph_factor_transformer import GraphFactorTransformer
+from .average import AverageOracleBaseline, HistoricalAverageBaseline, HistoricalBasicBaseline, PreviousDayHYBaseline, IdentityBaseline
 __all__ = [
     "BaseModel",
     "PSDDecoder",
