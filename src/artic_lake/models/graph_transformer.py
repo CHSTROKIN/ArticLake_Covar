@@ -62,8 +62,8 @@ class GraphTransformer(BaseModel):
         self.decoder_mlp = nn.Sequential(
             nn.Linear(self.d_model, self.d_model // 2),
             nn.GELU(),
-            # Dropout to mitigate overfitting
-            nn.Dropout(0.2),
+            # # Dropout to mitigate overfitting
+            # nn.Dropout(0.2),
             nn.Linear(self.d_model // 2, 1)
         )
 
@@ -93,7 +93,7 @@ class GraphTransformer(BaseModel):
 
         x_reshaped = x.permute(0, 2, 1, 3).reshape(b * n, t_win, f)
         H_all, _ = self.time_encoder(x_reshaped) 
-        H = H_all.reshape(b, n, t_win, self.d_model)
+        H = H_all.reshape(b, n, t_win, self.d_model) # B, N, T, D
         
         metal_ids = (torch.arange(n, device=x.device) // self.n_tenors).long()
         tenor_ids = (torch.arange(n, device=x.device) % self.n_tenors).long()
@@ -111,8 +111,8 @@ class GraphTransformer(BaseModel):
         
         # Inject lag/time information
         pe = self.lag_pe[:, :, -actual_l_max:, :]
-        K = K + pe
         V = K # Carry timestamp information into V as well
+        K = K + pe 
 
         A_attn = torch.einsum('b i d, b j l d -> b i j l', Q_proj, K) / math.sqrt(self.d_model)
         W = torch.softmax(A_attn, dim=-1)

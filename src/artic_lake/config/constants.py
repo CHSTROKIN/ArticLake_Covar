@@ -1,6 +1,7 @@
 # Data Defaults
 DEFAULT_ASSETS = ["Copper (Cu)", "Aluminum (Al)", "Nickel (Ni)", "Lead (Pb)", "Zinc (Zn)"]
 DEFAULT_ARROW_PATH = "dataset/*.arrow"
+DEFAULT_ARROW_PATH_2 = "dataset_2/*.arrow"
 DEFAULT_BAR_SIZE_TRAIN = "5min"
 DEFAULT_BAR_SIZE_BACKTEST = "5min"
 DEFAULT_OUTPUT_DIR = "data_metals"
@@ -25,7 +26,7 @@ BACKTEST_TEST_START = "2025-10-02"
 BACKTEST_TEST_END = "2025-12-22"
 
 # Model Defaults
-DEFAULT_MODEL = "GraphFactorTransformer"
+DEFAULT_MODEL = "GraphTransformer"
 DEFAULT_N_METALS = 5
 DEFAULT_N_TENORS = 10
 DEFAULT_N_SPLITS = 10
@@ -37,7 +38,7 @@ DEFAULT_BATCH_SIZE_TRAIN = 16
 DEFAULT_BATCH_SIZE_BACKTEST = DEFAULT_BATCH_SIZE_TRAIN
 DEFAULT_EPOCHS = 256
 DEFAULT_LR = 1e-3
-DEFAULT_SEED = 42
+DEFAULT_SEED = 256
 DEFAULT_TARGET_HORIZON = 102
 
 
@@ -48,8 +49,11 @@ DEFAULT_CACHE_DIR = "/rds/general/user/hq122/ephemeral/cache"
 # =========================================================================
 # Backtest: Neural Model Flags (GraphTransformer default True, others False)
 # =========================================================================
-DEFAULT_USE_GRAPH_TRANSFORMER = False
-DEFAULT_USE_GRAPH_FACTOR_TRANSFORMER = True
+DEFAULT_USE_GRAPH_TRANSFORMER = True
+DEFAULT_USE_GRAPH_TRANSFORMER_ABALATION = True
+DEFAULT_USE_GRAPH_TRANSFORMER_ABALATION_AVERAGE = True
+DEFAULT_USE_GRAPH_TRANSFORMER_ABALATION_AXIAL = True
+DEFAULT_USE_GRAPH_FACTOR_TRANSFORMER = False
 DEFAULT_USE_TRANSFORMER = False
 DEFAULT_USE_SIMPLE_NN = False
 DEFAULT_USE_NEURAL_COV = False
@@ -64,17 +68,21 @@ DEFAULT_USE_VHAR = True
 DEFAULT_USE_MLE = True
 DEFAULT_USE_LS = True
 DEFAULT_USE_QIS = True
-DEFAULT_USE_HIST_AVG_HY = True
-DEFAULT_USE_HIST_AVG_BASIC = True
-DEFAULT_USE_ORACLE_AVG = True
+DEFAULT_USE_HIST_AVG_HY = False
+DEFAULT_USE_HIST_AVG_BASIC = False
+DEFAULT_USE_ORACLE_AVG = False
 DEFAULT_USE_PREV_DAY_HY = True
-DEFAULT_USE_IDENTITY = True
+DEFAULT_USE_IDENTITY = False
 
 # =========================================================================
 # Backtest: Neural Model Checkpoint Paths
 # =========================================================================
 DEFAULT_CHECKPOINT_GRAPH_TRANSFORMER = "/rds/general/user/hq122/home/ArticLake_Covar/model_weights/GraphTransformer_w2040_t102_s102_bar5min_m5t10_GMVPortfoliox2.0+EigenvalueBarrierx0.25+WeightedOffDiagonalx1.0_20260503_154128_best.pt"
 DEFAULT_CHECKPOINT_GRAPH_FACTOR_TRANSFORMER = "/rds/general/user/hq122/home/ArticLake_Covar/model_weights/GraphFactorTransformer_w2040_t102_s102_bar5min_m5t10_Steinx1.0+GMVPortfoliox1.0+EigenvalueBarrierx0.1_20260503_015510_best.pt"
+DEFAULT_CHECKPOINT_GRAPH_TRANSFORMER_ABLATION= "/rds/general/user/hq122/home/ArticLake_Covar/model_weights/GraphTransformerAbalation_w2040_t102_s102_bar5min_m5t10_GMVPortfoliox2.0+EigenvalueBarrierx0.25+WeightedOffDiagonalx1.0_20260504_130216_best.pt"
+DEFAULT_CHECKPOINT_GRAPH_TRANSFORMER_ABLATION_AVERAGE = "/rds/general/user/hq122/home/ArticLake_Covar/model_weights/GraphTransformerAbalationAverage_w2040_t102_s102_bar5min_m5t10_GMVPortfoliox2.0+EigenvalueBarrierx0.25+WeightedOffDiagonalx1.0_20260504_142559_best.pt"
+DEFAULT_CHECKPOINT_GRAPH_TRANSFORMER_ABLATION_AXIAL = "/rds/general/user/hq122/home/ArticLake_Covar/model_weights/GraphAblationTransformerAxial_w2040_t102_s102_bar5min_m5t10_GMVPortfoliox2.0+EigenvalueBarrierx0.25+WeightedOffDiagonalx1.0_20260504_135219_best.pt"
+
 DEFAULT_CHECKPOINT_TRANSFORMER = "model_weights/transformer.pt"
 DEFAULT_CHECKPOINT_SIMPLE_NN = "model_weights/simple_nn.pt"
 DEFAULT_CHECKPOINT_NEURAL_COV = "model_weights/neural_cov.pt"

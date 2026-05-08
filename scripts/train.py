@@ -23,6 +23,9 @@ from artic_lake.models import (
     GraphFactorTransformer,
     EWMABaseline,
     DCCGARCHBaseline,
+    GraphTransformerAbalation,
+    GraphTransformerAbalationAverage,
+    GraphAblationTransformerAxial,
 )
 from artic_lake.training import Trainer, compare_with_baseline
 from artic_lake.training.losses import OffDiagonalLoss, FisherZHuberLoss, SteinLoss
@@ -235,6 +238,66 @@ def main(args):
             d_model=64,
             n_head=4,
             rank=4,
+            n_features=n_features,
+            device=device,
+        )
+    elif args.model == "GraphTransformerAbalation":
+        n_metals = args.n_metals
+        n_tenors = args.n_tenors
+        if n_metals * n_tenors != n_assets:
+            logger.warning(
+                f"args.n_metals ({n_metals}) * args.n_tenors ({n_tenors}) != n_assets ({n_assets}). Overriding to n_metals={n_assets}, n_tenors=1."
+            )
+            n_metals = n_assets
+            n_tenors = 1
+
+        model = GraphTransformerAbalation(
+            n_metals=n_metals,
+            n_tenors=n_tenors,
+            window_size=args.window_size,
+            d_model=64,
+            n_head=4,
+            rank=4,
+            n_features=n_features,
+            device=device,
+        )
+    elif args.model == "GraphTransformerAbalationAverage":
+        n_metals = args.n_metals
+        n_tenors = args.n_tenors
+        if n_metals * n_tenors != n_assets:
+            logger.warning(
+                f"args.n_metals ({n_metals}) * args.n_tenors ({n_tenors}) != n_assets ({n_assets}). Overriding to n_metals={n_assets}, n_tenors=1."
+            )
+            n_metals = n_assets
+            n_tenors = 1
+
+        model = GraphTransformerAbalationAverage(
+            n_metals=n_metals,
+            n_tenors=n_tenors,
+            window_size=args.window_size,
+            d_model=64,
+            n_head=4,
+            rank=4,
+            n_features=n_features,
+            device=device,
+        )
+    elif args.model == "GraphAblationTransformerAxial":
+        n_metals = args.n_metals
+        n_tenors = args.n_tenors
+        if n_metals * n_tenors != n_assets:
+            logger.warning(
+                f"args.n_metals ({n_metals}) * args.n_tenors ({n_tenors}) != n_assets ({n_assets}). Overriding to n_metals={n_assets}, n_tenors=1."
+            )
+            n_metals = n_assets
+            n_tenors = 1
+
+        model = GraphAblationTransformerAxial(
+            n_metals=n_metals,
+            n_tenors=n_tenors,
+            window_size=args.window_size,
+            d_model=64,
+            n_head=4,
+            rank=10,
             n_features=n_features,
             device=device,
         )
@@ -454,7 +517,8 @@ if __name__ == "__main__":
         "--model",
         type=str,
         default=DEFAULT_MODEL,
-        choices=["SimpleNN", "Transformer", "GraphTransformer", "GraphFactorTransformer"],
+        choices=["SimpleNN", "Transformer", "GraphTransformer", "GraphFactorTransformer",
+                 "GraphTransformerAbalation", "GraphTransformerAbalationAverage", "GraphAblationTransformerAxial"],
     )
     parser.add_argument("--n_metals", type=int, default=DEFAULT_N_METALS)
     parser.add_argument("--n_tenors", type=int, default=DEFAULT_N_TENORS)

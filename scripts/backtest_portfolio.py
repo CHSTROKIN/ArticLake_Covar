@@ -43,6 +43,9 @@ from artic_lake.models import (
     DCCGARCHBaseline,
     NeuralCovPredictor,
     HARDRDBaseline,
+    GraphTransformerAbalation,
+    GraphTransformerAbalationAverage,
+    GraphAblationTransformerAxial,
 )
 from artic_lake.models.vhar import VHARBaseline
 from artic_lake.models.average import AverageOracleBaseline, HistoricalAverageBaseline, HistoricalBasicBaseline, PreviousDayHYBaseline, IdentityBaseline
@@ -65,6 +68,7 @@ from artic_lake.config.constants import (
     DEFAULT_N_SPLITS,
     DEFAULT_TARGET_HORIZON,
     DEFAULT_USE_GRAPH_TRANSFORMER,
+    DEFAULT_USE_GRAPH_TRANSFORMER_ABALATION,
     DEFAULT_USE_GRAPH_FACTOR_TRANSFORMER,
     DEFAULT_USE_TRANSFORMER,
     DEFAULT_USE_SIMPLE_NN,
@@ -95,6 +99,12 @@ from artic_lake.config.constants import (
     DEFAULT_EWMA_ALPHA,
     DEFAULT_EPOCHS,
     DEFAULT_LR,
+    DEFAULT_ARROW_PATH_2,
+    DEFAULT_CHECKPOINT_GRAPH_TRANSFORMER_ABLATION,
+    DEFAULT_USE_GRAPH_TRANSFORMER_ABALATION_AVERAGE,
+    DEFAULT_USE_GRAPH_TRANSFORMER_ABALATION_AXIAL,
+    DEFAULT_CHECKPOINT_GRAPH_TRANSFORMER_ABLATION_AVERAGE,
+    DEFAULT_CHECKPOINT_GRAPH_TRANSFORMER_ABLATION_AXIAL,
 )
 
 logging.basicConfig(level=logging.INFO)
@@ -225,6 +235,102 @@ def build_active_models(args, n_assets, n_metals, n_tenors, window_size, device)
             logger.info("GraphFactorTransformer loaded successfully.")
         else:
             logger.warning(f"GraphFactorTransformer checkpoint not found at {checkpoint_path}, skipping.")
+    
+    if args.use_graph_transformer_ablation:
+        checkpoint_path = args.checkpoint_graph_transformer_ablation
+        if checkpoint_path and Path(checkpoint_path).exists():
+            logger.info(f"Loading GraphTransformer Abaltion from {checkpoint_path}...")
+            checkpoint = torch.load(checkpoint_path, map_location=device)
+            _validate_checkpoint_params(checkpoint_path, checkpoint, args, "GraphTransformerAbalation", n_assets)
+            state_dict = (
+                checkpoint["model_state_dict"] if "model_state_dict" in checkpoint else checkpoint
+            )
+
+            n_features = 4
+            if "time_encoder.weight_ih_l0" in state_dict:
+                n_features = state_dict["time_encoder.weight_ih_l0"].shape[1]
+
+            model = GraphTransformerAbalation(
+                n_metals=n_metals,
+                n_tenors=n_tenors,
+                window_size=window_size,
+                d_model=64,
+                n_head=4,
+                rank=4,
+                n_features=n_features,
+                device=device,
+            )
+            model.load_state_dict(state_dict)
+            model.to(device)
+            model.eval()
+            models["GraphTransformerAbalation"] = model
+            logger.info("GraphTransformerAbalation loaded successfully.")
+        else:
+            logger.warning(f"GraphTransformerAbalation checkpoint not found at {checkpoint_path}, skipping.")
+
+    if args.use_graph_transformer_ablation_average:
+        checkpoint_path = args.checkpoint_graph_transformer_ablation_average
+        if checkpoint_path and Path(checkpoint_path).exists():
+            logger.info(f"Loading GraphTransformerAbalationAverage from {checkpoint_path}...")
+            checkpoint = torch.load(checkpoint_path, map_location=device)
+            _validate_checkpoint_params(checkpoint_path, checkpoint, args, "GraphTransformerAbalationAverage", n_assets)
+            state_dict = (
+                checkpoint["model_state_dict"] if "model_state_dict" in checkpoint else checkpoint
+            )
+
+            n_features = 4
+            if "time_encoder.weight_ih_l0" in state_dict:
+                n_features = state_dict["time_encoder.weight_ih_l0"].shape[1]
+
+            model = GraphTransformerAbalationAverage(
+                n_metals=n_metals,
+                n_tenors=n_tenors,
+                window_size=window_size,
+                d_model=64,
+                n_head=4,
+                rank=4,
+                n_features=n_features,
+                device=device,
+            )
+            model.load_state_dict(state_dict)
+            model.to(device)
+            model.eval()
+            models["GraphTransformerAbalationAverage"] = model
+            logger.info("GraphTransformerAbalationAverage loaded successfully.")
+        else:
+            logger.warning(f"GraphTransformerAbalationAverage checkpoint not found at {checkpoint_path}, skipping.")
+
+    if args.use_graph_transformer_ablation_axial:
+        checkpoint_path = args.checkpoint_graph_transformer_ablation_axial
+        if checkpoint_path and Path(checkpoint_path).exists():
+            logger.info(f"Loading GraphAblationTransformerAxial from {checkpoint_path}...")
+            checkpoint = torch.load(checkpoint_path, map_location=device)
+            _validate_checkpoint_params(checkpoint_path, checkpoint, args, "GraphAblationTransformerAxial", n_assets)
+            state_dict = (
+                checkpoint["model_state_dict"] if "model_state_dict" in checkpoint else checkpoint
+            )
+
+            n_features = 8
+            if "time_encoder.weight_ih_l0" in state_dict:
+                n_features = state_dict["time_encoder.weight_ih_l0"].shape[1]
+
+            model = GraphAblationTransformerAxial(
+                n_metals=n_metals,
+                n_tenors=n_tenors,
+                window_size=window_size,
+                d_model=64,
+                n_head=4,
+                rank=10,
+                n_features=n_features,
+                device=device,
+            )
+            model.load_state_dict(state_dict)
+            model.to(device)
+            model.eval()
+            models["GraphAblationTransformerAxial"] = model
+            logger.info("GraphAblationTransformerAxial loaded successfully.")
+        else:
+            logger.warning(f"GraphAblationTransformerAxial checkpoint not found at {checkpoint_path}, skipping.")
 
     if args.use_transformer:
         checkpoint_path = args.checkpoint_transformer
@@ -370,8 +476,13 @@ def main(args):
 
     heatmap_model_set = set(args.heatmap_models) if args.heatmap_models else set()
 
+    arrow_path = args.arrow_path
+    if Path(arrow_path).is_dir():
+        arrow_path = str(Path(arrow_path) / "*.arrow")
+        logger.info(f"arrow_path resolved to: {arrow_path}")
+
     fetcher = ArrowDataFetcher(
-        data_path=args.arrow_path, max_tenors=args.n_tenors  # bar_size removed
+        data_path=arrow_path, max_tenors=args.n_tenors  # bar_size removed
     )
     processor = DataProcessor(
         bar_size=args.bar_size,  # bar_size moved here
@@ -803,7 +914,16 @@ if __name__ == "__main__":
         nargs="+",
         default=DEFAULT_ASSETS,
     )
-    parser.add_argument("--arrow_path", type=str, default=DEFAULT_ARROW_PATH)
+    parser.add_argument(
+        "--arrow_path",
+        type=str,
+        default=DEFAULT_ARROW_PATH,
+        help=(
+            "Glob pattern or directory for Arrow data files. "
+            "Pass a directory (e.g. dataset_2) to auto-expand to dataset_2/*.arrow. "
+            f"Alternative dataset pattern: {DEFAULT_ARROW_PATH_2}"
+        ),
+    )
     parser.add_argument("--bar_size", type=str, default=DEFAULT_BAR_SIZE_BACKTEST)
     parser.add_argument("--train_start", type=str, default=BACKTEST_TRAIN_START)
     parser.add_argument("--train_end", type=str, default=BACKTEST_TRAIN_END)
@@ -854,6 +974,24 @@ if __name__ == "__main__":
         action="store_true",
         default=DEFAULT_USE_GRAPH_TRANSFORMER,
         help="Enable GraphTransformer model",
+    )
+    parser.add_argument(
+        "--use_graph_transformer_ablation",
+        action="store_true",
+        default=DEFAULT_USE_GRAPH_TRANSFORMER_ABALATION,
+        help="Enable GraphTransformerAbalation model",
+    )
+    parser.add_argument(
+        "--use_graph_transformer_ablation_average",
+        action="store_true",
+        default=DEFAULT_USE_GRAPH_TRANSFORMER_ABALATION_AVERAGE,
+        help="Enable GraphTransformerAbalationAverage model",
+    )
+    parser.add_argument(
+        "--use_graph_transformer_ablation_axial",
+        action="store_true",
+        default=DEFAULT_USE_GRAPH_TRANSFORMER_ABALATION_AXIAL,
+        help="Enable GraphAblationTransformerAxial model",
     )
     parser.add_argument(
         "--use_graph_factor_transformer",
@@ -972,6 +1110,24 @@ if __name__ == "__main__":
         help="Path to GraphFactorTransformer checkpoint",
     )
     parser.add_argument(
+        "--checkpoint_graph_transformer_ablation",
+        type=str,
+        default=DEFAULT_CHECKPOINT_GRAPH_TRANSFORMER_ABLATION,
+        help="Path to GraphTransformerAbalation checkpoint",
+    )
+    parser.add_argument(
+        "--checkpoint_graph_transformer_ablation_average",
+        type=str,
+        default=DEFAULT_CHECKPOINT_GRAPH_TRANSFORMER_ABLATION_AVERAGE,
+        help="Path to GraphTransformerAbalationAverage checkpoint",
+    )
+    parser.add_argument(
+        "--checkpoint_graph_transformer_ablation_axial",
+        type=str,
+        default=DEFAULT_CHECKPOINT_GRAPH_TRANSFORMER_ABLATION_AXIAL,
+        help="Path to GraphAblationTransformerAxial checkpoint",
+    )
+    parser.add_argument(
         "--checkpoint_transformer",
         type=str,
         default=DEFAULT_CHECKPOINT_TRANSFORMER,
@@ -1078,13 +1234,13 @@ if __name__ == "__main__":
         "--heatmap_models",
         type=str,
         nargs="*",
-        default=["GraphFactorTransformer"],
+        default=[],
         metavar="MODEL",
         help=(
             "Models to generate paired heatmaps and GIF for (space-separated). "
             "Each model saves to data_metals/paired_heatmaps_{model_name}/. "
             "Valid names match the active --use_* model keys, e.g.: "
-            "GraphFactorTransformer GraphTransformer DCC-GARCH LS EWMA HistAvg OracleAvg HAR-DRD VHAR MLE"
+            "GraphTransformerAbalation GraphTransformer DCC-GARCH LS EWMA HistAvg OracleAvg HAR-DRD VHAR MLE"
         ),
     )
     parser.add_argument(
