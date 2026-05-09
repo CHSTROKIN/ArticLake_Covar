@@ -541,12 +541,12 @@ if __name__ == "__main__":
     parser.add_argument("--loss_threshold", type=float, default=0.75, help="Threshold for WeightedOffDiagonal loss")
     parser.add_argument("--active_weight", type=float, default=10.0, help="Weight for active elements in WeightedOffDiagonal loss")
     parser.add_argument("--base_weight", type=float, default=1.0, help="Weight for inactive elements in WeightedOffDiagonal loss")
-    parser.add_argument("--losses", type=str, nargs="+", default=["GMVPortfolio","EigenvalueBarrier", "WeightedOffDiagonal"],
+    parser.add_argument("--losses", type=str, nargs="+", default=["GMVPortfolio"],
                         metavar="LOSS_NAME",
                         help="Space-separated list of loss names for multi-loss mode (e.g. --losses GMVPortfolio Stein OffDiagonal). "
                              "Valid: OffDiagonal FisherZHuber Stein WeightedOffDiagonal GMVPortfolio EigenvalueBarrier. "
                              "Use with --loss_weights. Takes precedence over --loss/--portfolio_weight.")
-    parser.add_argument("--loss_weights", type=float, nargs="+", default=[2.0, 0.25, 1.0],
+    parser.add_argument("--loss_weights", type=float, nargs="+", default=[1.0],
                         metavar="W",
                         help="Space-separated weights for each loss in --losses (same order). Defaults to 1.0 for each.")
 
