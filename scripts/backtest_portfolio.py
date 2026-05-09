@@ -50,6 +50,15 @@ from artic_lake.models import (
 from artic_lake.models.vhar import VHARBaseline
 from artic_lake.models.average import AverageOracleBaseline, HistoricalAverageBaseline, HistoricalBasicBaseline, PreviousDayHYBaseline, IdentityBaseline
 from artic_lake.models.naive_baseline import MLEBaseline, LSBaseline, QISBaseline
+from artic_lake.models.hy_baselines import (
+    HARDRDHYBaseline,
+    VHARHYBaseline,
+    DCCGARCHHYBaseline,
+    EWMAHYBaseline,
+    MLEHYBaseline,
+    LSHYBaseline,
+    QISHYBaseline,
+)
 from artic_lake.config.constants import (
     DEFAULT_ASSETS,
     DEFAULT_ARROW_PATH,
@@ -105,6 +114,13 @@ from artic_lake.config.constants import (
     DEFAULT_USE_GRAPH_TRANSFORMER_ABALATION_AXIAL,
     DEFAULT_CHECKPOINT_GRAPH_TRANSFORMER_ABLATION_AVERAGE,
     DEFAULT_CHECKPOINT_GRAPH_TRANSFORMER_ABLATION_AXIAL,
+    DEFAULT_USE_HAR_DRD_HY,
+    DEFAULT_USE_VHAR_HY,
+    DEFAULT_USE_DCC_GARCH_HY,
+    DEFAULT_USE_EWMA_HY,
+    DEFAULT_USE_MLE_HY,
+    DEFAULT_USE_LS_HY,
+    DEFAULT_USE_QIS_HY,
 )
 
 logging.basicConfig(level=logging.INFO)
@@ -464,6 +480,45 @@ def build_active_models(args, n_assets, n_metals, n_tenors, window_size, device)
         models["Identity"] = IdentityBaseline()
         logger.info("Identity baseline activated.")
 
+    # =========================================================================
+    # Realized-Kernel (HY-style) Baselines
+    # =========================================================================
+    if args.use_har_drd_hy:
+        models["HAR-DRD-HY"] = HARDRDHYBaseline(
+            short_win=args.har_short_win,
+            med_win=args.har_med_win,
+            long_win=args.har_long_win,
+        )
+        logger.info(f"HAR-DRD-HY baseline activated (short={args.har_short_win}, med={args.har_med_win}, long={args.har_long_win}).")
+
+    if args.use_vhar_hy:
+        models["VHAR-HY"] = VHARHYBaseline(
+            short_win=args.vhar_short_win,
+            med_win=args.vhar_med_win,
+            long_win=args.vhar_long_win,
+        )
+        logger.info(f"VHAR-HY baseline activated (short={args.vhar_short_win}, med={args.vhar_med_win}, long={args.vhar_long_win}).")
+
+    if args.use_dcc_garch_hy:
+        models["DCC-GARCH-HY"] = DCCGARCHHYBaseline()
+        logger.info("DCC-GARCH-HY baseline activated.")
+
+    if args.use_ewma_hy:
+        models["EWMA-HY"] = EWMAHYBaseline(alpha=args.ewma_alpha)
+        logger.info(f"EWMA-HY baseline activated (alpha={args.ewma_alpha}).")
+
+    if args.use_mle_hy:
+        models["MLE-HY"] = MLEHYBaseline()
+        logger.info("MLE-HY baseline activated.")
+
+    if args.use_ls_hy:
+        models["LS-HY"] = LSHYBaseline()
+        logger.info("LS-HY (Ledoit-Wolf on RK covariance) baseline activated.")
+
+    if args.use_qis_hy:
+        models["QIS-HY"] = QISHYBaseline()
+        logger.info("QIS-HY (RMT clipping on RK covariance) baseline activated.")
+
     if not models:
         logger.warning("No models activated! GraphTransformer is enabled by default, please ensure its checkpoint exists.")
 
@@ -549,7 +604,8 @@ def main(args):
     _tr_cache_path = Path(cache_manager.cache_dir) / f"train_returns_{_tr_cache_key}.npz"
 
     needs_returns = any(
-        isinstance(m, (DCCGARCHBaseline, HARDRDBaseline, VHARBaseline, HistoricalBasicBaseline))
+        isinstance(m, (DCCGARCHBaseline, HARDRDBaseline, VHARBaseline, HistoricalBasicBaseline,
+                       DCCGARCHHYBaseline, HARDRDHYBaseline, VHARHYBaseline))
         for m in models.values()
     )
     train_returns = None
@@ -611,6 +667,16 @@ def main(args):
         elif isinstance(model, AverageOracleBaseline):
             model.fit_oracle(test_loader)
             logger.info("AVERAGE ORACLE fitted")
+        # HY variants — same data requirements as their parents
+        elif isinstance(model, HARDRDHYBaseline) and train_returns is not None:
+            model.fit(train_returns)
+            logger.info("HAR-DRD-HY fitted")
+        elif isinstance(model, VHARHYBaseline) and train_returns is not None:
+            model.fit(train_returns)
+            logger.info("VHAR-HY fitted")
+        elif isinstance(model, DCCGARCHHYBaseline) and train_returns is not None:
+            model.fit(train_returns)
+            logger.info("DCC-GARCH-HY fitted")
     logger.info("Baseline fitting complete.")
 
     sample_idx = 0
@@ -1095,6 +1161,52 @@ if __name__ == "__main__":
     )
 
     # =========================================================================
+    # Realized-Kernel (HY-style) Baseline Flags
+    # =========================================================================
+    parser.add_argument(
+        "--use_har_drd_hy",
+        action="store_true",
+        default=DEFAULT_USE_HAR_DRD_HY,
+        help="Enable HAR-DRD-HY baseline (HAR-DRD with Realized Kernel covariance)",
+    )
+    parser.add_argument(
+        "--use_vhar_hy",
+        action="store_true",
+        default=DEFAULT_USE_VHAR_HY,
+        help="Enable VHAR-HY baseline (VHAR with Realized Kernel covariance)",
+    )
+    parser.add_argument(
+        "--use_dcc_garch_hy",
+        action="store_true",
+        default=DEFAULT_USE_DCC_GARCH_HY,
+        help="Enable DCC-GARCH-HY baseline (DCC-GARCH with RK estimate of Q_bar)",
+    )
+    parser.add_argument(
+        "--use_ewma_hy",
+        action="store_true",
+        default=DEFAULT_USE_EWMA_HY,
+        help="Enable EWMA-HY baseline (EWMA-weighted Realized Kernel covariance)",
+    )
+    parser.add_argument(
+        "--use_mle_hy",
+        action="store_true",
+        default=DEFAULT_USE_MLE_HY,
+        help="Enable MLE-HY baseline (sample correlation replaced by Realized Kernel)",
+    )
+    parser.add_argument(
+        "--use_ls_hy",
+        action="store_true",
+        default=DEFAULT_USE_LS_HY,
+        help="Enable LS-HY baseline (Ledoit-Wolf shrinkage on Realized Kernel covariance)",
+    )
+    parser.add_argument(
+        "--use_qis_hy",
+        action="store_true",
+        default=DEFAULT_USE_QIS_HY,
+        help="Enable QIS-HY baseline (RMT eigenvalue clipping on Realized Kernel covariance)",
+    )
+
+    # =========================================================================
     # Checkpoint Paths (NEW)
     # =========================================================================
     parser.add_argument(
@@ -1234,7 +1346,7 @@ if __name__ == "__main__":
         "--heatmap_models",
         type=str,
         nargs="*",
-        default=[],
+        default=["GraphTransformer"],
         metavar="MODEL",
         help=(
             "Models to generate paired heatmaps and GIF for (space-separated). "

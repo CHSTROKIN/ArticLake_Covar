@@ -27,3 +27,4 @@ src/artic_lake.egg-info
 data_metals
 litellm_config.yaml
 .cache 
+dataset_2/

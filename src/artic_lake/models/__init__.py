@@ -13,6 +13,17 @@ from .average import AverageOracleBaseline, HistoricalAverageBaseline, Historica
 from .graph_ablation_4a import GraphTransformerAbalation
 from .graph_ablation_4b import GraphTransformerAbalationAverage
 from .graph_abalation_axial import GraphAblationTransformerAxial
+from .hy_baselines import (
+    realized_kernel_cov,
+    realized_kernel_corr,
+    HARDRDHYBaseline,
+    VHARHYBaseline,
+    DCCGARCHHYBaseline,
+    EWMAHYBaseline,
+    MLEHYBaseline,
+    LSHYBaseline,
+    QISHYBaseline,
+)
 __all__ = [
     "BaseModel",
     "PSDDecoder",
@@ -29,4 +40,13 @@ __all__ = [
     "GraphTransformerAbalation",
     "GraphTransformerAbalationAverage",
     "GraphAblationTransformerAxial",
+    "realized_kernel_cov",
+    "realized_kernel_corr",
+    "HARDRDHYBaseline",
+    "VHARHYBaseline",
+    "DCCGARCHHYBaseline",
+    "EWMAHYBaseline",
+    "MLEHYBaseline",
+    "LSHYBaseline",
+    "QISHYBaseline",
 ]
