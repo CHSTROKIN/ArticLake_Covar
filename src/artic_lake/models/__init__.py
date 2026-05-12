@@ -24,6 +24,7 @@ from .hy_baselines import (
     LSHYBaseline,
     QISHYBaseline,
 )
+from .variance_predictor import VariancePredictor
 __all__ = [
     "BaseModel",
     "PSDDecoder",
@@ -49,4 +50,5 @@ __all__ = [
     "MLEHYBaseline",
     "LSHYBaseline",
     "QISHYBaseline",
+    "VariancePredictor",
 ]
