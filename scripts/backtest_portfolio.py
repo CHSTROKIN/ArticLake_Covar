@@ -59,6 +59,7 @@ from artic_lake.models.hy_baselines import (
     LSHYBaseline,
     QISHYBaseline,
 )
+from artic_lake.models.variance_predictor import VariancePredictor
 from artic_lake.config.constants import (
     DEFAULT_ASSETS,
     DEFAULT_ARROW_PATH,
@@ -121,6 +122,8 @@ from artic_lake.config.constants import (
     DEFAULT_USE_MLE_HY,
     DEFAULT_USE_LS_HY,
     DEFAULT_USE_QIS_HY,
+    DEFAULT_USE_VARIANCE_PREDICTOR,
+    DEFAULT_CHECKPOINT_VARIANCE_PREDICTOR,
 )
 
 logging.basicConfig(level=logging.INFO)
@@ -583,6 +586,33 @@ def main(args):
     # Build all active models based on --use_* flags
     models = build_active_models(args, n_assets, n_metals, n_tenors, args.window_size, device)
 
+    # Optionally load a VariancePredictor to replace true realized vol in pred_cov_ret
+    variance_predictor = None
+    if args.use_variance_predictor:
+        vp_path = args.checkpoint_variance_predictor
+        if vp_path and Path(vp_path).exists():
+            logger.info(f"Loading VariancePredictor from {vp_path}...")
+            vp_ckpt = torch.load(vp_path, map_location=device)
+            vp_state = vp_ckpt["model_state_dict"]
+            vp_params = vp_ckpt.get("model_params", {})
+            vp_n_features = vp_state["time_encoder.weight_ih_l0"].shape[1]
+            variance_predictor = VariancePredictor(
+                n_metals=n_metals,
+                n_tenors=n_tenors,
+                window_size=args.window_size,
+                d_model=vp_params.get("d_model", 64),
+                n_features=vp_n_features,
+                device=device,
+            )
+            variance_predictor.load_state_dict(vp_state)
+            variance_predictor.to(device).eval()
+            logger.info("VariancePredictor loaded successfully.")
+        else:
+            logger.warning(
+                f"VariancePredictor checkpoint not found at '{vp_path}', "
+                "falling back to true realized vol."
+            )
+
     if not models:
         raise ValueError(
             "No models could be loaded. Check your --use_* flags and checkpoint paths."
@@ -728,6 +758,17 @@ def main(args):
             # Prepare input for baselines (handle both 3D and 4D inputs)
             x_for_baselines = x_i[..., 0] if x_i.dim() == 4 else x_i
 
+            # D_pred: diagonal vol matrix used to build predicted covariance.
+            # When a VariancePredictor is loaded, use its forecast; otherwise
+            # fall back to true realized vol (preserves existing behavior).
+            if variance_predictor is not None:
+                with torch.no_grad():
+                    pred_vol = variance_predictor.predict(x_i).numpy()[0]  # (n_assets,)
+                pred_vol = np.clip(pred_vol, a_min=1e-8, a_max=None)
+                D_pred = np.diag(pred_vol)
+            else:
+                D_pred = np.diag(target_vol)
+
             # Visualize attention graph on first sample (GraphTransformer or GraphFactorTransformer)
             _attn_key = next(
                 (k for k in ("GraphTransformer", "GraphFactorTransformer") if k in models and hasattr(models[k], "last_attention")),
@@ -802,7 +843,7 @@ def main(args):
                         else:
                             pred_corr = pred_output[0]
 
-                    pred_cov_ret = D_ret @ pred_corr @ D_ret
+                    pred_cov_ret = D_pred @ pred_corr @ D_pred
 
                     # Compute errors (correlation-level, unchanged)
                     metrics[model_name]["frob_err"].append(get_frob_err(pred_corr, true_corr_mat))
@@ -1256,6 +1297,18 @@ if __name__ == "__main__":
         type=str,
         default=DEFAULT_CHECKPOINT_NEURAL_COV,
         help="Path to NeuralCov checkpoint",
+    )
+    parser.add_argument(
+        "--use_variance_predictor",
+        action="store_true",
+        default=DEFAULT_USE_VARIANCE_PREDICTOR,
+        help="Use a trained VariancePredictor to replace true realized vol when building pred_cov_ret",
+    )
+    parser.add_argument(
+        "--checkpoint_variance_predictor",
+        type=str,
+        default=DEFAULT_CHECKPOINT_VARIANCE_PREDICTOR,
+        help="Path to VariancePredictor checkpoint (.pt file)",
     )
 
     # =========================================================================

@@ -88,7 +88,7 @@ DEFAULT_USE_QIS_HY       = True
 # =========================================================================
 # Backtest: Neural Model Checkpoint Paths
 # =========================================================================
-DEFAULT_CHECKPOINT_GRAPH_TRANSFORMER = "/rds/general/user/hq122/home/ArticLake_Covar/model_weights/GraphTransformer_w2040_t102_s102_bar5min_m5t10_GMVPortfoliox1.0_20260509_155346_best.pt"
+DEFAULT_CHECKPOINT_GRAPH_TRANSFORMER = "/rds/general/user/hq122/home/ArticLake_Covar/model_weights/GraphTransformer_w2040_t102_s102_bar5min_m5t10_GMVPortfoliox1.0+FisherZHuberx1.0_20260509_191941_best.pt"
 DEFAULT_CHECKPOINT_GRAPH_FACTOR_TRANSFORMER = "/rds/general/user/hq122/home/ArticLake_Covar/model_weights/GraphFactorTransformer_w2040_t102_s102_bar5min_m5t10_Steinx1.0+GMVPortfoliox1.0+EigenvalueBarrierx0.1_20260503_015510_best.pt"
 DEFAULT_CHECKPOINT_GRAPH_TRANSFORMER_ABLATION= "/rds/general/user/hq122/home/ArticLake_Covar/model_weights/GraphTransformerAbalation_w2040_t102_s102_bar5min_m5t10_GMVPortfoliox2.0+EigenvalueBarrierx0.25+WeightedOffDiagonalx1.0_20260504_130216_best.pt"
 DEFAULT_CHECKPOINT_GRAPH_TRANSFORMER_ABLATION_AVERAGE = "/rds/general/user/hq122/home/ArticLake_Covar/model_weights/GraphTransformerAbalationAverage_w2040_t102_s102_bar5min_m5t10_GMVPortfoliox2.0+EigenvalueBarrierx0.25+WeightedOffDiagonalx1.0_20260504_142559_best.pt"
@@ -111,3 +111,8 @@ DEFAULT_VHAR_LONG_WIN = 2040
 
 DEFAULT_EWMA_ALPHA = 0.94
 
+# =========================================================================
+# Backtest: Variance Predictor
+# =========================================================================
+DEFAULT_USE_VARIANCE_PREDICTOR = False
+DEFAULT_CHECKPOINT_VARIANCE_PREDICTOR = "/rds/general/user/hq122/home/ArticLake_Covar/model_weights/VariancePredictor_w2040_t102_s102_bar5min_m5t10_LogMSE_20260509_181759_best.pt"

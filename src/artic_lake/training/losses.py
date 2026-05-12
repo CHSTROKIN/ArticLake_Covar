@@ -436,3 +436,43 @@ class EigenvalueBarrierLoss(nn.Module):
         eigvals = torch.linalg.eigvalsh(pred)  # (batch, n), ascending order
         min_eigvals = eigvals[:, 0]             # (batch,)
         return torch.mean(F.relu(self.tau - min_eigvals))
+
+
+class QLikeLoss(nn.Module):
+    """Quasi-Likelihood (QLIKE) loss for per-asset variance prediction.
+
+    L = mean( v_true² / v_pred² - log(v_true² / v_pred²) - 1 )
+
+    Inputs are volatilities (std-dev units, not variance); squaring is done
+    internally. Strictly proper scoring rule for variance forecasts (Patton 2011).
+    Scale-invariant across assets with different vol levels.
+    """
+
+    def __init__(self, eps: float = 1e-8):
+        super().__init__()
+        self.eps = eps
+
+    def forward(self, pred_vol: torch.Tensor, target_vol: torch.Tensor) -> torch.Tensor:
+        pred_var = pred_vol.pow(2).clamp(min=self.eps)
+        target_var = target_vol.pow(2).clamp(min=self.eps)
+        ratio = target_var / pred_var
+        return (ratio - torch.log(ratio) - 1.0).mean()
+
+
+class LogMSELoss(nn.Module):
+    """MSE loss on log-volatility.
+
+    L = mean( (log v_pred - log v_true)² )
+
+    Symmetric and easy to interpret as percent error in log-vol.
+    Use as a simpler alternative to QLikeLoss during debugging.
+    """
+
+    def __init__(self, eps: float = 1e-8):
+        super().__init__()
+        self.eps = eps
+
+    def forward(self, pred_vol: torch.Tensor, target_vol: torch.Tensor) -> torch.Tensor:
+        log_pred = torch.log(pred_vol.clamp(min=self.eps))
+        log_true = torch.log(target_vol.clamp(min=self.eps))
+        return F.mse_loss(log_pred, log_true)
