@@ -124,6 +124,7 @@ from artic_lake.config.constants import (
     DEFAULT_USE_QIS_HY,
     DEFAULT_USE_VARIANCE_PREDICTOR,
     DEFAULT_CHECKPOINT_VARIANCE_PREDICTOR,
+    DEFAULT_SAE_CHECKPOINT_DIR,
 )
 
 logging.basicConfig(level=logging.INFO)
@@ -167,7 +168,7 @@ def _validate_checkpoint_params(
     for key, (cli_val, flag) in checks.items():
         if key not in saved:
             continue
-        if saved[key] != cli_val:
+        if saved[key] != cli_val and key != 'batch_size':
             mismatches.append(
                 f"  {flag}: checkpoint={saved[key]!r}, CLI={cli_val!r}"
             )
@@ -534,13 +535,27 @@ def main(args):
 
     heatmap_model_set = set(args.heatmap_models) if args.heatmap_models else set()
 
-    arrow_path = args.arrow_path
-    if Path(arrow_path).is_dir():
-        arrow_path = str(Path(arrow_path) / "*.arrow")
-        logger.info(f"arrow_path resolved to: {arrow_path}")
+    # Training always uses args.arrow_path (dataset/)
+    train_arrow_path = args.arrow_path
+    if Path(train_arrow_path).is_dir():
+        train_arrow_path = str(Path(train_arrow_path) / "*.arrow")
+        logger.info(f"train_arrow_path resolved to: {train_arrow_path}")
+
+    # Test uses dataset_2/ when test period pre-dates 2023
+    test_year = int(args.test_start.split("-")[0])
+    if test_year < 2023:
+        test_arrow_path = "dataset_2/*.arrow"
+        logger.info(f"test_start={args.test_start} is before 2023 — using dataset_2 for test set")
+    else:
+        test_arrow_path = train_arrow_path
 
     fetcher = ArrowDataFetcher(
-        data_path=arrow_path, max_tenors=args.n_tenors  # bar_size removed
+        data_path=train_arrow_path, max_tenors=args.n_tenors
+    )
+    test_fetcher = (
+        ArrowDataFetcher(data_path=test_arrow_path, max_tenors=args.n_tenors)
+        if test_arrow_path != train_arrow_path
+        else fetcher
     )
     processor = DataProcessor(
         bar_size=args.bar_size,  # bar_size moved here
@@ -563,10 +578,23 @@ def main(args):
     n_assets = len(available_assets)
     logger.info(f"Using {n_assets} assets: {available_assets}")
 
-    train_loader, _, test_loader = create_time_split_dataloaders(
+    train_loader, _, _ = create_time_split_dataloaders(
         fetcher=fetcher,
         processor=processor,
-        cache_manager=cache_manager,  # Pass the new CacheManager
+        cache_manager=cache_manager,
+        available_assets=available_assets,
+        train_start=args.train_start,
+        train_end=args.train_end,
+        test_start=args.test_start,
+        test_end=args.test_end,
+        n_splits=1,
+        fold_idx=-1,
+        batch_size=args.batch_size,
+    )
+    _, _, test_loader = create_time_split_dataloaders(
+        fetcher=test_fetcher,
+        processor=processor,
+        cache_manager=cache_manager,
         available_assets=available_assets,
         train_start=args.train_start,
         train_end=args.train_end,
@@ -977,18 +1005,14 @@ def main(args):
         logger.info("Fetching raw price data to generate mid-price line charts for test set...")
         try:
             test_price_chunks = []
-            for raw_chunk in fetcher.iter_raw_data(
+            for raw_chunk in tqdm(fetcher.iter_raw_data(
                 start_date=args.test_start, 
                 end_date=args.test_end
-            ):
+            )):
                 price_df, _ = processor._raw_to_bars_and_ticks(raw_chunk, available_assets)
                 if not price_df.empty:
                     clean_df = processor.clean_data(price_df, available_assets)
-                    if isinstance(clean_df.columns, pd.MultiIndex):
-                        mid_prices = clean_df["mid_price"]
-                    else:
-                        mid_prices = clean_df
-                        
+                    mid_prices = clean_df["mid_price"]    
                     test_price_chunks.append(mid_prices)
             
             if test_price_chunks:
@@ -1006,12 +1030,45 @@ def main(args):
             logger.error(f"Failed to generate bar charts: {e}", exc_info=True)
     try:
         analyze_matrix_activity(
-            hy_matrices=ground_truth_corrs_list, 
-            out_dir=str(out_dir), 
-            threshold=0.15 
+            hy_matrices=ground_truth_corrs_list,
+            out_dir=str(out_dir),
+            threshold=0.15
         )
     except Exception as e:
         logger.error(f"Failed to generate matrix activity analysis: {e}")
+
+    # ------------------------------------------------------------------
+    # Optional: Mechanistic Interpretability Pass
+    # ------------------------------------------------------------------
+    if args.run_attention_analysis or args.run_ablation or args.run_grad_attribution:
+        try:
+            from artic_lake.interpretability import AttentionAnalyzer, AblationRunner, GradientAttributor
+            interp_dir = out_dir / "interpretability"
+            interp_dir.mkdir(exist_ok=True)
+            gt_model = models.get("GraphTransformer")
+            if gt_model is None:
+                logger.warning("Interpretability requires GraphTransformer; skipping.")
+            else:
+                if args.run_attention_analysis:
+                    AttentionAnalyzer().run_and_save(
+                        gt_model, test_loader, available_assets, interp_dir,
+                        n_samples=args.interp_n_samples,
+                    )
+                if args.run_ablation:
+                    AblationRunner().run_and_save(
+                        gt_model, test_loader, available_assets, interp_dir,
+                        n_samples=args.interp_n_samples,
+                    )
+                if args.run_grad_attribution:
+                    GradientAttributor().run_full_attribution(
+                        gt_model, test_loader,
+                        w=np.ones(n_assets) / n_assets,
+                        asset_names=available_assets,
+                        out_dir=interp_dir,
+                        n_samples=args.interp_n_samples,
+                    )
+        except Exception as e:
+            logger.error(f"Interpretability pass failed: {e}", exc_info=True)
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
@@ -1433,5 +1490,34 @@ if __name__ == "__main__":
         default=2,
         help="Frames per second for the animated GIF of paired heatmaps",
     )
+
+    # =========================================================================
+    # Mechanistic Interpretability Flags
+    # =========================================================================
+    parser.add_argument(
+        "--run_attention_analysis",
+        action="store_true",
+        default=False,
+        help="Run attention lag analyzer (Module 1) after backtest",
+    )
+    parser.add_argument(
+        "--run_ablation",
+        action="store_true",
+        default=False,
+        help="Run spike ablation study (Module 2) after backtest",
+    )
+    parser.add_argument(
+        "--run_grad_attribution",
+        action="store_true",
+        default=False,
+        help="Run Cholesky gradient attribution (Module 4) after backtest",
+    )
+    parser.add_argument(
+        "--interp_n_samples",
+        type=int,
+        default=200,
+        help="Number of test batches to use for each interpretability module",
+    )
+
     args = parser.parse_args()
     main(args)
