@@ -50,9 +50,12 @@ class VariancePredictor(nn.Module):
 
         self.vol_head = nn.Sequential(
             nn.Linear(d_model, d_model // 2),
+            nn.LayerNorm(d_model // 2), 
             nn.GELU(),
+            nn.Dropout(p=0.3),
             nn.Linear(d_model // 2, 1),
         )
+        self.dropout = nn.Dropout(p=0.3)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         # Accept 3-D input (returns-only) by unsqueezing feature dim

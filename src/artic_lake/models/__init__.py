@@ -25,6 +25,7 @@ from .hy_baselines import (
     QISHYBaseline,
 )
 from .variance_predictor import VariancePredictor
+from .graph_transformer_dual import GraphTransformerDual
 __all__ = [
     "BaseModel",
     "PSDDecoder",
@@ -51,4 +52,5 @@ __all__ = [
     "LSHYBaseline",
     "QISHYBaseline",
     "VariancePredictor",
+    "GraphTransformerDual",
 ]

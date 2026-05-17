@@ -27,7 +27,7 @@ from artic_lake.data import (
     CacheManager,
 )
 from artic_lake.models.variance_predictor import VariancePredictor
-from artic_lake.training.losses import QLikeLoss, LogMSELoss
+from artic_lake.training.losses import QLikeLoss, LogMSELoss, WeightedSumLoss, VolRMSELoss, VolMAELoss
 from artic_lake.config.constants import (
     DEFAULT_ASSETS,
     DEFAULT_ARROW_PATH,
@@ -51,6 +51,19 @@ from artic_lake.config.constants import (
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
+
+
+def build_variance_loss_module(name: str) -> torch.nn.Module:
+    if name == "QLike":
+        return QLikeLoss()
+    elif name == "LogMSE":
+        return LogMSELoss()
+    elif name == "VolRMSE":
+        return VolRMSELoss()
+    elif name == "VolMAE":
+        return VolMAELoss()
+    else:
+        raise ValueError(f"Unknown variance loss '{name}'. Valid: QLike, LogMSE, VolRMSE, VolMAE")
 
 
 def set_seed(seed: int):
@@ -189,13 +202,19 @@ def main(args):
     logger.info(f"Model: {model}")
 
     # ---- Loss ----------------------------------------------------------------
-    if args.loss == "QLike":
-        criterion = QLikeLoss()
-    elif args.loss == "LogMSE":
-        criterion = LogMSELoss()
+    if args.losses is not None:
+        weights = args.loss_weights if args.loss_weights is not None else [1.0] * len(args.losses)
+        if len(weights) != len(args.losses):
+            raise ValueError(
+                f"--losses ({len(args.losses)} items) and --loss_weights ({len(weights)} items) must have the same length"
+            )
+        modules = [build_variance_loss_module(n) for n in args.losses]
+        criterion = WeightedSumLoss(list(zip(args.losses, modules, weights)))
+        loss_name = "+".join(f"{n}x{w}" for n, w in zip(args.losses, weights))
     else:
-        raise ValueError(f"Unknown loss: {args.loss}")
-    logger.info(f"Loss: {criterion.__class__.__name__}")
+        criterion = build_variance_loss_module(args.loss)
+        loss_name = args.loss
+    logger.info(f"Loss: {loss_name}")
 
     # ---- Optimizer -----------------------------------------------------------
     optimizer = torch.optim.Adam(
@@ -328,7 +347,15 @@ if __name__ == "__main__":
     parser.add_argument("--d_model", type=int, default=64)
 
     # Loss
-    parser.add_argument("--loss", type=str, default="LogMSE", choices=["QLike", "LogMSE"])
+    parser.add_argument("--loss", type=str, default="LogMSE",
+                        choices=["QLike", "LogMSE", "VolRMSE", "VolMAE"])
+    parser.add_argument("--losses", type=str, nargs="+", default=["QLike", "LogMSE"],
+                        metavar="LOSS_NAME",
+                        help="Multi-loss mode: space-separated names (QLike LogMSE VolRMSE VolMAE). "
+                             "Takes precedence over --loss.")
+    parser.add_argument("--loss_weights", type=float, nargs="+", default=[100.0, 1.0],
+                        metavar="W",
+                        help="Weights for each loss in --losses (same order). Defaults to 1.0 each.")
 
     # Training
     parser.add_argument("--epochs", type=int, default=DEFAULT_EPOCHS)

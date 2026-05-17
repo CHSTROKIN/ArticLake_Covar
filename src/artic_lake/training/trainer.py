@@ -146,10 +146,26 @@ class Trainer:
                 return X[..., 0]
         return X
 
+    def _checkpoint_filename(self, suffix: str) -> str:
+        model_name  = self.model_params.get("model", self.model.__class__.__name__)
+        window_size = self.model_params.get("window_size", "?")
+        target_size = self.model_params.get("target_size", "?")
+        stride      = self.model_params.get("stride", "?")
+        bar_size    = self.model_params.get("bar_size", "?")
+        n_metals    = self.model_params.get("n_metals", "?")
+        n_tenors    = self.model_params.get("n_tenors", "?")
+        loss        = self.model_params.get("loss", "?")
+        return (
+            f"{model_name}_w{window_size}_t{target_size}_s{stride}"
+            f"_bar{bar_size}_m{n_metals}t{n_tenors}_{loss}"
+            f"_{self.run_timestamp}_{suffix}.pt"
+        )
+
     def train_epoch(self) -> Dict[str, float]:
             self.model.train()
             total_loss = 0.0
             total_min_eigval = 0.0
+            total_max_eigval = 0.0
             total_samples = 0
             
             # Track Sum of Squared Errors (SSE) for accurate RMSE
@@ -203,29 +219,37 @@ class Trainer:
                     if torch.isnan(pred).any():
                         logger.warning("NaN detected in predictions, skipping eigenvalue computation")
                         batch_min_eigval = float('nan')
+                        batch_max_eigval = float('nan')
                     else:
-                        batch_min_eigval = torch.linalg.eigvalsh(pred).min(dim=-1)[0].mean().item()
-                        # Only add to total if it's a valid number
+                        eigvals = torch.linalg.eigvalsh(pred)
+                        batch_min_eigval = eigvals.min(dim=-1)[0].mean().item()
+                        batch_max_eigval = eigvals.max(dim=-1)[0].mean().item()
                         if not torch.isnan(torch.tensor(batch_min_eigval)):
                             total_min_eigval += batch_min_eigval * batch_size
+                            total_max_eigval += batch_max_eigval * batch_size
 
                 # Compute running metrics for progress bar
                 num_off_diag_elements = self.off_diag_mask.sum().item()
                 num_total_elements = Y.shape[-1] * Y.shape[-2]
                 
                 pbar.set_postfix(
-                    avg_loss=f"{(total_loss / total_samples):.4f}", 
-                    full_rmse=f"{((total_full_sse / (total_samples * num_total_elements)) ** 0.5):.4f}", 
+                    avg_loss=f"{(total_loss / total_samples):.4f}",
+                    full_rmse=f"{((total_full_sse / (total_samples * num_total_elements)) ** 0.5):.4f}",
                     off_diag_rmse=f"{((total_off_diag_sse / (total_samples * num_off_diag_elements)) ** 0.5):.4f}",
-                    min_eig=f"{batch_min_eigval:.4e}"
+                    min_eig=f"{batch_min_eigval:.4e}",
+                    max_eig=f"{batch_max_eigval:.4e}",
                 )
 
 
+            avg_min_eig = total_min_eigval / total_samples
+            avg_max_eig = total_max_eigval / total_samples
             metrics = {
                 "train_loss": total_loss / total_samples,
                 "train_full_rmse": (total_full_sse / (total_samples * num_total_elements)) ** 0.5,
                 "train_off_diag_rmse": (total_off_diag_sse / (total_samples * num_off_diag_elements)) ** 0.5,
-                "train_min_eigval": total_min_eigval / total_samples,
+                "train_min_eigval": avg_min_eig,
+                "train_max_eigval": avg_max_eig,
+                "train_condition_number": avg_max_eig / (avg_min_eig + 1e-8),
             }
             if hasattr(self.criterion, "get_loss_components"):
                 for k, v in self.criterion.get_loss_components().items():
@@ -241,6 +265,7 @@ class Trainer:
         total_off_diag_sse = 0.0
         total_samples = 0
         total_min_eigval = 0.0
+        total_max_eigval = 0.0
 
         for X, Y, *_ in self.test_loader:  # V (volatility), P_start/P_end not used in evaluation
             X, Y = X.to(self.device), Y.to(self.device)
@@ -259,21 +284,25 @@ class Trainer:
             off_diag_diff = pred[:, self.off_diag_mask] - Y[:, self.off_diag_mask]
             total_off_diag_sse += torch.sum(off_diag_diff ** 2).item()
             
-            # Monitor stability 
+            # Monitor stability
             if torch.isnan(pred).any():
                 logger.warning("NaN detected in evaluation predictions.")
-                total_min_eigval += float('nan')
             else:
-                batch_eigval_sum = torch.linalg.eigvalsh(pred).min(dim=-1)[0].sum().item()
-                total_min_eigval += batch_eigval_sum
+                eigvals = torch.linalg.eigvalsh(pred)
+                total_min_eigval += eigvals.min(dim=-1)[0].sum().item()
+                total_max_eigval += eigvals.max(dim=-1)[0].sum().item()
 
         num_off_diag_elements_per_matrix = self.off_diag_mask.sum().item()
         total_off_diag_elements = total_samples * num_off_diag_elements_per_matrix
 
+        avg_min_eig = total_min_eigval / total_samples
+        avg_max_eig = total_max_eigval / total_samples
         metrics = {
             "test_loss": total_loss / total_samples,
             "test_off_diag_rmse": (total_off_diag_sse / total_off_diag_elements) ** 0.5,
-            "test_min_eigval": total_min_eigval / total_samples,
+            "test_min_eigval": avg_min_eig,
+            "test_max_eigval": avg_max_eig,
+            "test_condition_number": avg_max_eig / (avg_min_eig + 1e-8),
         }
         if hasattr(self.criterion, "get_loss_components"):
             for k, v in self.criterion.get_loss_components().items():
@@ -287,60 +316,46 @@ class Trainer:
 
         logger.info(f"Starting training for {epochs} epochs...")
 
-        for epoch in range(epochs):
-            self.epoch = epoch + 1
-            train_metrics = self.train_epoch()
-            eval_metrics = self.evaluate()
-            
-            # Combine all metrics for logging
-            all_metrics = {**train_metrics, **eval_metrics}
-            train_loss = train_metrics["train_loss"]
+        try:
+            for epoch in range(epochs):
+                self.epoch = epoch + 1
+                train_metrics = self.train_epoch()
+                eval_metrics = self.evaluate()
 
-            if self.use_wandb:
-                wandb.log({"epoch": self.epoch, **all_metrics})
+                # Combine all metrics for logging
+                all_metrics = {**train_metrics, **eval_metrics}
+                train_loss = train_metrics["train_loss"]
 
-            logger.info(
-                f"Epoch {self.epoch}/{epochs} - Train: {train_loss:.4f}, Test: {eval_metrics['test_loss']:.4f}"
-            )
+                if self.use_wandb:
+                    wandb.log({"epoch": self.epoch, **all_metrics})
 
-            self.loss_history.append(
-                {"epoch": self.epoch, **all_metrics}
-            )
+                logger.info(
+                    f"Epoch {self.epoch}/{epochs} - Train: {train_loss:.4f}, Test: {eval_metrics['test_loss']:.4f}"
+                )
 
-            if eval_metrics["test_loss"] < self.best_loss:
-                self.best_loss = eval_metrics["test_loss"]
-                self.patience_counter = 0
+                self.loss_history.append(
+                    {"epoch": self.epoch, **all_metrics}
+                )
+
+                if eval_metrics["test_loss"] < self.best_loss:
+                    self.best_loss = eval_metrics["test_loss"]
+                    self.patience_counter = 0
+                    if self.checkpoint_dir:
+                        self.save_checkpoint(self._checkpoint_filename("best"))
+                else:
+                    self.patience_counter += 1
+
                 if self.checkpoint_dir:
-                    model_name  = self.model_params.get("model", self.model.__class__.__name__)
-                    window_size = self.model_params.get("window_size", "?")
-                    target_size = self.model_params.get("target_size", "?")
-                    stride      = self.model_params.get("stride", "?")
-                    bar_size    = self.model_params.get("bar_size", "?")
-                    n_metals    = self.model_params.get("n_metals", "?")
-                    n_tenors    = self.model_params.get("n_tenors", "?")
-                    loss        = self.model_params.get("loss", "?")
-                    filename = (
-                        f"{model_name}"
-                        f"_w{window_size}"
-                        f"_t{target_size}"
-                        f"_s{stride}"
-                        f"_bar{bar_size}"
-                        f"_m{n_metals}t{n_tenors}"
-                        f"_{loss}"
-                        f"_{self.run_timestamp}_best.pt"
-                    )
-                    self.save_checkpoint(filename)
-            else:
-                self.patience_counter += 1
+                    self.save_checkpoint(self._checkpoint_filename("last"))
 
-            if early_stopping and self.patience_counter >= patience:
-                logger.info(f"Early stopping at epoch {self.epoch}")
-                break
+                if early_stopping and self.patience_counter >= patience:
+                    logger.info(f"Early stopping at epoch {self.epoch}")
+                    break
+        finally:
+            if self.use_wandb:
+                wandb.finish()
 
         final_metrics = self.evaluate()
-        if self.use_wandb:
-            wandb.finish()
-
         return {
             "history": self.loss_history,
             "best_loss": self.best_loss,

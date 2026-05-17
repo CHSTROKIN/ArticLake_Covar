@@ -46,6 +46,7 @@ from artic_lake.models import (
     GraphTransformerAbalation,
     GraphTransformerAbalationAverage,
     GraphAblationTransformerAxial,
+    GraphTransformerDual,
 )
 from artic_lake.models.vhar import VHARBaseline
 from artic_lake.models.average import AverageOracleBaseline, HistoricalAverageBaseline, HistoricalBasicBaseline, PreviousDayHYBaseline, IdentityBaseline
@@ -60,6 +61,7 @@ from artic_lake.models.hy_baselines import (
     QISHYBaseline,
 )
 from artic_lake.models.variance_predictor import VariancePredictor
+from artic_lake.data.constants import FEATURE_RETURN_SCALE
 from artic_lake.config.constants import (
     DEFAULT_ASSETS,
     DEFAULT_ARROW_PATH,
@@ -125,6 +127,12 @@ from artic_lake.config.constants import (
     DEFAULT_USE_VARIANCE_PREDICTOR,
     DEFAULT_CHECKPOINT_VARIANCE_PREDICTOR,
     DEFAULT_SAE_CHECKPOINT_DIR,
+    DEFAULT_HEATMAP_MODEL,
+    DEFAULT_VOL_MODE,
+    DEFAULT_USE_GRAPH_TRANSFORMER_DUAL,
+    DEFAULT_CHECKPOINT_GRAPH_TRANSFORMER_DUAL,
+    DEFAULT_WEIGHT_MODE,
+    DEFAULT_MAX_LEVERAGE,
 )
 
 logging.basicConfig(level=logging.INFO)
@@ -351,6 +359,38 @@ def build_active_models(args, n_assets, n_metals, n_tenors, window_size, device)
             logger.info("GraphAblationTransformerAxial loaded successfully.")
         else:
             logger.warning(f"GraphAblationTransformerAxial checkpoint not found at {checkpoint_path}, skipping.")
+
+    if args.use_graph_transformer_dual:
+        checkpoint_path = args.checkpoint_graph_transformer_dual
+        if checkpoint_path and Path(checkpoint_path).exists():
+            logger.info(f"Loading GraphTransformerDual from {checkpoint_path}...")
+            checkpoint = torch.load(checkpoint_path, map_location=device)
+            _validate_checkpoint_params(checkpoint_path, checkpoint, args, "GraphTransformerDual", n_assets)
+            state_dict = (
+                checkpoint["model_state_dict"] if "model_state_dict" in checkpoint else checkpoint
+            )
+
+            n_features = 4
+            if "time_encoder.weight_ih_l0" in state_dict:
+                n_features = state_dict["time_encoder.weight_ih_l0"].shape[1]
+
+            model = GraphTransformerDual(
+                n_metals=n_metals,
+                n_tenors=n_tenors,
+                window_size=window_size,
+                d_model=64,
+                n_head=4,
+                rank=4,
+                n_features=n_features,
+                device=device,
+            )
+            model.load_state_dict(state_dict)
+            model.to(device)
+            model.eval()
+            models["GraphTransformerDual"] = model
+            logger.info("GraphTransformerDual loaded successfully.")
+        else:
+            logger.warning(f"GraphTransformerDual checkpoint not found at {checkpoint_path}, skipping.")
 
     if args.use_transformer:
         checkpoint_path = args.checkpoint_transformer
@@ -789,13 +829,32 @@ def main(args):
             # D_pred: diagonal vol matrix used to build predicted covariance.
             # When a VariancePredictor is loaded, use its forecast; otherwise
             # fall back to true realized vol (preserves existing behavior).
-            if variance_predictor is not None:
+            if args.vol_mode == "variance_predictor":
+                if variance_predictor is None:
+                    raise ValueError("--vol_mode variance_predictor requires --use_variance_predictor and a valid --checkpoint_variance_predictor")
                 with torch.no_grad():
                     pred_vol = variance_predictor.predict(x_i).numpy()[0]  # (n_assets,)
                 pred_vol = np.clip(pred_vol, a_min=1e-8, a_max=None)
                 D_pred = np.diag(pred_vol)
-            else:
+            elif args.vol_mode == "oracle":
                 D_pred = np.diag(target_vol)
+            else:  # "historical" — default, no oracle info
+                # std of log-returns over the input window; feature 0 scaled by FEATURE_RETURN_SCALE
+                if x_i.dim() == 4:
+                    returns_window = x_i[0, :, :, 0].cpu().numpy()   # (window, n_assets)
+                else:
+                    returns_window = x_i[0].cpu().numpy()              # (window, n_assets)
+                # nanstd handles NaN entries from not-yet-traded futures contracts
+                hist_vol = np.nanstd(returns_window, axis=0) / FEATURE_RETURN_SCALE
+                # Scale per-bar vol to target-period vol: σ_T = σ_bar * sqrt(T)
+                hist_vol = hist_vol * np.sqrt(args.target_size)
+                # Assets with no window data (NaN or zero) get the max observed vol,
+                # so GMV assigns them near-zero weight instead of infinite weight
+                no_data_mask = ~np.isfinite(hist_vol) | (hist_vol < 1e-8)
+                if no_data_mask.any() and (~no_data_mask).any():
+                    hist_vol[no_data_mask] = hist_vol[~no_data_mask].max()
+                hist_vol = np.clip(hist_vol, a_min=1e-8, a_max=None)
+                D_pred = np.diag(hist_vol)
 
             # Visualize attention graph on first sample (GraphTransformer or GraphFactorTransformer)
             _attn_key = next(
@@ -855,9 +914,10 @@ def main(args):
             true_cov_ret = D_ret @ true_corr_mat @ D_ret
 
             # Initialize results dictionary for this sample
-            vars_res = {"ground_truth": compute_portfolio_variance(get_min_variance_weights(true_cov_ret), true_cov_ret)}
-            rets_res = {"ground_truth": compute_portfolio_return(get_min_variance_weights(true_cov_ret), actual_return)}
-            weights_res = {"ground_truth": get_min_variance_weights(true_cov_ret)}
+            _gt_w = get_min_variance_weights(true_cov_ret, mode=args.weight_mode, max_leverage=args.max_leverage)
+            vars_res = {"ground_truth": compute_portfolio_variance(_gt_w, true_cov_ret)}
+            rets_res = {"ground_truth": compute_portfolio_return(_gt_w, actual_return)}
+            weights_res = {"ground_truth": _gt_w}
 
             # Run inference for all active models
             for model_name, model in models.items():
@@ -883,7 +943,7 @@ def main(args):
                         metrics[model_name]["predicted_corrs"].append(pred_corr)
 
                     # Portfolio optimization with return-space covariance
-                    w_model = get_min_variance_weights(pred_cov_ret)
+                    w_model = get_min_variance_weights(pred_cov_ret, mode=args.weight_mode, max_leverage=args.max_leverage)
                     vars_res[model_name] = compute_portfolio_variance(w_model, true_cov_ret)
                     rets_res[model_name] = compute_portfolio_return(w_model, actual_return)
                     weights_res[model_name] = w_model
@@ -1106,12 +1166,12 @@ if __name__ == "__main__":
     parser.add_argument("--target_size", type=int, default=DEFAULT_TARGET_HORIZON)
     parser.add_argument("--stride", type=int, default=DEFAULT_STRIDE)
     parser.add_argument("--batch_size", type=int, default=DEFAULT_BATCH_SIZE_BACKTEST)
-    parser.add_argument(
-        "--checkpoint_path",
-        type=str,
-        default="/rds/general/user/hq122/home/ArticLake_Covar/model_weights/GraphTransformer_20260420_205816_best_model.pt",
-        help="Required path to the pre-trained model checkpoint.",
-    )
+    # parser.add_argument(
+    #     "--checkpoint_path",
+    #     type=str,
+    #     default="/rds/general/user/hq122/home/ArticLake_Covar/model_weights/GraphTransformer_20260420_205816_best_model.pt",
+    #     help="Required path to the pre-trained model checkpoint.",
+    # )
     parser.add_argument("--epochs", type=int, default=10)
     parser.add_argument("--seed", type=int, default=DEFAULT_SEED)
     parser.add_argument(
@@ -1156,6 +1216,18 @@ if __name__ == "__main__":
         action="store_true",
         default=DEFAULT_USE_GRAPH_TRANSFORMER_ABALATION_AXIAL,
         help="Enable GraphAblationTransformerAxial model",
+    )
+    parser.add_argument(
+        "--use_graph_transformer_dual",
+        action="store_true",
+        default=DEFAULT_USE_GRAPH_TRANSFORMER_DUAL,
+        help="Enable GraphTransformerDual model (dual-head: correlation + precision)",
+    )
+    parser.add_argument(
+        "--checkpoint_graph_transformer_dual",
+        type=str,
+        default=DEFAULT_CHECKPOINT_GRAPH_TRANSFORMER_DUAL,
+        help="Path to GraphTransformerDual checkpoint",
     )
     parser.add_argument(
         "--use_graph_factor_transformer",
@@ -1356,10 +1428,41 @@ if __name__ == "__main__":
         help="Path to NeuralCov checkpoint",
     )
     parser.add_argument(
+        "--vol_mode",
+        type=str,
+        default=DEFAULT_VOL_MODE,
+        choices=["historical", "oracle", "variance_predictor"],
+        help=(
+            "Volatility estimation method for D_pred (portfolio optimization input). "
+            "'historical': std of returns in input window — no oracle (default). "
+            "'oracle': true realized vol from target period — upper-bound reference. "
+            "'variance_predictor': use trained VariancePredictor (requires --use_variance_predictor)."
+        ),
+    )
+    parser.add_argument(
         "--use_variance_predictor",
         action="store_true",
         default=DEFAULT_USE_VARIANCE_PREDICTOR,
-        help="Use a trained VariancePredictor to replace true realized vol when building pred_cov_ret",
+        help="Load a trained VariancePredictor checkpoint (used when --vol_mode variance_predictor)",
+    )
+    parser.add_argument(
+        "--weight_mode",
+        type=str,
+        default=DEFAULT_WEIGHT_MODE,
+        choices=["long_only", "short_only", "long_short", "unlimited"],
+        help=(
+            "Portfolio weight constraint mode for GMV optimization. "
+            "'long_only': bounds [0,1], sum=1 (default). "
+            "'short_only': bounds [-1,0], sum=-1 (fully short). "
+            "'long_short': bounds [-L,L], sum=1, gross exposure ≤ L (use --max_leverage). "
+            "'unlimited': analytical GMV w ∝ Σ⁻¹1, no bounds."
+        ),
+    )
+    parser.add_argument(
+        "--max_leverage",
+        type=float,
+        default=DEFAULT_MAX_LEVERAGE,
+        help="Maximum gross leverage (sum of |w|) for --weight_mode long_short",
     )
     parser.add_argument(
         "--checkpoint_variance_predictor",
@@ -1456,7 +1559,7 @@ if __name__ == "__main__":
         "--heatmap_models",
         type=str,
         nargs="*",
-        default=["GraphTransformer"],
+        default=DEFAULT_HEATMAP_MODEL,
         metavar="MODEL",
         help=(
             "Models to generate paired heatmaps and GIF for (space-separated). "
