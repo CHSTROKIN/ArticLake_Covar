@@ -97,6 +97,23 @@ class VHARBaseline:
         self._fitted = True
         return self
 
+    @staticmethod
+    def _project_to_valid_corr(R: np.ndarray, eps: float = 1e-8) -> np.ndarray:
+        """Project an arbitrary symmetric matrix to the nearest valid correlation matrix.
+
+        Uses eigenvalue clipping to ensure PSD, then rescales to unit diagonal.
+        """
+        R = (R + R.T) / 2.0
+        vals, vecs = np.linalg.eigh(R)
+        vals = np.maximum(vals, eps)
+        R_psd = (vecs * vals) @ vecs.T
+        d = np.sqrt(np.diag(R_psd))
+        d[d < 1e-12] = 1e-12
+        D_inv = np.diag(1.0 / d)
+        R_corr = D_inv @ R_psd @ D_inv
+        np.fill_diagonal(R_corr, 1.0)
+        return R_corr
+
     def predict(self, x: torch.Tensor) -> torch.Tensor:
         x_np = x.cpu().numpy() if x.is_cuda else x.numpy()
         batch_size, window, n_assets = x_np.shape
@@ -127,8 +144,7 @@ class VHARBaseline:
                       self.W_l * R_l)
 
             R_pred = np.clip(R_pred, -0.9999, 0.9999)
-            R_pred = (R_pred + R_pred.T) / 2.0
-            np.fill_diagonal(R_pred, 1.0)
+            R_pred = self._project_to_valid_corr(R_pred)
             preds.append(R_pred)
 
         return torch.from_numpy(np.array(preds, dtype=np.float32))

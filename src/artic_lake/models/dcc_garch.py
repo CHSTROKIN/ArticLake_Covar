@@ -117,13 +117,22 @@ class DCCGARCHBaseline:
         if var0 < 1e-14:
             return (1e-8, 0.05, 0.90)
 
-        x0 = np.array([var0 * 0.05, 0.05, 0.90])
+        # Skip optimization for sparse assets — flat likelihood surface causes SLSQP to fail.
+        zero_frac = np.mean(returns == 0)
+        if zero_frac > 0.5:
+            return (float(var0 * 0.05), 0.05, 0.90)
 
-        bounds = [(1e-8, var0 * 10), (1e-6, 0.5), (0.5, 0.9999)]
-        constraints = {
-            "type": "ineq",
-            "fun": lambda p: 0.9999 - p[1] - p[2],  # α + β < 1
-        }
+        # Data-driven alpha initialisation from lag-1 ACF of squared returns.
+        r2 = returns ** 2
+        if len(r2) > 2 and np.std(r2) > 1e-20:
+            raw_acf = float(np.corrcoef(r2[1:], r2[:-1])[0, 1])
+            alpha_init = float(np.clip(raw_acf, 0.01, 0.20))
+        else:
+            alpha_init = 0.05
+        beta_init = min(0.90, 0.9998 - alpha_init)
+
+        x0 = np.array([var0 * 0.05, alpha_init, beta_init])
+        bounds = [(1e-8, var0 * 10), (1e-6, 0.5), (0.5, 0.9998 - alpha_init)]
 
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
@@ -131,20 +140,23 @@ class DCCGARCHBaseline:
                 self._garch_loglik,
                 x0,
                 args=(returns,),
-                method="SLSQP",
+                method="L-BFGS-B",
                 bounds=bounds,
-                constraints=constraints,
-                options={"maxiter": 200, "ftol": 1e-8},
+                options={"maxiter": 300, "ftol": 1e-6},
             )
 
         if res.success:
             omega, alpha, beta = res.x
+            # Enforce stationarity after optimisation.
+            if alpha + beta >= 0.9999:
+                total = alpha + beta
+                alpha = alpha / total * 0.998
+                beta = beta / total * 0.998
         else:
-            # Fall back to reasonable defaults
             logger.warning("GARCH(1,1) optimisation did not converge; using fallback params.")
             omega = var0 * 0.05
-            alpha = 0.05
-            beta = 0.90
+            alpha = alpha_init
+            beta = beta_init
 
         return float(omega), float(alpha), float(beta)
 

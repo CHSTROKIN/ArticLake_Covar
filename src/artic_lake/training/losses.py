@@ -459,6 +459,79 @@ class QLikeLoss(nn.Module):
         return (ratio - torch.log(ratio) - 1.0).mean()
 
 
+class DualMatrixLoss(nn.Module):
+    """Joint loss for GraphTransformerDual combining three terms:
+
+    1. Task loss     — MSE between predicted and target correlation matrix.
+    2. Consistency   — forces C @ P ≈ I (correlation × precision = identity).
+    3. Sparsity      — L1 penalty on off-diagonal precision entries to encourage
+                       a sparse conditional independence structure.
+
+    Usage: build the loss first, then bind the model before training starts:
+        criterion = DualMatrixLoss(...)
+        criterion.set_model(model)
+
+    During forward(), GraphTransformerDual caches last_pred_prec so this loss
+    can read it without modifying the Trainer or changing any signature.
+    If no model is bound (or the model has no cached precision), the loss falls
+    back to the task MSE only.
+    """
+
+    def __init__(self, lambda_sparse: float = 1e-3, beta_consist: float = 1.0):
+        """
+        Args:
+            lambda_sparse: Weight for the off-diagonal L1 sparsity penalty.
+            beta_consist:  Weight for the C @ P ≈ I consistency penalty.
+        """
+        super().__init__()
+        self.lambda_sparse = lambda_sparse
+        self.beta_consist = beta_consist
+        self._model_ref = None
+        self._last_components: dict = {}
+
+    def set_model(self, model: nn.Module) -> None:
+        """Bind the model so this loss can read model.last_pred_prec."""
+        self._model_ref = model
+
+    def forward(self, pred_corr: torch.Tensor, target_corr: torch.Tensor) -> torch.Tensor:
+        b, n, _ = pred_corr.shape
+        device = pred_corr.device
+
+        # Task loss: MSE on the full correlation matrix
+        loss_task = F.mse_loss(pred_corr, target_corr)
+        self._last_components = {"loss/task_mse": loss_task.item()}
+
+        # Fetch cached precision from the dual model; degrade gracefully if absent
+        pred_prec = None
+        if self._model_ref is not None and hasattr(self._model_ref, "last_pred_prec"):
+            pred_prec = self._model_ref.last_pred_prec
+
+        if pred_prec is None:
+            self._last_components["loss/total"] = loss_task.item()
+            return loss_task
+
+        # Consistency loss: C @ P should approximate the identity matrix
+        I = torch.eye(n, device=device).unsqueeze(0).expand(b, -1, -1)
+        identity_approx = torch.bmm(pred_corr, pred_prec)
+        loss_consist = F.mse_loss(identity_approx, I)
+
+        # Sparsity loss: L1 on off-diagonal precision elements
+        off_diag_mask = (1.0 - torch.eye(n, device=device)).unsqueeze(0)
+        loss_sparse = torch.sum(torch.abs(pred_prec * off_diag_mask)) / b
+
+        total = loss_task + self.beta_consist * loss_consist + self.lambda_sparse * loss_sparse
+
+        self._last_components.update({
+            "loss/consist":        loss_consist.item(),
+            "loss/sparse":         loss_sparse.item(),
+            "loss/total":          total.item(),
+        })
+        return total
+
+    def get_loss_components(self) -> dict:
+        return dict(self._last_components)
+
+
 class LogMSELoss(nn.Module):
     """MSE loss on log-volatility.
 
@@ -476,3 +549,28 @@ class LogMSELoss(nn.Module):
         log_pred = torch.log(pred_vol.clamp(min=self.eps))
         log_true = torch.log(target_vol.clamp(min=self.eps))
         return F.mse_loss(log_pred, log_true)
+
+
+class VolRMSELoss(nn.Module):
+    """RMSE loss on volatility values.
+
+    L = sqrt( mean( (v_pred - v_true)^2 ) )
+
+    Squares errors before averaging, strongly penalising large deviations.
+    Useful for detecting catastrophic tail mispredictions ("black swan" sensitivity).
+    """
+
+    def forward(self, pred_vol: torch.Tensor, target_vol: torch.Tensor) -> torch.Tensor:
+        return torch.sqrt(F.mse_loss(pred_vol, target_vol))
+
+
+class VolMAELoss(nn.Module):
+    """MAE loss on volatility values.
+
+    L = mean( |v_pred - v_true| )
+
+    Linear penalty: robust to outliers, reflects day-to-day forecast stability.
+    """
+
+    def forward(self, pred_vol: torch.Tensor, target_vol: torch.Tensor) -> torch.Tensor:
+        return F.l1_loss(pred_vol, target_vol)

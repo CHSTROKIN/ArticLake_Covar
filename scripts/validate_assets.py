@@ -19,7 +19,7 @@ def parse_args():
     p = argparse.ArgumentParser(description="Validate metals and contracts in arrow dataset.")
     p.add_argument("--arrow-path", default=DEFAULT_ARROW_PATH,
                    help=f"Glob pattern for arrow files (default: {DEFAULT_ARROW_PATH})")
-    p.add_argument("--arrow-path-2", default=None,
+    p.add_argument("--arrow-path-2", default=DEFAULT_ARROW_PATH_2,
                    help=f"Optional second glob pattern (e.g. {DEFAULT_ARROW_PATH_2})")
     p.add_argument("--max-tenors", type=int, default=DEFAULT_N_TENORS,
                    help="Max contracts per metal to consider (default: %(default)s)")

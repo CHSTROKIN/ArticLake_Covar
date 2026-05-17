@@ -8,6 +8,7 @@ import os
 import matplotlib.dates as mdates
 from pathlib import Path
 import logging
+from scipy.optimize import minimize
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -65,43 +66,83 @@ def compute_portfolio_return(weights: np.ndarray, mean_returns: np.ndarray) -> f
 #             return np.ones(n) / n
 
 #     return weights
-def get_min_variance_weights(cov_matrix: np.ndarray, vol_threshold=1e-5) -> np.ndarray:
+def get_min_variance_weights(
+    cov_matrix: np.ndarray,
+    vol_threshold: float = 1e-5,
+    mode: str = "long_only",
+    max_leverage: float = 10.0,
+) -> np.ndarray:
+    """Global minimum variance weights with selectable constraint mode.
+
+    Modes:
+        long_only   – bounds [0, 1], sum = 1 (default, long-only GMV)
+        short_only  – bounds [-1, 0], sum = -1 (fully short GMV)
+        long_short  – bounds [-max_leverage, max_leverage], sum = 1,
+                      gross exposure ≤ max_leverage
+        unlimited   – analytical solution w ∝ Σ⁻¹1, no bounds
+    """
     n = cov_matrix.shape[0]
     weights = np.zeros(n)
-    
-    # Extract the diagonal variances
-    variances = np.diag(cov_matrix)
 
-    # Identify "live" assets (variance above threshold)
+    variances = np.diag(cov_matrix)
     live_assets = variances > vol_threshold
 
-    # If every asset is dead, fall back to equal weights
     if not np.any(live_assets):
         return np.ones(n) / n
 
-    # Restrict the covariance matrix to live assets
     sub_cov = cov_matrix[np.ix_(live_assets, live_assets)]
+    m = sub_cov.shape[0]
 
-    # Run the optimizer on live assets only
-    def _solve(mat: np.ndarray) -> np.ndarray:
-        inv = np.linalg.pinv(mat)
-        ones = np.ones(mat.shape[0])
-        w = inv @ ones
-        w_sum = ones.T @ inv @ ones
-        if w_sum == 0 or np.isnan(w_sum):
-            return np.ones(mat.shape[0]) / mat.shape[0]
-        return w / w_sum
+    if mode == "unlimited":
+        ones = np.ones(m)
+        try:
+            inv_cov = np.linalg.pinv(sub_cov)
+            w_raw = inv_cov @ ones
+            denom = ones @ w_raw
+            sub_weights = w_raw / denom if abs(denom) > 1e-12 else ones / m
+        except np.linalg.LinAlgError:
+            sub_weights = ones / m
 
-    sub_weights = _solve(sub_cov)
-    
-    # Post-hoc guard against extreme leverage
-    if np.max(np.abs(sub_weights)) > 5.0:
-        ridge = (np.trace(sub_cov) / sub_cov.shape[0]) * 1e-4
-        sub_weights = _solve(sub_cov + np.eye(sub_cov.shape[0]) * max(ridge, 1e-12))
+    elif mode == "short_only":
+        x0 = -np.ones(m) / m
+        result = minimize(
+            fun=lambda w: w @ sub_cov @ w,
+            x0=x0,
+            method='SLSQP',
+            bounds=[(-1.0, 0.0)] * m,
+            constraints={'type': 'eq', 'fun': lambda w: w.sum() + 1},
+            options={'ftol': 1e-12, 'maxiter': 1000},
+        )
+        sub_weights = np.minimum(result.x, 0) if result.success else x0
 
-    # Place computed weights back at the original positions (dead assets keep weight 0)
+    elif mode == "long_short":
+        x0 = np.ones(m) / m
+        result = minimize(
+            fun=lambda w: w @ sub_cov @ w,
+            x0=x0,
+            method='SLSQP',
+            bounds=[(-max_leverage, max_leverage)] * m,
+            constraints=[
+                {'type': 'eq',  'fun': lambda w: w.sum() - 1},
+                {'type': 'ineq', 'fun': lambda w: max_leverage - np.sum(np.abs(w))},
+            ],
+            options={'ftol': 1e-12, 'maxiter': 1000},
+        )
+        sub_weights = result.x if result.success else x0
+
+    else:  # long_only (default)
+        x0 = np.ones(m) / m
+        result = minimize(
+            fun=lambda w: w @ sub_cov @ w,
+            x0=x0,
+            method='SLSQP',
+            bounds=[(0.0, 1.0)] * m,
+            constraints={'type': 'eq', 'fun': lambda w: w.sum() - 1},
+            options={'ftol': 1e-12, 'maxiter': 1000},
+        )
+        sub_weights = np.maximum(result.x, 0) if result.success else x0
+
     weights[live_assets] = sub_weights
-    
     return weights
 
 def get_equal_weights(n: int) -> np.ndarray:

@@ -6,6 +6,7 @@ DEFAULT_BAR_SIZE_TRAIN = "5min"
 DEFAULT_BAR_SIZE_BACKTEST = "5min"
 DEFAULT_OUTPUT_DIR = "data_metals"
 DEFAULT_CHUNK_ROWS = 10_000_000
+DEFAULT_VOL_MODE = "oracle"
 
 
 # Training Date Defaults
@@ -25,8 +26,10 @@ BACKTEST_TRAIN_END = "2025-09-30"
 BACKTEST_TEST_START = "2025-10-02"
 BACKTEST_TEST_END = "2025-12-22"
 
+
 # Model Defaults
-DEFAULT_MODEL = "GraphTransformer"
+DEFAULT_MODEL = "GraphTransformerDual"
+DEFAULT_HEATMAP_MODEL = []
 DEFAULT_N_METALS = 5
 DEFAULT_N_TENORS = 10
 DEFAULT_N_SPLITS = 10
@@ -45,6 +48,7 @@ DEFAULT_TARGET_HORIZON = 102
 # Paths
 DEFAULT_CHECKPOINT_DIR = "model_weights"
 DEFAULT_CACHE_DIR = "/rds/general/user/hq122/ephemeral/cache"
+DEFAULT_SAE_CHECKPOINT_DIR = "model_weights/sae"
 
 # =========================================================================
 # Backtest: Neural Model Flags (GraphTransformer default True, others False)
@@ -54,6 +58,7 @@ DEFAULT_USE_GRAPH_TRANSFORMER_ABALATION = True
 DEFAULT_USE_GRAPH_TRANSFORMER_ABALATION_AVERAGE = True
 DEFAULT_USE_GRAPH_TRANSFORMER_ABALATION_AXIAL = True
 DEFAULT_USE_GRAPH_FACTOR_TRANSFORMER = False
+DEFAULT_USE_GRAPH_TRANSFORMER_DUAL = True
 DEFAULT_USE_TRANSFORMER = False
 DEFAULT_USE_SIMPLE_NN = False
 DEFAULT_USE_NEURAL_COV = False
@@ -68,11 +73,11 @@ DEFAULT_USE_VHAR = True
 DEFAULT_USE_MLE = True
 DEFAULT_USE_LS = True
 DEFAULT_USE_QIS = True
-DEFAULT_USE_HIST_AVG_HY = False
-DEFAULT_USE_HIST_AVG_BASIC = False
-DEFAULT_USE_ORACLE_AVG = False
+DEFAULT_USE_HIST_AVG_HY = True
+DEFAULT_USE_HIST_AVG_BASIC = True
+DEFAULT_USE_ORACLE_AVG = True
 DEFAULT_USE_PREV_DAY_HY = True
-DEFAULT_USE_IDENTITY = False
+DEFAULT_USE_IDENTITY = True
 
 # =========================================================================
 # Backtest: Realized-Kernel (HY-style) Baseline Flags (all default False)
@@ -88,12 +93,12 @@ DEFAULT_USE_QIS_HY       = True
 # =========================================================================
 # Backtest: Neural Model Checkpoint Paths
 # =========================================================================
-DEFAULT_CHECKPOINT_GRAPH_TRANSFORMER = "/rds/general/user/hq122/home/ArticLake_Covar/model_weights/GraphTransformer_w2040_t102_s102_bar5min_m5t10_GMVPortfoliox1.0+FisherZHuberx1.0_20260509_191941_best.pt"
+DEFAULT_CHECKPOINT_GRAPH_TRANSFORMER = "/rds/general/user/hq122/home/ArticLake_Covar/model_weights/GraphTransformer_w2040_t102_s102_bar5min_m5t10_GMVPortfoliox1.0+FisherZHuberx2.0_20260512_155317_last.pt"
 DEFAULT_CHECKPOINT_GRAPH_FACTOR_TRANSFORMER = "/rds/general/user/hq122/home/ArticLake_Covar/model_weights/GraphFactorTransformer_w2040_t102_s102_bar5min_m5t10_Steinx1.0+GMVPortfoliox1.0+EigenvalueBarrierx0.1_20260503_015510_best.pt"
-DEFAULT_CHECKPOINT_GRAPH_TRANSFORMER_ABLATION= "/rds/general/user/hq122/home/ArticLake_Covar/model_weights/GraphTransformerAbalation_w2040_t102_s102_bar5min_m5t10_GMVPortfoliox2.0+EigenvalueBarrierx0.25+WeightedOffDiagonalx1.0_20260504_130216_best.pt"
+DEFAULT_CHECKPOINT_GRAPH_TRANSFORMER_ABLATION = "/rds/general/user/hq122/home/ArticLake_Covar/model_weights/GraphTransformerAbalation_w2040_t102_s102_bar5min_m5t10_GMVPortfoliox2.0+EigenvalueBarrierx0.25+WeightedOffDiagonalx1.0_20260504_130216_best.pt"
 DEFAULT_CHECKPOINT_GRAPH_TRANSFORMER_ABLATION_AVERAGE = "/rds/general/user/hq122/home/ArticLake_Covar/model_weights/GraphTransformerAbalationAverage_w2040_t102_s102_bar5min_m5t10_GMVPortfoliox2.0+EigenvalueBarrierx0.25+WeightedOffDiagonalx1.0_20260504_142559_best.pt"
 DEFAULT_CHECKPOINT_GRAPH_TRANSFORMER_ABLATION_AXIAL = "/rds/general/user/hq122/home/ArticLake_Covar/model_weights/GraphAblationTransformerAxial_w2040_t102_s102_bar5min_m5t10_GMVPortfoliox2.0+EigenvalueBarrierx0.25+WeightedOffDiagonalx1.0_20260504_135219_best.pt"
-
+DEFAULT_CHECKPOINT_GRAPH_TRANSFORMER_DUAL = "/rds/general/user/hq122/home/ArticLake_Covar/model_weights/GraphTransformerDual_w2040_t102_s102_bar5min_m5t10_GMVPortfoliox1.0+FisherZHuberx2.0+EigenvalueBarrierx1.0+DualMatrixx1.0_20260515_212808_last.pt"
 DEFAULT_CHECKPOINT_TRANSFORMER = "model_weights/transformer.pt"
 DEFAULT_CHECKPOINT_SIMPLE_NN = "model_weights/simple_nn.pt"
 DEFAULT_CHECKPOINT_NEURAL_COV = "model_weights/neural_cov.pt"
@@ -116,3 +121,9 @@ DEFAULT_EWMA_ALPHA = 0.94
 # =========================================================================
 DEFAULT_USE_VARIANCE_PREDICTOR = False
 DEFAULT_CHECKPOINT_VARIANCE_PREDICTOR = "/rds/general/user/hq122/home/ArticLake_Covar/model_weights/VariancePredictor_w2040_t102_s102_bar5min_m5t10_LogMSE_20260509_181759_best.pt"
+
+# =========================================================================
+# Backtest: Portfolio Weight Mode
+# =========================================================================
+DEFAULT_WEIGHT_MODE = "long_short" # "long_only", "short_only", "long_short", "unlimited"
+DEFAULT_MAX_LEVERAGE = 5.0
