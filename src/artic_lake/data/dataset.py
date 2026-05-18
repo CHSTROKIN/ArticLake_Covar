@@ -286,9 +286,10 @@ def create_time_split_dataloaders(
             raw_stream = fetcher.iter_raw_data(start_date=start, end_date=end)
             processed_stream = processor.iter_process(raw_stream, available_assets)
             stream_key = cache_manager.make_stream_key(
-                data=fetcher.data_path, start=start, end=end, 
+                data=fetcher.data_path, start=start, end=end,
                 assets=",".join(sorted(available_assets)), bar=processor.bar_size,
-                win=processor.window_size, horiz=processor.target_horizon, stride=processor.stride
+                win=processor.window_size, horiz=processor.target_horizon, stride=processor.stride,
+                n_levels=processor.n_levels,
             )
             return cache_manager.iter_cached(processed_stream, stream_key)
 

@@ -590,18 +590,19 @@ def main(args):
         test_arrow_path = train_arrow_path
 
     fetcher = ArrowDataFetcher(
-        data_path=train_arrow_path, max_tenors=args.n_tenors
+        data_path=train_arrow_path, max_tenors=args.n_tenors, n_levels=args.n_levels
     )
     test_fetcher = (
-        ArrowDataFetcher(data_path=test_arrow_path, max_tenors=args.n_tenors)
+        ArrowDataFetcher(data_path=test_arrow_path, max_tenors=args.n_tenors, n_levels=args.n_levels)
         if test_arrow_path != train_arrow_path
         else fetcher
     )
     processor = DataProcessor(
-        bar_size=args.bar_size,  # bar_size moved here
-        window_size=args.window_size, 
-        stride=args.stride, 
-        target_horizon=args.target_size
+        bar_size=args.bar_size,
+        window_size=args.window_size,
+        stride=args.stride,
+        target_horizon=args.target_size,
+        n_levels=args.n_levels,
     )
     cache_manager = CacheManager(cache_enabled=True) # Instantiate CacheManager
     
@@ -1149,6 +1150,13 @@ if __name__ == "__main__":
         ),
     )
     parser.add_argument("--bar_size", type=str, default=DEFAULT_BAR_SIZE_BACKTEST)
+    parser.add_argument(
+        "--n_levels",
+        type=int,
+        default=10,
+        help="Number of order book levels to include as features (1=L1 only, 10=full book). "
+             "n_features = 3 + 4*(n_levels-1). Use --n_levels 1 to match old 3-feature checkpoints.",
+    )
     parser.add_argument("--train_start", type=str, default=BACKTEST_TRAIN_START)
     parser.add_argument("--train_end", type=str, default=BACKTEST_TRAIN_END)
     parser.add_argument("--test_start", type=str, default=BACKTEST_TEST_START)

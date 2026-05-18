@@ -23,10 +23,11 @@ _FILENAME_DATE_RE = re.compile(r'_(\d{8})\.arrow$')
 class ArrowDataFetcher:
     """[SOURCE] Streams raw data chunks from Arrow files without transforming them."""
     
-    def __init__(self, data_path: str = "dataset/*.arrow", chunk_rows: int = 10_000_000, max_tenors: int = 3):
+    def __init__(self, data_path: str = "dataset/*.arrow", chunk_rows: int = 10_000_000, max_tenors: int = 3, n_levels: int = 1):
         self.data_path = data_path
         self.chunk_rows = chunk_rows
         self.max_tenors = max_tenors
+        self.n_levels = n_levels
         self._file_index = None
         self._file_index_path = None
         self._discovered_assets = None
@@ -223,7 +224,12 @@ class ArrowDataFetcher:
             if not file_paths: file_paths = [self.data_path] if Path(self.data_path).exists() else []
 
         dataset = ds.dataset(file_paths, format="ipc")
-        columns = [c for c in ["time", "symbol", "contract", "bestBid", "bestBidSize", "bestOffer", "bestOfferSize"] if c in dataset.schema.names]
+        level_cols = []
+        for k in range(2, self.n_levels + 1):
+            level_cols += [f"bidPrc_level_{k}", f"bidSize_level_{k}",
+                           f"offerPrc_level_{k}", f"offerSize_level_{k}"]
+        all_cols = ["time", "symbol", "contract", "bestBid", "bestBidSize", "bestOffer", "bestOfferSize"] + level_cols
+        columns = [c for c in all_cols if c in dataset.schema.names]
 
         min_valid_time = pd.Timestamp(MIN_VALID_TIME).to_datetime64()
         filter_expr = pc.field("time") >= min_valid_time

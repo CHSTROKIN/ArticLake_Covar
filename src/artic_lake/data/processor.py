@@ -334,12 +334,13 @@ class HayashiYoshidaEstimator:
 class DataProcessor:
     """[TRANSFORMER] Handles pandas logic: pivoting, resampling, and HY correlation math."""
     
-    def __init__(self, bar_size: str = "1s", window_size: int = 100, stride: int = 10, fill_method: str = "ffill", target_horizon: int = 60):
+    def __init__(self, bar_size: str = "1s", window_size: int = 100, stride: int = 10, fill_method: str = "ffill", target_horizon: int = 60, n_levels: int = 1):
         self.bar_size = bar_size
         self.window_size = window_size
         self.stride = stride
         self.fill_method = fill_method
         self.target_horizon = target_horizon
+        self.n_levels = n_levels
 
     def _raw_to_bars_and_ticks(self, df: pd.DataFrame, available_assets: list, min_total_size: float = 1.0) -> Tuple[pd.DataFrame, pd.DataFrame]:
         mask = df["symbol"].isin(SYMBOL_MAP)
@@ -366,6 +367,37 @@ class DataProcessor:
         valid_data["mid_price"] = (bid + ask) / 2
 
         features = ["mid_price", "bestBidSize", "bestOfferSize"]
+
+        if self.n_levels > 1:
+            is_spread_tick = valid_data["asset_name"].str.contains("-")
+            best_b = valid_data["bestBid"]
+            best_o = valid_data["bestOffer"]
+            for k in range(2, self.n_levels + 1):
+                bid_col   = f"bidPrc_level_{k}"
+                offer_col = f"offerPrc_level_{k}"
+                bsz_col   = f"bidSize_level_{k}"
+                osz_col   = f"offerSize_level_{k}"
+                if bid_col not in valid_data.columns:
+                    break
+                bid_k  = valid_data[bid_col].astype(float)
+                off_k  = valid_data[offer_col].astype(float)
+                # Bid depth: how far level k is below best bid
+                bd = pd.Series(0.0, index=valid_data.index)
+                om = ~is_spread_tick & (bid_k > 0) & (best_b > 0)
+                bd[om] = np.log(best_b[om] / bid_k[om]).clip(lower=0)
+                sm = is_spread_tick
+                bd[sm] = (best_b[sm] - bid_k[sm]) / (best_b[sm].abs() + 1e-8)
+                # Offer depth: how far level k is above best offer
+                od = pd.Series(0.0, index=valid_data.index)
+                om2 = ~is_spread_tick & (off_k > 0) & (best_o > 0)
+                od[om2] = np.log(off_k[om2] / best_o[om2]).clip(lower=0)
+                od[sm]  = (off_k[sm] - best_o[sm]) / (best_o[sm].abs() + 1e-8)
+                valid_data[f"bid_depth_{k}"]   = bd.fillna(0)
+                valid_data[f"offer_depth_{k}"] = od.fillna(0)
+                valid_data[f"bid_size_{k}"]    = np.log(valid_data[bsz_col].astype(float) + 1)
+                valid_data[f"offer_size_{k}"]  = np.log(valid_data[osz_col].astype(float) + 1)
+                features.extend([f"bid_depth_{k}", f"offer_depth_{k}",
+                                  f"bid_size_{k}", f"offer_size_{k}"])
         mi = pd.MultiIndex.from_product([features, available_assets])
         
         # Extract ticks (set_index does not sort by default, leveraging existing ordering)
@@ -426,10 +458,15 @@ class DataProcessor:
                 if spread_cols:
                     ret[spread_cols] = (mid[spread_cols] - mid[spread_cols].shift(1)) / (mid[spread_cols].shift(1).abs() + 1e-8)
                 returns["mid_price"] = ret.replace([np.inf, -np.inf], 0).fillna(0)
-            if "bestBidSize" in features: 
+            if "bestBidSize" in features:
                 returns["bestBidSize"] = np.log(price_df["bestBidSize"].fillna(0) + 1)
-            if "bestOfferSize" in features: 
+            if "bestOfferSize" in features:
                 returns["bestOfferSize"] = np.log(price_df["bestOfferSize"].fillna(0) + 1)
+            # Level features are pre-computed in _raw_to_bars_and_ticks; copy as-is
+            known = {"mid_price", "bestBidSize", "bestOfferSize"}
+            for feat in features:
+                if feat not in known:
+                    returns[feat] = price_df[feat].fillna(0)
             return returns
         else:
             returns = np.log(price_df / price_df.shift(1))
@@ -452,12 +489,22 @@ class DataProcessor:
                 if feat in clean_returns.columns.levels[0]:
                     return clean_returns[feat][asset_cols].values
                 return np.zeros((total_sampled, len(asset_cols)), dtype=np.float32)
-                
+
             arr_mid = get_arr("mid_price")
             arr_bid = get_arr("bestBidSize")
             arr_off = get_arr("bestOfferSize")
+            # Pre-fetch arrays for each additional order book level
+            level_arrs = []
+            for k in range(2, self.n_levels + 1):
+                level_arrs.append((
+                    get_arr(f"bid_depth_{k}"),
+                    get_arr(f"offer_depth_{k}"),
+                    get_arr(f"bid_size_{k}"),
+                    get_arr(f"offer_size_{k}"),
+                ))
         else:
             arr_single = clean_returns[asset_cols].values
+            level_arrs = []
 
         # Extract target arrays (Y)
         tick_times = raw_tick_df.index.values.astype(np.int64)
@@ -481,10 +528,17 @@ class DataProcessor:
             # --- Build the X window (no .iloc at all) ---
             start_x = t - self.window_size
             if is_multi:
-                x_window = np.zeros((self.window_size, len(asset_cols), 3), dtype=np.float32)
+                n_feat = 3 + 4 * len(level_arrs)
+                x_window = np.zeros((self.window_size, len(asset_cols), n_feat), dtype=np.float32)
                 x_window[:, :, 0] = arr_mid[start_x:t] * FEATURE_RETURN_SCALE
                 x_window[:, :, 1] = arr_bid[start_x:t] / FEATURE_SIZE_SCALE
                 x_window[:, :, 2] = arr_off[start_x:t] / FEATURE_SIZE_SCALE
+                for j, (arr_bd, arr_od, arr_bs, arr_os) in enumerate(level_arrs):
+                    base = 3 + 4 * j
+                    x_window[:, :, base + 0] = arr_bd[start_x:t] * FEATURE_RETURN_SCALE
+                    x_window[:, :, base + 1] = arr_od[start_x:t] * FEATURE_RETURN_SCALE
+                    x_window[:, :, base + 2] = arr_bs[start_x:t] / FEATURE_SIZE_SCALE
+                    x_window[:, :, base + 3] = arr_os[start_x:t] / FEATURE_SIZE_SCALE
             else:
                 x_window = arr_single[start_x:t] * FEATURE_RETURN_SCALE
 

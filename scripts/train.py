@@ -61,7 +61,7 @@ from artic_lake.config.constants import (
     DEFAULT_CHECKPOINT_DIR,
     DEFAULT_CACHE_DIR,
     DEFAULT_TARGET_HORIZON,
-    DEFAULT_HEATMAP_MODEL,
+    DEFAULT_N_LEVEL,
 )
 
 from artic_lake.training.losses import WeightedOffDiagonalLoss, GMVPortfolioLoss, WeightedSumLoss, PrecisionL1Loss, EigenvalueBarrierLoss, DualMatrixLoss
@@ -116,7 +116,7 @@ def main(args):
     # Data fetching
     logger.info("Fetching data...")
     fetcher = ArrowDataFetcher(
-        data_path=args.arrow_path, max_tenors=args.n_tenors  # bar_size removed
+        data_path=args.arrow_path, max_tenors=args.n_tenors, n_levels=args.n_levels
     )
 
     # Safe schema discovery — reads a small sample via Arrow-native slice, no generator
@@ -134,10 +134,11 @@ def main(args):
     logger.info(f"Using streaming assets: {available_assets}")
 
     processor = DataProcessor(
-        bar_size=args.bar_size,  # bar_size moved here
-        window_size=args.window_size, 
-        stride=args.stride, 
-        target_horizon=args.target_size
+        bar_size=args.bar_size,
+        window_size=args.window_size,
+        stride=args.stride,
+        target_horizon=args.target_size,
+        n_levels=args.n_levels,
     )
 
     cache_dir = args.cache_dir if args.cache_dir else None  # None → auto-detect
@@ -496,6 +497,13 @@ if __name__ == "__main__":
     parser.add_argument("--dataset", type=str, default="arrow", choices=["arrow"])
     parser.add_argument("--arrow_path", type=str, default=DEFAULT_ARROW_PATH)
     parser.add_argument("--bar_size", type=str, default=DEFAULT_BAR_SIZE_TRAIN)
+    parser.add_argument(
+        "--n_levels",
+        type=int,
+        default=DEFAULT_N_LEVEL,
+        help="Number of order book levels to include as features (1=L1 only, 10=full book). "
+             "n_features = 3 + 4*(n_levels-1). Use --n_levels 1 to match old 3-feature checkpoints.",
+    )
 
     # Time-based split args (arrow dataset only)
     parser.add_argument(
@@ -577,12 +585,12 @@ if __name__ == "__main__":
     parser.add_argument("--loss_threshold", type=float, default=0.5, help="Threshold for WeightedOffDiagonal loss")
     parser.add_argument("--active_weight", type=float, default=10.0, help="Weight for active elements in WeightedOffDiagonal loss")
     parser.add_argument("--base_weight", type=float, default=1.0, help="Weight for inactive elements in WeightedOffDiagonal loss")
-    parser.add_argument("--losses", type=str, nargs="+", default=["GMVPortfolio","FisherZHuber", "EigenvalueBarrier","DualMatrix"],
+    parser.add_argument("--losses", type=str, nargs="+", default=["GMVPortfolio","FisherZHuber", "EigenvalueBarrier"],
                         metavar="LOSS_NAME",
                         help="Space-separated list of loss names for multi-loss mode (e.g. --losses GMVPortfolio Stein OffDiagonal). "
                              "Valid: OffDiagonal FisherZHuber Stein WeightedOffDiagonal GMVPortfolio EigenvalueBarrier. "
                              "Use with --loss_weights. Takes precedence over --loss/--portfolio_weight.")
-    parser.add_argument("--loss_weights", type=float, nargs="+", default=[1.0, 2.0, 1.0, 1.0],
+    parser.add_argument("--loss_weights", type=float, nargs="+", default=[1.0, 2.0, 1.0],
                         metavar="W",
                         help="Space-separated weights for each loss in --losses (same order). Defaults to 1.0 for each.")
 
