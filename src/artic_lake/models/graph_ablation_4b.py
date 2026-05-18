@@ -170,7 +170,7 @@ class GraphTransformerAbalationAverage(BaseModel):
         
     def __repr__(self) -> str:
         return (
-            f"GraphTransformer_Axial_PSD("
+            f"GraphTransformer_Average_Axial_PSD("
             f"n_assets={self.n_assets}, "
             f"window_size={self.window_size}, "
             f"d_model={self.d_model})"

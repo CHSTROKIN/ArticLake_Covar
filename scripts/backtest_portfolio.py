@@ -47,6 +47,7 @@ from artic_lake.models import (
     GraphTransformerAbalationAverage,
     GraphAblationTransformerAxial,
     GraphTransformerDual,
+    GraphTransformerJoint,
 )
 from artic_lake.models.vhar import VHARBaseline
 from artic_lake.models.average import AverageOracleBaseline, HistoricalAverageBaseline, HistoricalBasicBaseline, PreviousDayHYBaseline, IdentityBaseline
@@ -126,6 +127,10 @@ from artic_lake.config.constants import (
     DEFAULT_USE_QIS_HY,
     DEFAULT_USE_VARIANCE_PREDICTOR,
     DEFAULT_CHECKPOINT_VARIANCE_PREDICTOR,
+    DEFAULT_USE_GRAPH_TRANSFORMER_JOINT,
+    DEFAULT_CHECKPOINT_GRAPH_TRANSFORMER_JOINT,
+    DEFAULT_USE_JOINT_VARIANCE_PREDICTOR,
+    DEFAULT_CHECKPOINT_JOINT_VARIANCE_PREDICTOR,
     DEFAULT_SAE_CHECKPOINT_DIR,
     DEFAULT_HEATMAP_MODEL,
     DEFAULT_VOL_MODE,
@@ -391,6 +396,38 @@ def build_active_models(args, n_assets, n_metals, n_tenors, window_size, device)
             logger.info("GraphTransformerDual loaded successfully.")
         else:
             logger.warning(f"GraphTransformerDual checkpoint not found at {checkpoint_path}, skipping.")
+
+    if args.use_graph_transformer_joint:
+        checkpoint_path = args.checkpoint_graph_transformer_joint
+        if checkpoint_path and Path(checkpoint_path).exists():
+            logger.info(f"Loading GraphTransformerJoint from {checkpoint_path}...")
+            checkpoint = torch.load(checkpoint_path, map_location=device)
+            _validate_checkpoint_params(checkpoint_path, checkpoint, args, "GraphTransformerJoint", n_assets)
+            state_dict = (
+                checkpoint["model_state_dict"] if "model_state_dict" in checkpoint else checkpoint
+            )
+
+            n_features = 4
+            if "time_encoder.weight_ih_l0" in state_dict:
+                n_features = state_dict["time_encoder.weight_ih_l0"].shape[1]
+
+            model = GraphTransformerJoint(
+                n_metals=n_metals,
+                n_tenors=n_tenors,
+                window_size=window_size,
+                d_model=64,
+                n_head=4,
+                l_max=60,
+                n_features=n_features,
+                device=device,
+            )
+            model.load_state_dict(state_dict)
+            model.to(device)
+            model.eval()
+            models["GraphTransformerJoint"] = model
+            logger.info("GraphTransformerJoint loaded successfully.")
+        else:
+            logger.warning(f"GraphTransformerJoint checkpoint not found at {checkpoint_path}, skipping.")
 
     if args.use_transformer:
         checkpoint_path = args.checkpoint_transformer
@@ -682,6 +719,33 @@ def main(args):
                 "falling back to true realized vol."
             )
 
+    joint_variance_predictor = None
+    if args.use_joint_variance_predictor:
+        jvp_path = args.checkpoint_joint_variance_predictor
+        if jvp_path and Path(jvp_path).exists():
+            logger.info(f"Loading GraphTransformerJoint as joint variance predictor from {jvp_path}...")
+            jvp_ckpt = torch.load(jvp_path, map_location=device)
+            jvp_state = jvp_ckpt["model_state_dict"]
+            jvp_n_features = jvp_state["time_encoder.weight_ih_l0"].shape[1]
+            joint_variance_predictor = GraphTransformerJoint(
+                n_metals=n_metals,
+                n_tenors=n_tenors,
+                window_size=args.window_size,
+                d_model=64,
+                n_head=4,
+                l_max=60,
+                n_features=jvp_n_features,
+                device=device,
+            )
+            joint_variance_predictor.load_state_dict(jvp_state)
+            joint_variance_predictor.to(device).eval()
+            logger.info("Joint variance predictor (GraphTransformerJoint) loaded successfully.")
+        else:
+            logger.warning(
+                f"Joint variance predictor checkpoint not found at '{jvp_path}', "
+                "falling back to true realized vol."
+            )
+
     if not models:
         raise ValueError(
             "No models could be loaded. Check your --use_* flags and checkpoint paths."
@@ -835,6 +899,14 @@ def main(args):
                     raise ValueError("--vol_mode variance_predictor requires --use_variance_predictor and a valid --checkpoint_variance_predictor")
                 with torch.no_grad():
                     pred_vol = variance_predictor.predict(x_i).numpy()[0]  # (n_assets,)
+                pred_vol = np.clip(pred_vol, a_min=1e-8, a_max=None)
+                D_pred = np.diag(pred_vol)
+            elif args.vol_mode == "joint_variance_predictor":
+                if joint_variance_predictor is None:
+                    raise ValueError("--vol_mode joint_variance_predictor requires --use_joint_variance_predictor and a valid --checkpoint_joint_variance_predictor")
+                with torch.no_grad():
+                    joint_variance_predictor.predict(x_i)  # forward() caches last_pred_var
+                    pred_vol = joint_variance_predictor.last_pred_var.cpu().numpy()[0]  # (n_assets,)
                 pred_vol = np.clip(pred_vol, a_min=1e-8, a_max=None)
                 D_pred = np.diag(pred_vol)
             elif args.vol_mode == "oracle":
@@ -1238,6 +1310,30 @@ if __name__ == "__main__":
         help="Path to GraphTransformerDual checkpoint",
     )
     parser.add_argument(
+        "--use_graph_transformer_joint",
+        action="store_true",
+        default=DEFAULT_USE_GRAPH_TRANSFORMER_JOINT,
+        help="Enable GraphTransformerJoint model (joint correlation + variance head)",
+    )
+    parser.add_argument(
+        "--checkpoint_graph_transformer_joint",
+        type=str,
+        default=DEFAULT_CHECKPOINT_GRAPH_TRANSFORMER_JOINT,
+        help="Path to GraphTransformerJoint checkpoint",
+    )
+    parser.add_argument(
+        "--use_joint_variance_predictor",
+        action="store_true",
+        default=DEFAULT_USE_JOINT_VARIANCE_PREDICTOR,
+        help="Load a GraphTransformerJoint checkpoint to supply D_pred vol (used with --vol_mode joint_variance_predictor)",
+    )
+    parser.add_argument(
+        "--checkpoint_joint_variance_predictor",
+        type=str,
+        default=DEFAULT_CHECKPOINT_JOINT_VARIANCE_PREDICTOR,
+        help="Path to GraphTransformerJoint checkpoint used as joint variance predictor",
+    )
+    parser.add_argument(
         "--use_graph_factor_transformer",
         action="store_true",
         default=DEFAULT_USE_GRAPH_FACTOR_TRANSFORMER,
@@ -1439,12 +1535,13 @@ if __name__ == "__main__":
         "--vol_mode",
         type=str,
         default=DEFAULT_VOL_MODE,
-        choices=["historical", "oracle", "variance_predictor"],
+        choices=["historical", "oracle", "variance_predictor", "joint_variance_predictor"],
         help=(
             "Volatility estimation method for D_pred (portfolio optimization input). "
             "'historical': std of returns in input window — no oracle (default). "
             "'oracle': true realized vol from target period — upper-bound reference. "
-            "'variance_predictor': use trained VariancePredictor (requires --use_variance_predictor)."
+            "'variance_predictor': use trained VariancePredictor (requires --use_variance_predictor). "
+            "'joint_variance_predictor': use GraphTransformerJoint vol head (requires --use_joint_variance_predictor)."
         ),
     )
     parser.add_argument(

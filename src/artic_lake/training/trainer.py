@@ -173,8 +173,11 @@ class Trainer:
             total_off_diag_sse = 0.0
 
             pbar = tqdm(self.train_loader, desc="Training")
-            for X, Y, *_ in pbar:  # V (volatility), P_start/P_end not used in training
+            for X, Y, V, *_ in pbar:  # V = per-asset realized vol; passed to FullCovGMVLoss
                 X, Y = X.to(self.device), Y.to(self.device)
+                V = V.to(self.device)
+                if hasattr(self.criterion, "set_vol_target"):
+                    self.criterion.set_vol_target(V)
                 X_prepared = self._prepare_input(X)
                 
                 self.optimizer.zero_grad()
@@ -267,8 +270,11 @@ class Trainer:
         total_min_eigval = 0.0
         total_max_eigval = 0.0
 
-        for X, Y, *_ in self.test_loader:  # V (volatility), P_start/P_end not used in evaluation
+        for X, Y, V, *_ in self.test_loader:  # V = per-asset realized vol
             X, Y = X.to(self.device), Y.to(self.device)
+            V = V.to(self.device)
+            if hasattr(self.criterion, "set_vol_target"):
+                self.criterion.set_vol_target(V)
             X_prepared = self._prepare_input(X)
             pred = self.model(X_prepared)
 

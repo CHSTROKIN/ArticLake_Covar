@@ -27,6 +27,7 @@ from artic_lake.models import (
     GraphTransformerAbalationAverage,
     GraphAblationTransformerAxial,
     GraphTransformerDual,
+    GraphTransformerJoint,
 )
 from artic_lake.training import Trainer, compare_with_baseline
 from artic_lake.training.losses import OffDiagonalLoss, FisherZHuberLoss, SteinLoss
@@ -64,7 +65,7 @@ from artic_lake.config.constants import (
     DEFAULT_N_LEVEL,
 )
 
-from artic_lake.training.losses import WeightedOffDiagonalLoss, GMVPortfolioLoss, WeightedSumLoss, PrecisionL1Loss, EigenvalueBarrierLoss, DualMatrixLoss
+from artic_lake.training.losses import WeightedOffDiagonalLoss, GMVPortfolioLoss, WeightedSumLoss, PrecisionL1Loss, EigenvalueBarrierLoss, DualMatrixLoss, FullCovGMVLoss
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -89,9 +90,11 @@ def build_loss_module(name: str, args) -> torch.nn.Module:
         return EigenvalueBarrierLoss(tau=args.eigen_barrier_tau)
     elif name == "DualMatrix":
         return DualMatrixLoss(lambda_sparse=args.dual_lambda_sparse, beta_consist=args.dual_beta_consist)
+    elif name == "FullCovGMV":
+        return FullCovGMVLoss(eps=args.gmv_eps, scale_by_n=not args.no_scale_by_n)
     else:
         raise ValueError(
-            f"Unknown loss '{name}'. Valid: OffDiagonal, FisherZHuber, Stein, WeightedOffDiagonal, GMVPortfolio, EigenvalueBarrier, DualMatrix"
+            f"Unknown loss '{name}'. Valid: OffDiagonal, FisherZHuber, Stein, WeightedOffDiagonal, GMVPortfolio, EigenvalueBarrier, DualMatrix, FullCovGMV"
         )
 
 
@@ -326,6 +329,26 @@ def main(args):
             n_features=n_features,
             device=device,
         )
+    elif args.model == "GraphTransformerJoint":
+        n_metals = args.n_metals
+        n_tenors = args.n_tenors
+        if n_metals * n_tenors != n_assets:
+            logger.warning(
+                f"args.n_metals ({n_metals}) * args.n_tenors ({n_tenors}) != n_assets ({n_assets}). Overriding to n_metals={n_assets}, n_tenors=1."
+            )
+            n_metals = n_assets
+            n_tenors = 1
+
+        model = GraphTransformerJoint(
+            n_metals=n_metals,
+            n_tenors=n_tenors,
+            window_size=args.window_size,
+            d_model=64,
+            n_head=4,
+            l_max=60,
+            n_features=n_features,
+            device=device,
+        )
     else:
         raise ValueError(f"Unknown model: {args.model}")
 
@@ -371,16 +394,18 @@ def main(args):
         criterion = build_loss_module(args.loss, args)
         loss_name = args.loss
 
-    # Bind model reference into DualMatrixLoss so it can read last_pred_prec
-    def _bind_dual_loss(loss_module, model):
-        if isinstance(loss_module, DualMatrixLoss):
-            loss_module.set_model(model)
-        elif isinstance(loss_module, WeightedSumLoss):
+    # Bind model reference into DualMatrixLoss / FullCovGMVLoss
+    def _bind_model_losses(loss_module, model):
+        for cls in (DualMatrixLoss, FullCovGMVLoss):
+            if isinstance(loss_module, cls):
+                loss_module.set_model(model)
+        if isinstance(loss_module, WeightedSumLoss):
             for sub in loss_module._loss_modules.values():
-                if isinstance(sub, DualMatrixLoss):
-                    sub.set_model(model)
+                for cls in (DualMatrixLoss, FullCovGMVLoss):
+                    if isinstance(sub, cls):
+                        sub.set_model(model)
 
-    _bind_dual_loss(criterion, model)
+    _bind_model_losses(criterion, model)
 
     # Optional model regularizer (GraphFactorTransformer only)
     model_regularizer = None
@@ -562,7 +587,7 @@ if __name__ == "__main__":
         default=DEFAULT_MODEL,
         choices=["SimpleNN", "Transformer", "GraphTransformer", "GraphFactorTransformer",
                  "GraphTransformerAbalation", "GraphTransformerAbalationAverage", "GraphAblationTransformerAxial",
-                 "GraphTransformerDual"],
+                 "GraphTransformerDual", "GraphTransformerJoint"],
     )
     parser.add_argument("--n_metals", type=int, default=DEFAULT_N_METALS)
     parser.add_argument("--n_tenors", type=int, default=DEFAULT_N_TENORS)
@@ -579,16 +604,16 @@ if __name__ == "__main__":
     parser.add_argument("--seed", type=int, default=DEFAULT_SEED)
 
     # Loss args
-    parser.add_argument("--loss", type=str, default="Stein", choices=["OffDiagonal", "FisherZHuber", "Stein", "WeightedOffDiagonal", "GMVPortfolio", "DualMatrix"])
+    parser.add_argument("--loss", type=str, default="Stein", choices=["OffDiagonal", "FisherZHuber", "Stein", "WeightedOffDiagonal", "GMVPortfolio", "DualMatrix", "FullCovGMV"])
     parser.add_argument("--loss_eps", type=float, default=1e-3, help="Epsilon for Stein loss regularization")
     parser.add_argument("--loss_delta", type=float, default=1.0, help="Delta for Huber loss in FisherZHuber")
     parser.add_argument("--loss_threshold", type=float, default=0.5, help="Threshold for WeightedOffDiagonal loss")
     parser.add_argument("--active_weight", type=float, default=10.0, help="Weight for active elements in WeightedOffDiagonal loss")
     parser.add_argument("--base_weight", type=float, default=1.0, help="Weight for inactive elements in WeightedOffDiagonal loss")
-    parser.add_argument("--losses", type=str, nargs="+", default=["GMVPortfolio","FisherZHuber", "EigenvalueBarrier"],
+    parser.add_argument("--losses", type=str, nargs="+", default=["FullCovGMV","FisherZHuber", "EigenvalueBarrier"],
                         metavar="LOSS_NAME",
                         help="Space-separated list of loss names for multi-loss mode (e.g. --losses GMVPortfolio Stein OffDiagonal). "
-                             "Valid: OffDiagonal FisherZHuber Stein WeightedOffDiagonal GMVPortfolio EigenvalueBarrier. "
+                             "Valid: OffDiagonal FisherZHuber Stein WeightedOffDiagonal GMVPortfolio EigenvalueBarrier FullCovGMV. "
                              "Use with --loss_weights. Takes precedence over --loss/--portfolio_weight.")
     parser.add_argument("--loss_weights", type=float, nargs="+", default=[1.0, 2.0, 1.0],
                         metavar="W",

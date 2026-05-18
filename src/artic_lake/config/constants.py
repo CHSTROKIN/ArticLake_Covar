@@ -28,8 +28,8 @@ BACKTEST_TEST_END = "2025-12-22"
 
 
 # Model Defaults
-DEFAULT_MODEL = "GraphTransformerAbalationAverage" # "SimpleNN", "Transformer", "GraphTransformer", "GraphFactorTransformer","GraphTransformerAbalation", "GraphTransformerAbalationAverage", "GraphAblationTransformerAxial", "GraphTransformerDual"
-DEFAULT_HEATMAP_MODEL = []
+DEFAULT_MODEL = "GraphTransformerJoint" # "SimpleNN", "Transformer", "GraphTransformer", "GraphFactorTransformer","GraphTransformerAbalation", "GraphTransformerAbalationAverage", "GraphAblationTransformerAxial", "GraphTransformerDual"
+DEFAULT_HEATMAP_MODEL = ["GraphTransformerAbalationAverage", "GraphTransformerJoint"]
 DEFAULT_N_METALS = 5
 DEFAULT_N_TENORS = 10
 DEFAULT_N_SPLITS = 10
@@ -62,7 +62,7 @@ DEFAULT_USE_GRAPH_TRANSFORMER_DUAL = True
 DEFAULT_USE_TRANSFORMER = False
 DEFAULT_USE_SIMPLE_NN = False
 DEFAULT_USE_NEURAL_COV = False
-DEFAULT_VOL_MODE = "oracle"
+DEFAULT_VOL_MODE = "joint_variance_predictor" #joint_variance_predictor, variance_predictor, oracle, historical
 
 # =========================================================================
 # Backtest: Classical Baseline Flags (all default False)
@@ -124,7 +124,17 @@ DEFAULT_USE_VARIANCE_PREDICTOR = False
 DEFAULT_CHECKPOINT_VARIANCE_PREDICTOR = "/rds/general/user/hq122/home/ArticLake_Covar/model_weights/VariancePredictor_w2040_t102_s102_bar5min_m5t10_LogMSE_20260509_181759_best.pt"
 
 # =========================================================================
+# Backtest: GraphTransformerJoint (joint correlation + variance model)
+# =========================================================================
+DEFAULT_USE_GRAPH_TRANSFORMER_JOINT        = True
+DEFAULT_CHECKPOINT_GRAPH_TRANSFORMER_JOINT = "/rds/general/user/hq122/home/ArticLake_Covar/model_weights/GraphTransformerJoint_w2040_t102_s102_bar5min_m5t10_FullCovGMVx1.0+FisherZHuberx2.0+EigenvalueBarrierx1.0_20260518_213212_last.pt"
+
+# Joint Variance Predictor: uses GraphTransformerJoint's vol head as D_pred source
+DEFAULT_USE_JOINT_VARIANCE_PREDICTOR        = True
+DEFAULT_CHECKPOINT_JOINT_VARIANCE_PREDICTOR = DEFAULT_CHECKPOINT_GRAPH_TRANSFORMER_JOINT
+
+# =========================================================================
 # Backtest: Portfolio Weight Mode
 # =========================================================================
-DEFAULT_WEIGHT_MODE = "long_short" # "long_only", "short_only", "long_short", "unlimited"
+DEFAULT_WEIGHT_MODE = "long_only" # "long_only", "short_only", "long_short", "unlimited"
 DEFAULT_MAX_LEVERAGE = 5.0

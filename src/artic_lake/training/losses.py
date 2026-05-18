@@ -574,3 +574,106 @@ class VolMAELoss(nn.Module):
 
     def forward(self, pred_vol: torch.Tensor, target_vol: torch.Tensor) -> torch.Tensor:
         return F.l1_loss(pred_vol, target_vol)
+
+
+class FullCovGMVLoss(nn.Module):
+    """True GMV portfolio loss using the full predicted covariance matrix.
+
+    Requires a joint model (e.g. GraphTransformerJoint) that caches
+    last_pred_var after each forward pass.  The Trainer must call
+    set_vol_target(V) with the realized volatility batch before computing
+    the loss each step.
+
+    Σ_pred   = diag(σ_pred) @ R_pred   @ diag(σ_pred)
+    Σ_target = diag(σ_true) @ R_target @ diag(σ_true)
+
+    w = Σ_pred⁻¹ 1 / (1ᵀ Σ_pred⁻¹ 1)      (GMV weights)
+    L = mean( n · wᵀ Σ_target w )           (realized portfolio variance)
+
+    Falls back to GMV on correlation only when vol targets are unavailable.
+
+    Usage:
+        loss = FullCovGMVLoss()
+        loss.set_model(model)                # bind once before training
+        # inside each train step:
+        loss.set_vol_target(V)               # called by Trainer automatically
+        l = loss(pred_corr, target_corr)
+    """
+
+    def __init__(self, eps: float = 1e-4, scale_by_n: bool = True):
+        super().__init__()
+        self.eps = eps
+        self.scale_by_n = scale_by_n
+        self._model_ref = None
+        self._v_target = None
+        self._last_components: dict = {}
+
+    def set_model(self, model: nn.Module) -> None:
+        self._model_ref = model
+
+    def set_vol_target(self, v: torch.Tensor) -> None:
+        """Called by Trainer with the realized volatility batch (b, n)."""
+        self._v_target = v
+
+    def forward(self, pred_corr: torch.Tensor, target_corr: torch.Tensor) -> torch.Tensor:
+        b, n, _ = pred_corr.shape
+        device = pred_corr.device
+        eye = torch.eye(n, dtype=pred_corr.dtype, device=device).unsqueeze(0)
+        diag_idx = torch.arange(n, device=device)
+
+        # Determine whether full covariance mode is available
+        sigma_pred = None
+        sigma_true = None
+        if (
+            self._model_ref is not None
+            and hasattr(self._model_ref, "last_pred_var")
+            and self._v_target is not None
+        ):
+            sigma_pred = self._model_ref.last_pred_var          # (b, n)
+            sigma_true = self._v_target.to(dtype=pred_corr.dtype)  # (b, n)
+
+        if sigma_pred is not None:
+            # Full covariance: Σ = diag(σ) @ R @ diag(σ)
+            Sigma_pred = sigma_pred.unsqueeze(2) * pred_corr * sigma_pred.unsqueeze(1)
+            Sigma_target = sigma_true.unsqueeze(2) * target_corr * sigma_true.unsqueeze(1)
+
+            # Symmetrize and regularize
+            Sigma_pred = (Sigma_pred + Sigma_pred.transpose(-1, -2)) * 0.5
+            Sigma_pred[:, diag_idx, diag_idx] = sigma_pred ** 2
+            Sigma_pred_reg = Sigma_pred + self.eps * eye
+
+            Sigma_target = (Sigma_target + Sigma_target.transpose(-1, -2)) * 0.5
+            Sigma_target[:, diag_idx, diag_idx] = sigma_true ** 2
+            Sigma_target_reg = Sigma_target + self.eps * eye
+        else:
+            # Fallback: GMV on correlation only (same as GMVPortfolioLoss)
+            pred_c = (pred_corr + pred_corr.transpose(-1, -2)) * 0.5
+            pred_c[:, diag_idx, diag_idx] = 1.0
+            Sigma_pred_reg = pred_c + self.eps * eye
+
+            target_c = (target_corr + target_corr.transpose(-1, -2)) * 0.5
+            target_c[:, diag_idx, diag_idx] = 1.0
+            Sigma_target_reg = target_c + self.eps * eye
+
+        # GMV weights from predicted covariance
+        ones = torch.ones(b, n, 1, dtype=pred_corr.dtype, device=device)
+        sol = torch.linalg.solve(Sigma_pred_reg, ones)                    # (b, n, 1)
+        denom = torch.bmm(ones.transpose(1, 2), sol).view(b).clamp(min=self.eps)
+        w = sol.squeeze(-1) / denom.unsqueeze(-1)                         # (b, n)
+        w = torch.clamp(w, min=-10.0, max=10.0)
+
+        # Realized portfolio variance
+        port_var = torch.bmm(
+            w.unsqueeze(1),
+            torch.bmm(Sigma_target_reg, w.unsqueeze(2)),
+        ).view(-1)  # (b,)
+
+        if self.scale_by_n:
+            port_var = n * port_var
+
+        loss = port_var.mean()
+        self._last_components = {"loss/FullCovGMV": loss.item()}
+        return loss
+
+    def get_loss_components(self) -> dict:
+        return dict(self._last_components)
