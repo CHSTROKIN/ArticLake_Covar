@@ -766,11 +766,19 @@ def main(args):
     )
     _tr_cache_path = Path(cache_manager.cache_dir) / f"train_returns_{_tr_cache_key}.npz"
 
+    _online_refinable = (HARDRDBaseline, VHARBaseline, DCCGARCHBaseline,
+                         HARDRDHYBaseline, VHARHYBaseline, DCCGARCHHYBaseline)
+
     needs_returns = any(
         isinstance(m, (DCCGARCHBaseline, HARDRDBaseline, VHARBaseline, HistoricalBasicBaseline,
                        DCCGARCHHYBaseline, HARDRDHYBaseline, VHARHYBaseline))
         for m in models.values()
     )
+    if (args.online_refit_interval > 0 or args.dcc_refit_interval > 0) and any(
+        isinstance(m, _online_refinable) for m in models.values()
+    ):
+        needs_returns = True
+
     train_returns = None
 
     if needs_returns:
@@ -841,6 +849,16 @@ def main(args):
             model.fit(train_returns)
             logger.info("DCC-GARCH-HY fitted")
     logger.info("Baseline fitting complete.")
+
+    # Online re-fit buffer: expanding window of train + test returns seen so far
+    _har_vhar_types = (HARDRDBaseline, VHARBaseline, HARDRDHYBaseline, VHARHYBaseline)
+    _dcc_types = (DCCGARCHBaseline, DCCGARCHHYBaseline)
+    _has_online_har = args.online_refit_interval > 0 and any(isinstance(m, _har_vhar_types) for m in models.values())
+    _has_online_dcc = args.dcc_refit_interval > 0 and any(isinstance(m, _dcc_types) for m in models.values())
+    online_returns_buffer = None
+    if (_has_online_har or _has_online_dcc) and train_returns is not None:
+        online_returns_buffer = train_returns.copy()
+        logger.info(f"Online re-fit enabled. Initial buffer shape: {online_returns_buffer.shape}")
 
     sample_idx = 0
     ground_truth_corrs_list = []  # For paired heatmaps
@@ -991,6 +1009,29 @@ def main(args):
             vars_res = {"ground_truth": compute_portfolio_variance(_gt_w, true_cov_ret)}
             rets_res = {"ground_truth": compute_portfolio_return(_gt_w, actual_return)}
             weights_res = {"ground_truth": _gt_w}
+
+            # --- Online re-fit: append new bars and re-fit statistical models ---
+            if online_returns_buffer is not None:
+                # x_for_baselines feature is return * FEATURE_RETURN_SCALE; divide to recover returns
+                new_bars = x_for_baselines[0, -args.stride:, :].cpu().numpy() / FEATURE_RETURN_SCALE
+                online_returns_buffer = np.vstack([online_returns_buffer, new_bars])
+
+                if _has_online_har and sample_idx % args.online_refit_interval == 0:
+                    for _mn, _m in models.items():
+                        if isinstance(_m, _har_vhar_types):
+                            try:
+                                _m.fit(online_returns_buffer)
+                            except Exception as e:
+                                logger.warning(f"Online re-fit failed for {_mn} at step {sample_idx}: {e}")
+
+                if _has_online_dcc and sample_idx % args.dcc_refit_interval == 0:
+                    for _mn, _m in models.items():
+                        if isinstance(_m, _dcc_types):
+                            try:
+                                _m.fit(online_returns_buffer)
+                                logger.debug(f"DCC re-fit at step {sample_idx} for {_mn}")
+                            except Exception as e:
+                                logger.warning(f"DCC online re-fit failed for {_mn} at step {sample_idx}: {e}")
 
             # Run inference for all active models
             for model_name, model in models.items():
@@ -1620,6 +1661,26 @@ if __name__ == "__main__":
         type=float,
         default=DEFAULT_EWMA_ALPHA,
         help="EWMA smoothing parameter",
+    )
+    parser.add_argument(
+        "--online_refit_interval",
+        type=int,
+        default=0,
+        help=(
+            "If > 0, re-fit HAR-DRD and VHAR (and HY variants) every N test steps "
+            "using an expanding window of train + seen test returns. "
+            "0 = disabled (current behaviour). Typical: 1 (every step, cheap)."
+        ),
+    )
+    parser.add_argument(
+        "--dcc_refit_interval",
+        type=int,
+        default=0,
+        help=(
+            "If > 0, re-fit DCC-GARCH (and HY variant) every N test steps "
+            "using an expanding window of train + seen test returns. "
+            "0 = disabled. Typical: 50 (expensive GARCH optimization)."
+        ),
     )
 
     # Plot control arguments
