@@ -29,7 +29,7 @@ BACKTEST_TEST_END = "2025-12-22"
 
 # Model Defaults
 DEFAULT_MODEL = "GraphTransformerJoint" # "SimpleNN", "Transformer", "GraphTransformer", "GraphFactorTransformer","GraphTransformerAbalation", "GraphTransformerAbalationAverage", "GraphAblationTransformerAxial", "GraphTransformerDual"
-DEFAULT_HEATMAP_MODEL = ["GraphTransformerAbalationAverage", "GraphTransformerJoint"]
+DEFAULT_HEATMAP_MODEL = []
 DEFAULT_N_METALS = 5
 DEFAULT_N_TENORS = 10
 DEFAULT_N_SPLITS = 10
@@ -48,7 +48,7 @@ DEFAULT_TARGET_HORIZON = 102
 # Paths
 DEFAULT_CHECKPOINT_DIR = "model_weights"
 DEFAULT_CACHE_DIR = "/rds/general/user/hq122/ephemeral/cache"
-DEFAULT_SAE_CHECKPOINT_DIR = "model_weights/sae"
+DEFAULT_SAE_CHECKPOINT_DIR = "model_weights/sae/sae_expansion32_l10.001.pt"
 
 # =========================================================================
 # Backtest: Neural Model Flags (GraphTransformer default True, others False)
@@ -62,7 +62,7 @@ DEFAULT_USE_GRAPH_TRANSFORMER_DUAL = True
 DEFAULT_USE_TRANSFORMER = False
 DEFAULT_USE_SIMPLE_NN = False
 DEFAULT_USE_NEURAL_COV = False
-DEFAULT_VOL_MODE = "joint_variance_predictor" #joint_variance_predictor, variance_predictor, oracle, historical
+DEFAULT_VOL_MODE = "oracle" #joint_variance_predictor, variance_predictor, oracle, historical
 
 # =========================================================================
 # Backtest: Classical Baseline Flags (all default False)
@@ -136,5 +136,5 @@ DEFAULT_CHECKPOINT_JOINT_VARIANCE_PREDICTOR = DEFAULT_CHECKPOINT_GRAPH_TRANSFORM
 # =========================================================================
 # Backtest: Portfolio Weight Mode
 # =========================================================================
-DEFAULT_WEIGHT_MODE = "long_only" # "long_only", "short_only", "long_short", "unlimited"
+DEFAULT_WEIGHT_MODE = "long_short" # "long_only", "short_only", "long_short", "unlimited"
 DEFAULT_MAX_LEVERAGE = 5.0

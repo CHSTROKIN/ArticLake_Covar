@@ -265,4 +265,259 @@ class SAEInterpreter:
         plt.close(fig)
 
         np.save(out_dir / "feature_observable_corr_matrix.npy", corr_matrix)
-        return corr_matrix
+        np.save(out_dir / "f_per_sample.npy", f_per_sample)
+        return corr_matrix, f_per_sample
+
+    def plot_neuron_observable_timeseries(
+        self,
+        f_per_sample: np.ndarray,
+        observables: Dict[str, np.ndarray],
+        corr_matrix: np.ndarray,
+        out_dir: Path,
+        top_k: int = 5,
+    ) -> None:
+        """Plot neuron activation vs market observables over time for high-correlation neurons.
+
+        Args:
+            f_per_sample: [M, d_hidden] mean activation per sample per neuron
+            observables:  dict {name: [M]} market observable time series
+            corr_matrix:  [d_hidden, n_obs] Spearman ρ from correlate_with_observables
+            out_dir:      output directory
+            top_k:        number of neurons to select per observable
+        """
+        out_dir = Path(out_dir)
+        out_dir.mkdir(parents=True, exist_ok=True)
+
+        obs_names = list(observables.keys())
+        obs_colors = ["tab:red", "tab:orange", "tab:green", "tab:purple", "tab:brown"]
+
+        # Select neurons: top_k by |ρ| for each observable, then deduplicate
+        selected = []
+        for obs_j, obs_name in enumerate(obs_names):
+            top_idx = np.argsort(np.abs(corr_matrix[:, obs_j]))[-top_k:][::-1]
+            selected.extend(top_idx.tolist())
+        selected_neurons = list(dict.fromkeys(selected))  # preserve order, deduplicate
+
+        def zscore(arr):
+            std = arr.std()
+            return (arr - arr.mean()) / std if std > 1e-8 else arr - arr.mean()
+
+        M = f_per_sample.shape[0]
+        x_axis = np.arange(M)
+
+        for neuron_k in selected_neurons:
+            activation = zscore(f_per_sample[:, neuron_k])
+            # Find best observable (highest |ρ|) for title
+            best_obs_j = int(np.argmax(np.abs(corr_matrix[neuron_k])))
+            best_rho = corr_matrix[neuron_k, best_obs_j]
+
+            n_obs = len(obs_names)
+            fig, axes = plt.subplots(n_obs, 1, figsize=(14, 3 * n_obs), sharex=True)
+            if n_obs == 1:
+                axes = [axes]
+            fig.suptitle(
+                f"Neuron #{neuron_k}  —  strongest correlation: "
+                f"{obs_names[best_obs_j]} (ρ={best_rho:.3f})",
+                fontsize=10,
+            )
+
+            for obs_j, (obs_name, color) in enumerate(zip(obs_names, obs_colors)):
+                ax = axes[obs_j]
+                obs_vals = zscore(observables[obs_name])
+                rho = corr_matrix[neuron_k, obs_j]
+
+                ax2 = ax.twinx()
+                ax.plot(x_axis, activation, color="steelblue", lw=0.8, alpha=0.85,
+                        label=f"Neuron #{neuron_k} activation")
+                ax2.plot(x_axis, obs_vals, color=color, lw=0.8, alpha=0.75,
+                         label=f"{obs_name}")
+                ax.set_ylabel("Neuron activation (z)", color="steelblue", fontsize=8)
+                ax2.set_ylabel(obs_name, color=color, fontsize=8)
+                ax.set_title(f"{obs_name}  ρ={rho:.3f}", fontsize=8)
+                ax.tick_params(axis="y", labelcolor="steelblue", labelsize=7)
+                ax2.tick_params(axis="y", labelcolor=color, labelsize=7)
+
+            axes[-1].set_xlabel("Sample index (time proxy)", fontsize=8)
+            plt.tight_layout()
+            fig.savefig(out_dir / f"neuron_{neuron_k}_timeseries.png", dpi=150, bbox_inches="tight")
+            plt.close(fig)
+
+    def extract_observables(
+        self,
+        loader,
+        n_samples: int,
+        device: str = "cpu",
+    ) -> Dict[str, np.ndarray]:
+        """Extract market observables from input batches without external data.
+
+        Args:
+            loader: DataLoader yielding (x, y, ...) tuples
+            n_samples: max batches to process
+            device: unused (kept for API symmetry)
+        Returns:
+            Dict with keys 'realized_vol_mean', 'bid_ask_imbalance',
+            'cross_asset_corr_mean', each [M] (one scalar per batch).
+        """
+        vols, spreads, corrs = [], [], []
+        for i, batch in enumerate(loader):
+            if i >= n_samples:
+                break
+            x = batch[0].float()   # [B, T, N, F]
+            y = batch[1].float()   # [B, N, N]
+
+            # Realized vol: std of mid-price returns over time window, per sample
+            vol_per_sample = x[:, :, :, 0].std(dim=1).mean(dim=-1)  # [B]
+            vols.extend(vol_per_sample.tolist())
+
+            # Bid-ask imbalance: |bestOfferSize - bestBidSize|, per sample
+            if x.shape[-1] >= 3:
+                spread_per_sample = (x[:, :, :, 2] - x[:, :, :, 1]).abs().mean(dim=(1, 2))  # [B]
+            else:
+                spread_per_sample = torch.zeros(x.shape[0])
+            spreads.extend(spread_per_sample.tolist())
+
+            # Mean off-diagonal correlation in target Y, per sample
+            n = y.shape[1]
+            mask = ~torch.eye(n, dtype=torch.bool)
+            corr_per_sample = y[:, mask].mean(dim=-1)  # [B]
+            corrs.extend(corr_per_sample.tolist())
+
+        return {
+            "realized_vol_mean": np.array(vols),
+            "bid_ask_imbalance": np.array(spreads),
+            "cross_asset_corr_mean": np.array(corrs),
+        }
+
+    def neuron_causal_impact(
+        self,
+        sae: "SparseAutoencoder",
+        model,
+        z_row_data: np.ndarray,
+        neuron_indices: List[int],
+        batch_size: int = 32,
+        device: str = "cpu",
+    ) -> np.ndarray:
+        """Measure causal impact of each neuron on the predicted correlation matrix.
+
+        For each neuron k, sets f_k = 0 in the SAE activations, decodes back to Z,
+        completes the model forward pass, and computes mean |ΔC|.
+
+        Args:
+            sae: trained SparseAutoencoder
+            model: GraphTransformer with complete_from_row_out()
+            z_row_data: [M, N, N, D] captured Z activations (row_transformer output)
+            neuron_indices: list of neuron indices to ablate
+            batch_size: samples to process per chunk
+            device: torch device string
+        Returns:
+            impacts: [len(neuron_indices), N, N] mean |ΔC| per neuron per asset pair
+        """
+        sae.eval()
+        model.eval()
+        m, n1, n2, d = z_row_data.shape
+        n = n1
+        n_neurons = len(neuron_indices)
+        impacts = np.zeros((n_neurons, n, n), dtype=np.float32)
+        c_base_accum = np.zeros((n, n), dtype=np.float32)
+        n_batches = 0
+
+        with torch.no_grad():
+            for start in range(0, m, batch_size):
+                z_batch_np = z_row_data[start: start + batch_size]  # [B, N, N, D]
+                b = z_batch_np.shape[0]
+                z_batch = torch.tensor(z_batch_np, dtype=torch.float32, device=device)
+
+                # Baseline: complete model from Z_row (no SAE, no ablation)
+                z_row_flat = z_batch.reshape(b * n, n, d)
+                C_base = model.complete_from_row_out(z_row_flat).cpu().numpy()  # [B, N, N]
+                c_base_accum += C_base.mean(axis=0)
+                n_batches += 1
+
+                # SAE encode all tokens
+                z_flat = z_batch.reshape(b * n * n, d)
+                _, f, _ = sae(z_flat)  # f: [B*N*N, d_hidden]
+
+                for ki, k in enumerate(neuron_indices):
+                    f_abl = f.clone()
+                    f_abl[:, k] = 0.0
+                    z_hat = sae.decoder(f_abl)  # [B*N*N, D]
+                    z_hat_flat = z_hat.reshape(b * n, n, d)
+                    C_abl = model.complete_from_row_out(z_hat_flat).cpu().numpy()  # [B, N, N]
+                    impacts[ki] += np.abs(C_base - C_abl).mean(axis=0)  # [N, N]
+
+        if n_batches > 0:
+            impacts /= n_batches
+            c_base_accum /= n_batches
+
+        return impacts, c_base_accum
+
+    def plot_neuron_causal_impact(
+        self,
+        impacts: np.ndarray,
+        neuron_indices: List[int],
+        asset_names: List[str],
+        out_dir: Path,
+        mean_y: Optional[np.ndarray] = None,
+        mean_c_base: Optional[np.ndarray] = None,
+    ) -> None:
+        """Save per-neuron causal impact heatmaps and a ranking bar chart.
+
+        If mean_y and mean_c_base are provided, each heatmap shows three panels:
+        [Target Y | Baseline C | |ΔC|] for direct comparison.
+
+        Args:
+            impacts:      [n_neurons, N, N] from neuron_causal_impact()
+            neuron_indices: neuron IDs (for file names / labels)
+            asset_names:  [N] asset labels
+            out_dir:      output directory
+            mean_y:       [N, N] mean target correlation (optional)
+            mean_c_base:  [N, N] mean model prediction without ablation (optional)
+        """
+        out_dir = Path(out_dir)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        n = impacts.shape[1]
+        names = asset_names[:n]
+        show_comparison = (mean_y is not None) and (mean_c_base is not None)
+
+        def _label_ax(ax, mat, cmap, vmin, vmax, title, cbar_label):
+            im = ax.imshow(mat, cmap=cmap, vmin=vmin, vmax=vmax, aspect="auto")
+            plt.colorbar(im, ax=ax, label=cbar_label, fraction=0.046, pad=0.04)
+            ax.set_xticks(range(n))
+            ax.set_yticks(range(n))
+            ax.set_xticklabels(names, rotation=45, ha="right", fontsize=5)
+            ax.set_yticklabels(names, fontsize=5)
+            ax.set_title(title, fontsize=8)
+
+        for ki, k in enumerate(neuron_indices):
+            if show_comparison:
+                fig, axes = plt.subplots(1, 3, figsize=(max(18, n * 1.6), max(6, n * 0.55)))
+                _label_ax(axes[0], mean_y, "RdBu", -1, 1,
+                          "Target Y (mean true corr)", "Correlation")
+                _label_ax(axes[1], mean_c_base, "RdBu", -1, 1,
+                          "Baseline C (model prediction)", "Correlation")
+                _label_ax(axes[2], impacts[ki], "hot", 0, None,
+                          f"Neuron #{k}: |ΔC| from ablation", "Mean |ΔC|")
+                fig.suptitle(f"Neuron #{k} Causal Impact Analysis", fontsize=10)
+            else:
+                fig, ax = plt.subplots(figsize=(max(6, n * 0.55), max(5, n * 0.5)))
+                _label_ax(ax, impacts[ki], "hot", 0, None,
+                          f"Neuron {k}: Causal Impact on Correlation Matrix", "Mean |ΔC|")
+
+            plt.tight_layout()
+            fig.savefig(out_dir / f"neuron_{k}_causal_impact.png", dpi=150, bbox_inches="tight")
+            plt.close(fig)
+
+        # Ranking bar chart: total |ΔC| per neuron
+        total_impact = impacts.sum(axis=(1, 2))
+        order = np.argsort(total_impact)[::-1]
+        labels = [f"#{neuron_indices[i]}" for i in order]
+
+        fig, ax = plt.subplots(figsize=(max(10, len(neuron_indices) * 0.6), 4))
+        ax.bar(range(len(neuron_indices)), total_impact[order], color="steelblue")
+        ax.set_xticks(range(len(neuron_indices)))
+        ax.set_xticklabels(labels, rotation=45, ha="right", fontsize=8)
+        ax.set_ylabel("Total |ΔC| (sum over asset pairs)")
+        ax.set_title("Neuron Causal Impact Ranking")
+        plt.tight_layout()
+        fig.savefig(out_dir / "neuron_causal_impact_ranking.png", dpi=150, bbox_inches="tight")
+        plt.close(fig)

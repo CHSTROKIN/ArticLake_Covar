@@ -157,12 +157,13 @@ def main(args):
     if Path(train_arrow_path).is_dir():
         train_arrow_path = str(Path(train_arrow_path) / "*.arrow")
 
-    fetcher = ArrowDataFetcher(data_path=train_arrow_path, max_tenors=args.n_tenors)
+    fetcher = ArrowDataFetcher(data_path=train_arrow_path, max_tenors=args.n_tenors, n_levels=args.n_levels)
     processor = DataProcessor(
         bar_size=args.bar_size,
         window_size=args.window_size,
         stride=args.stride,
         target_horizon=args.target_size,
+        n_levels=args.n_levels,
     )
     cache_manager = CacheManager(cache_enabled=True)
 
@@ -239,6 +240,12 @@ if __name__ == "__main__":
     parser.add_argument("--target_size", type=int, default=102)
     parser.add_argument("--stride", type=int, default=DEFAULT_STRIDE)
     parser.add_argument("--batch_size", type=int, default=DEFAULT_BATCH_SIZE_BACKTEST)
+    parser.add_argument(
+        "--n_levels",
+        type=int,
+        default=10,
+        help="Order book depth levels (must match checkpoint). n_features = 3 + 4*(n_levels-1).",
+    )
     parser.add_argument("--seed", type=int, default=42)
 
     # GraphTransformer checkpoint
@@ -249,9 +256,9 @@ if __name__ == "__main__":
     )
 
     # SAE hyperparameters
-    parser.add_argument("--sae_expansion", type=int, default=8)
+    parser.add_argument("--sae_expansion", type=int, default=32)
     parser.add_argument("--l1_coef", type=float, default=1e-3)
-    parser.add_argument("--sae_epochs", type=int, default=20)
+    parser.add_argument("--sae_epochs", type=int, default=64)
     parser.add_argument("--sae_lr", type=float, default=1e-3)
     parser.add_argument("--sae_batch_size", type=int, default=2048)
     parser.add_argument("--max_collect_batches", type=int, default=2000,

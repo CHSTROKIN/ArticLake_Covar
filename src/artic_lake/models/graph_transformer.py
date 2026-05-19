@@ -244,6 +244,25 @@ class GraphTransformer(BaseModel):
         final_corr = final_corr * (1 - self.diag_mask) + self.diag_mask
         return final_corr
 
+    def complete_from_row_out(self, z_row_flat: torch.Tensor) -> torch.Tensor:
+        """Run col_transformer + decoder starting from row_transformer output.
+
+        Enables SAE causal ablation: modify Z at the row_transformer boundary,
+        then complete the forward pass to get a new correlation matrix.
+
+        Args:
+            z_row_flat: [B*N, N, D] — same layout ZCollector captures
+        Returns:
+            C: [B, N, N] correlation matrix
+        """
+        n = self.n_metals * self.n_tenors
+        bn, _, d = z_row_flat.shape
+        b = bn // n
+        Z = z_row_flat.reshape(b, n, n, d)
+        Z_col = Z.transpose(1, 2).reshape(b * n, n, d)
+        Z = self.col_transformer(Z_col).reshape(b, n, n, d).transpose(1, 2)
+        return self._decode(Z)
+
     def encode(self, x: torch.Tensor) -> torch.Tensor:
         """Public alias for _encode(); returns Z [B, N, N, D] for SAE training."""
         return self._encode(x)

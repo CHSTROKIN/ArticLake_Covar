@@ -85,12 +85,13 @@ def main(args):
     if Path(train_arrow_path).is_dir():
         train_arrow_path = str(Path(train_arrow_path) / "*.arrow")
 
-    fetcher = ArrowDataFetcher(data_path=train_arrow_path, max_tenors=args.n_tenors)
+    fetcher = ArrowDataFetcher(data_path=train_arrow_path, max_tenors=args.n_tenors, n_levels=args.n_levels)
     processor = DataProcessor(
         bar_size=args.bar_size,
         window_size=args.window_size,
         stride=args.stride,
         target_horizon=args.target_size,
+        n_levels=args.n_levels,
     )
     cache_manager = CacheManager(cache_enabled=True)
 
@@ -171,19 +172,43 @@ def main(args):
             sae.to(device)
             sae.eval()
 
-            # Collect Z from test set
+            # Collect Z, market observables, and target Y in a single pass
             collector = ZCollector(model, n_assets=n_assets, d_model=model.d_model)
             model.eval()
+            obs_vols, obs_spreads, obs_corrs = [], [], []
+            _eye = torch.eye(n_assets, dtype=torch.bool)
+            y_accum = None
             with torch.no_grad():
                 count = 0
                 for batch in interp_loader:
                     if count >= args.n_samples:
                         break
                     x = batch[0].to(device)
+                    y = batch[1]  # [B, N, N] target correlations
+
                     model(x)
+
+                    obs_vols.extend(x[:, :, :, 0].std(dim=1).mean(dim=-1).tolist())
+                    if x.shape[-1] >= 3:
+                        obs_spreads.extend(
+                            (x[:, :, :, 2] - x[:, :, :, 1]).abs().mean(dim=(1, 2)).tolist()
+                        )
+                    else:
+                        obs_spreads.extend([0.0] * x.shape[0])
+                    obs_corrs.extend(y[:, ~_eye].mean(dim=-1).tolist())
+
+                    y_np = y.numpy()
+                    y_accum = y_np.mean(axis=0) if y_accum is None else y_accum + y_np.mean(axis=0)
                     count += 1
+
             collector.remove()
             z_data = collector.get_data()  # [M, N, N, D]
+            mean_y = y_accum / count if count > 0 else None
+            observables = {
+                "realized_vol_mean": np.array(obs_vols),
+                "bid_ask_imbalance": np.array(obs_spreads),
+                "cross_asset_corr_mean": np.array(obs_corrs),
+            }
 
             sae_dir = out_dir / "sae"
             sae_dir.mkdir(parents=True, exist_ok=True)
@@ -199,6 +224,33 @@ def main(args):
                 interp.feature_asset_heatmap(sae, z_data, int(feat_idx), available_assets, sae_dir)
 
             logger.info(f"SAE: {(freq > 0.05).sum()} / {len(freq)} features active > 5%")
+
+            # Observable correlation — what market conditions activate each neuron?
+            logger.info("SAE: computing market observable correlations...")
+            corr_matrix, f_per_sample = interp.correlate_with_observables(
+                sae, z_data, observables, sae_dir
+            )
+
+            # Time-series line plots for high-correlation neurons
+            logger.info("SAE: plotting neuron activation vs observable time series...")
+            interp.plot_neuron_observable_timeseries(
+                f_per_sample, observables, corr_matrix, sae_dir, top_k=5
+            )
+
+            # Causal ablation — which neurons causally shift C when silenced?
+            logger.info("SAE: running causal neuron ablation for top-20 neurons...")
+            top20 = [int(i) for i in np.argsort(freq)[-20:][::-1]]
+            impacts, mean_c_base = interp.neuron_causal_impact(
+                sae, model, z_data, neuron_indices=top20,
+                batch_size=args.batch_size, device=device,
+            )
+            interp.plot_neuron_causal_impact(
+                impacts, top20, available_assets, sae_dir,
+                mean_y=mean_y, mean_c_base=mean_c_base,
+            )
+            best_ki = int(np.argmax(impacts.sum(axis=(1, 2))))
+            logger.info(f"SAE: most causally impactful neuron = #{top20[best_ki]} "
+                        f"(total |ΔC|={impacts[best_ki].sum():.4f})")
 
     # =========================================================================
     # Module 4: Gradient Attribution
@@ -248,14 +300,14 @@ if __name__ == "__main__":
         "--modules",
         type=str,
         nargs="+",
-        default=["attention"],
+        default=["grad"],
         choices=["attention", "ablation", "sae", "grad"],
         help="Modules to run (space-separated)",
     )
     parser.add_argument(
         "--sae_checkpoint",
         type=str,
-        default=None,
+        default="/rds/general/user/hq122/home/ArticLake_Covar/model_weights/sae/sae_expansion32_l10.001.pt",
         help="Path to trained SAE checkpoint (required when 'sae' in --modules)",
     )
     parser.add_argument("--n_samples", type=int, default=500,
@@ -276,6 +328,12 @@ if __name__ == "__main__":
     parser.add_argument("--target_size", type=int, default=102)
     parser.add_argument("--stride", type=int, default=DEFAULT_STRIDE)
     parser.add_argument("--batch_size", type=int, default=DEFAULT_BATCH_SIZE_BACKTEST)
+    parser.add_argument(
+        "--n_levels",
+        type=int,
+        default=10,
+        help="Order book depth levels (must match checkpoint). n_features = 3 + 4*(n_levels-1).",
+    )
     parser.add_argument("--seed", type=int, default=DEFAULT_SEED)
 
     args = parser.parse_args()
