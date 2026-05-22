@@ -33,15 +33,20 @@ class GradientAttributor:
         Returns:
             [N, N] mean absolute gradient w.r.t. L, averaged over batch
         """
-        model.eval()
-        with torch.enable_grad():
-            C = model(x)           # [B, N, N]; also sets model._last_L
-            L = model._last_L      # [B, N, N], retain_grad was called
+        was_training = model.training
+        model.train()  # cuDNN RNN backward requires training mode
+        try:
+            with torch.enable_grad():
+                C = model(x)           # [B, N, N]; also sets model._last_L
+                L = model._last_L      # [B, N, N], retain_grad was called
 
-            # w^T C w per sample, then mean
-            wCw = torch.einsum('i,bij,j->b', w, C, w)
-            loss = wCw.mean()
-            loss.backward()
+                # w^T C w per sample, then mean
+                wCw = torch.einsum('i,bij,j->b', w, C, w)
+                loss = wCw.mean()
+                loss.backward()
+        finally:
+            if not was_training:
+                model.eval()
 
         if L.grad is None:
             return np.zeros((model.n_assets, model.n_assets))
@@ -62,13 +67,18 @@ class GradientAttributor:
         Returns:
             [N, N] mean absolute gradient
         """
-        model.eval()
-        with torch.enable_grad():
-            C = model(x)
-            L = model._last_L
+        was_training = model.training
+        model.train()  # cuDNN RNN backward requires training mode
+        try:
+            with torch.enable_grad():
+                C = model(x)
+                L = model._last_L
 
-            loss = C[:, asset_i, asset_j].mean()
-            loss.backward()
+                loss = C[:, asset_i, asset_j].mean()
+                loss.backward()
+        finally:
+            if not was_training:
+                model.eval()
 
         if L.grad is None:
             return np.zeros((model.n_assets, model.n_assets))
