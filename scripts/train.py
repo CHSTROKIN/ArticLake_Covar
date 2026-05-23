@@ -28,6 +28,7 @@ from artic_lake.models import (
     GraphAblationTransformerAxial,
     GraphTransformerDual,
     GraphTransformerJoint,
+    GraphTransformerJointAblationAverage,
 )
 from artic_lake.training import Trainer, compare_with_baseline
 from artic_lake.training.losses import OffDiagonalLoss, FisherZHuberLoss, SteinLoss
@@ -349,6 +350,26 @@ def main(args):
             n_features=n_features,
             device=device,
         )
+    elif args.model == "GraphTransformerJointAblationAverage":
+        n_metals = args.n_metals
+        n_tenors = args.n_tenors
+        if n_metals * n_tenors != n_assets:
+            logger.warning(
+                f"args.n_metals ({n_metals}) * args.n_tenors ({n_tenors}) != n_assets ({n_assets}). Overriding to n_metals={n_assets}, n_tenors=1."
+            )
+            n_metals = n_assets
+            n_tenors = 1
+
+        model = GraphTransformerJointAblationAverage(
+            n_metals=n_metals,
+            n_tenors=n_tenors,
+            window_size=args.window_size,
+            d_model=64,
+            n_head=4,
+            l_max=60,
+            n_features=n_features,
+            device=device,
+        )
     else:
         raise ValueError(f"Unknown model: {args.model}")
 
@@ -587,7 +608,7 @@ if __name__ == "__main__":
         default=DEFAULT_MODEL,
         choices=["SimpleNN", "Transformer", "GraphTransformer", "GraphFactorTransformer",
                  "GraphTransformerAbalation", "GraphTransformerAbalationAverage", "GraphAblationTransformerAxial",
-                 "GraphTransformerDual", "GraphTransformerJoint"],
+                 "GraphTransformerDual", "GraphTransformerJoint", "GraphTransformerJointAblationAverage"],
     )
     parser.add_argument("--n_metals", type=int, default=DEFAULT_N_METALS)
     parser.add_argument("--n_tenors", type=int, default=DEFAULT_N_TENORS)

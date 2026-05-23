@@ -1,17 +1,3 @@
-"""Joint covariance model: predicts correlation matrix + per-asset volatility.
-
-Architecture: GraphTransformer encoder (2-layer LSTM + multi-head lag attention +
-axial transformers) with two decoder heads:
-  - Correlation head: Cholesky PSD path → R (b, n, n)
-  - Variance head:    per-asset MLP + softplus → σ (b, n)
-
-The full covariance can be reconstructed as Σ = diag(σ) @ R @ diag(σ), enabling
-a true GMV portfolio loss that accounts for both correlation structure and vol levels.
-
-forward() returns only R and caches last_pred_var = σ (compatible with Trainer).
-forward_joint() returns (R, σ) for FullCovGMVLoss or external use.
-"""
-
 import math
 import torch
 import torch.nn as nn
@@ -64,12 +50,16 @@ class GraphTransformerJoint(BaseModel):
         # 3. Value projection
         self.v_proj = nn.Linear(self.d_model, self.d_model)
 
-        # 4. Axial transformers
-        encoder_layer = nn.TransformerEncoderLayer(
+        # 4. Axial transformers (Explicitly separate to prevent accidental weight sharing)
+        row_encoder_layer = nn.TransformerEncoderLayer(
             d_model=self.d_model, nhead=self.n_head, batch_first=True, norm_first=True
         )
-        self.row_transformer = nn.TransformerEncoder(encoder_layer, num_layers=1)
-        self.col_transformer = nn.TransformerEncoder(encoder_layer, num_layers=1)
+        self.row_transformer = nn.TransformerEncoder(row_encoder_layer, num_layers=1)
+
+        col_encoder_layer = nn.TransformerEncoderLayer(
+            d_model=self.d_model, nhead=self.n_head, batch_first=True, norm_first=True
+        )
+        self.col_transformer = nn.TransformerEncoder(col_encoder_layer, num_layers=1)
 
         # 5. Correlation decoder (Cholesky path)
         self.decoder_mlp = nn.Sequential(
@@ -78,9 +68,9 @@ class GraphTransformerJoint(BaseModel):
             nn.Linear(self.d_model // 2, 1),
         )
 
-        # 6. Variance head (per-asset, reads from LSTM hidden state)
+        # 6. Variance head (reads from LSTM hidden state + Cholesky structural std)
         self.var_head = nn.Sequential(
-            nn.Linear(self.d_model, self.d_model // 2),
+            nn.Linear(self.d_model + 1, self.d_model // 2),
             nn.LayerNorm(self.d_model // 2),
             nn.GELU(),
             nn.Dropout(p=0.3),
@@ -174,28 +164,37 @@ class GraphTransformerJoint(BaseModel):
     # Decode
     # ------------------------------------------------------------------
 
-    def _decode_corr(self, Z: torch.Tensor) -> torch.Tensor:
-        """Cholesky PSD path: Z (b,n,n,d) → correlation matrix (b,n,n)."""
+    def _decode_corr(self, Z: torch.Tensor):
+        """Cholesky PSD path: Z (b,n,n,d) → correlation matrix (b,n,n) and structural std (b,n)."""
         raw = self.decoder_mlp(Z).squeeze(-1)  # (b, n, n)
         L = raw * self.tril_mask
         off_diag = L * (1 - self.diag_mask)
         pos_diag = (F.softplus(L) + 1e-2) * self.diag_mask
         L = off_diag + pos_diag
+        
         if torch.is_grad_enabled() and L.requires_grad:
             L.retain_grad()
         self._last_L = L
+        
         cov = torch.bmm(L, L.transpose(1, 2))
         cov = cov + 1e-4 * self.diag_mask.unsqueeze(0)
+        
+        # Extract structural standard deviation derived from the graph
         std = torch.sqrt(torch.diagonal(cov, dim1=1, dim2=2))
         std_mat = torch.bmm(std.unsqueeze(2), std.unsqueeze(1))
+        
         corr = cov / std_mat.clamp(min=1e-8)
         corr = torch.clamp(corr, min=-0.999, max=0.999)
         corr = corr * (1 - self.diag_mask) + self.diag_mask
-        return corr
+        
+        return corr, std
 
-    def _decode_var(self, h: torch.Tensor) -> torch.Tensor:
-        """Per-asset variance head: h (b,n,d) → volatility (b,n), strictly positive."""
-        raw = self.var_head(h).squeeze(-1)  # (b, n)
+    def _decode_var(self, h: torch.Tensor, cholesky_std: torch.Tensor) -> torch.Tensor:
+        """Per-asset variance head: h (b,n,d) + cholesky_std (b,n) → volatility (b,n)."""
+        # Concatenate the Cholesky-derived std with the LSTM hidden state
+        h_combined = torch.cat([h, cholesky_std.unsqueeze(-1)], dim=-1)
+        
+        raw = self.var_head(h_combined).squeeze(-1)  # (b, n)
         return F.softplus(raw) + 1e-6
 
     # ------------------------------------------------------------------
@@ -209,8 +208,10 @@ class GraphTransformerJoint(BaseModel):
         """
         x = self._normalize_features(x)
         Z, h_last = self._encode_joint(x)
-        corr = self._decode_corr(Z)
-        var = self._decode_var(h_last)
+        
+        corr, cholesky_std = self._decode_corr(Z)
+        var = self._decode_var(h_last, cholesky_std)
+        
         self.last_pred_var = var  # consumed by FullCovGMVLoss via set_model()
         return corr
 
@@ -218,7 +219,11 @@ class GraphTransformerJoint(BaseModel):
         """Returns (corr, vol) tuple for direct dual-output use."""
         x = self._normalize_features(x)
         Z, h_last = self._encode_joint(x)
-        return self._decode_corr(Z), self._decode_var(h_last)
+        
+        corr, cholesky_std = self._decode_corr(Z)
+        var = self._decode_var(h_last, cholesky_std)
+        
+        return corr, var
 
     def get_config(self) -> dict:
         return {

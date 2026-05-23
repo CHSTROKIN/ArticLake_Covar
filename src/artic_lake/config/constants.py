@@ -28,7 +28,7 @@ BACKTEST_TEST_END = "2025-12-22"
 
 
 # Model Defaults
-DEFAULT_MODEL = "GraphTransformerJoint" # "SimpleNN", "Transformer", "GraphTransformer", "GraphFactorTransformer","GraphTransformerAbalation", "GraphTransformerAbalationAverage", "GraphAblationTransformerAxial", "GraphTransformerDual"
+DEFAULT_MODEL = "GraphTransformerJointAblationAverage" # GraphTransformerJointAblationAverage "SimpleNN", "Transformer", "GraphTransformer", "GraphFactorTransformer","GraphTransformerAbalation", "GraphTransformerAbalationAverage", "GraphAblationTransformerAxial", "GraphTransformerDual"
 DEFAULT_HEATMAP_MODEL = []
 DEFAULT_N_METALS = 5
 DEFAULT_N_TENORS = 10
@@ -54,15 +54,15 @@ DEFAULT_SAE_CHECKPOINT_DIR = "model_weights/sae/sae_expansion32_l10.001.pt"
 # Backtest: Neural Model Flags (GraphTransformer default True, others False)
 # =========================================================================
 DEFAULT_USE_GRAPH_TRANSFORMER = True
-DEFAULT_USE_GRAPH_TRANSFORMER_ABALATION = True
+DEFAULT_USE_GRAPH_TRANSFORMER_ABALATION = False
 DEFAULT_USE_GRAPH_TRANSFORMER_ABALATION_AVERAGE = True
-DEFAULT_USE_GRAPH_TRANSFORMER_ABALATION_AXIAL = True
+DEFAULT_USE_GRAPH_TRANSFORMER_ABALATION_AXIAL = False
 DEFAULT_USE_GRAPH_FACTOR_TRANSFORMER = False
-DEFAULT_USE_GRAPH_TRANSFORMER_DUAL = True
+DEFAULT_USE_GRAPH_TRANSFORMER_DUAL = False
 DEFAULT_USE_TRANSFORMER = False
 DEFAULT_USE_SIMPLE_NN = False
 DEFAULT_USE_NEURAL_COV = False
-DEFAULT_VOL_MODE = "oracle" #joint_variance_predictor, variance_predictor, oracle, historical
+DEFAULT_VOL_MODE = "joint_variance_predictor" #joint_variance_predictor, variance_predictor, oracle, historical
 
 # =========================================================================
 # Backtest: Classical Baseline Flags (all default False)
@@ -74,11 +74,11 @@ DEFAULT_USE_VHAR = True
 DEFAULT_USE_MLE = True
 DEFAULT_USE_LS = True
 DEFAULT_USE_QIS = True
-DEFAULT_USE_HIST_AVG_HY = False
+DEFAULT_USE_HIST_AVG_HY = True
 DEFAULT_USE_HIST_AVG_BASIC = False
 DEFAULT_USE_ORACLE_AVG = False
-DEFAULT_USE_PREV_DAY_HY = False
-DEFAULT_USE_IDENTITY = False
+DEFAULT_USE_PREV_DAY_HY = True
+DEFAULT_USE_IDENTITY = True
 
 # =========================================================================
 # Backtest: Realized-Kernel (HY-style) Baseline Flags (all default False)
@@ -127,7 +127,10 @@ DEFAULT_CHECKPOINT_VARIANCE_PREDICTOR = "/rds/general/user/hq122/home/ArticLake_
 # Backtest: GraphTransformerJoint (joint correlation + variance model)
 # =========================================================================
 DEFAULT_USE_GRAPH_TRANSFORMER_JOINT        = True
-DEFAULT_CHECKPOINT_GRAPH_TRANSFORMER_JOINT = "/rds/general/user/hq122/home/ArticLake_Covar/model_weights/GraphTransformerJoint_w2040_t102_s102_bar5min_m5t10_FullCovGMVx1.0+FisherZHuberx2.0+EigenvalueBarrierx1.0_20260518_213212_last.pt"
+DEFAULT_CHECKPOINT_GRAPH_TRANSFORMER_JOINT = "/rds/general/user/hq122/home/ArticLake_Covar/model_weights/GraphTransformerJoint_w2040_t102_s102_bar5min_m5t10_FullCovGMVx1.0+FisherZHuberx2.0+EigenvalueBarrierx1.0_20260522_234653_last.pt"
+
+DEFAULT_USE_GRAPH_TRANSFORMER_JOINT_ABLATION_AVERAGE        = False
+DEFAULT_CHECKPOINT_GRAPH_TRANSFORMER_JOINT_ABLATION_AVERAGE = ""
 
 # Joint Variance Predictor: uses GraphTransformerJoint's vol head as D_pred source
 DEFAULT_USE_JOINT_VARIANCE_PREDICTOR        = True
