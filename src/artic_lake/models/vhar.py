@@ -28,6 +28,7 @@ class VHARBaseline:
         self.W_bar: Optional[np.ndarray] = None
         self.R_bar: Optional[np.ndarray] = None
         self._fitted: bool = False
+        self.output_type = "covariance"
 
     def _get_corr(self, returns: np.ndarray) -> np.ndarray:
         with warnings.catch_warnings():
@@ -93,6 +94,12 @@ class VHARBaseline:
                 except Exception:
                     pass # Fallback to default initialized values
 
+        # Diagonal elements (self-correlation is always 1.0): pin short weight to 1
+        np.fill_diagonal(self.W_s, 1.0)
+        np.fill_diagonal(self.W_m, 0.0)
+        np.fill_diagonal(self.W_l, 0.0)
+        np.fill_diagonal(self.W_bar, 0.0)
+
         logger.info("VHAR element-wise OLS fitting complete.")
         self._fitted = True
         return self
@@ -116,6 +123,8 @@ class VHARBaseline:
 
     def predict(self, x: torch.Tensor) -> torch.Tensor:
         x_np = x.cpu().numpy() if x.is_cuda else x.numpy()
+        if x_np.ndim == 4:
+            x_np = x_np[..., 0]
         batch_size, window, n_assets = x_np.shape
 
         if not self._fitted or self.W_s is None or self.W_s.shape[0] != n_assets:
@@ -145,6 +154,10 @@ class VHARBaseline:
 
             R_pred = np.clip(R_pred, -0.9999, 0.9999)
             R_pred = self._project_to_valid_corr(R_pred)
-            preds.append(R_pred)
+
+            std_devs = np.std(ret, axis=0, ddof=1)
+            std_devs = np.maximum(std_devs, 1e-8)
+            D = np.diag(std_devs)
+            preds.append(D @ R_pred @ D)
 
         return torch.from_numpy(np.array(preds, dtype=np.float32))

@@ -36,10 +36,11 @@ class HARDRDBaseline:
         self.w_m: float = 0.3
         self.w_l: float = 0.1
         self.w_bar: float = 0.0  # Weight for unconditional correlation
-        
+
         # Unconditional correlation matrix
         self.R_bar: Optional[np.ndarray] = None
         self._fitted: bool = False
+        self.output_type = "covariance"
 
     # ------------------------------------------------------------------
     # Stage 1 – OLS Fitting for HAR Weights
@@ -153,6 +154,8 @@ class HARDRDBaseline:
             Call .numpy() only when numpy is explicitly required.
         """
         x_np = x.cpu().numpy() if x.is_cuda else x.numpy()
+        if x_np.ndim == 4:
+            x_np = x_np[..., 0]
         batch_size, window, n_assets = x_np.shape
 
         if not self._fitted or self.R_bar is None or self.R_bar.shape[0] != n_assets:
@@ -180,7 +183,10 @@ class HARDRDBaseline:
             R_pred = (R_pred + R_pred.T) / 2.0
             np.fill_diagonal(R_pred, 1.0)
 
-            preds.append(R_pred)
+            std_devs = np.std(returns, axis=0, ddof=1)
+            std_devs = np.maximum(std_devs, 1e-8)
+            D = np.diag(std_devs)
+            preds.append(D @ R_pred @ D)
 
         return torch.from_numpy(np.array(preds, dtype=np.float32))
 

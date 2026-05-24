@@ -13,7 +13,7 @@ practical for interactive use on login nodes.
 
 import numpy as np
 import torch
-from scipy.optimize import minimize
+from arch import arch_model
 from typing import Optional, Tuple
 import logging
 import warnings
@@ -43,40 +43,50 @@ class DCCGARCHBaseline:
         # Unconditional correlation matrix of standardized residuals
         self.Q_bar: Optional[np.ndarray] = None
         self._fitted: bool = False
+        self.output_type = "covariance"
 
     # ------------------------------------------------------------------
     # Stage 1 – Univariate GARCH(1,1)
     # ------------------------------------------------------------------
 
     @staticmethod
-    def _garch_loglik(params: np.ndarray, returns: np.ndarray) -> float:
-        """Negative log-likelihood for GARCH(1,1).
-
-        Variance equation: σ²_t = ω + α·r²_{t-1} + β·σ²_{t-1}
+    def _fit_garch_arch(returns: np.ndarray) -> Tuple[float, float, float]:
+        """Fit GARCH(1,1) to a single asset's return series via arch quasi-MLE.
 
         Args:
-            params: Array [omega, alpha, beta].
             returns: 1-D array of asset returns.
 
         Returns:
-            Negative log-likelihood (to be minimised).
+            Tuple (omega, alpha, beta).
         """
-        omega, alpha, beta = params
-        T = len(returns)
-        r2 = returns**2
+        var0 = float(np.var(returns))
+        if var0 < 1e-14:
+            return (1e-8, 0.05, 0.90)
 
-        # Vectorised GARCH filter
-        sigma2 = np.empty(T)
-        sigma2[0] = np.var(returns)
+        zero_frac = float(np.mean(returns == 0))
+        if zero_frac > 0.5:
+            return (var0 * 0.05, 0.05, 0.90)
 
-        for t in range(1, T):
-            sigma2[t] = omega + alpha * r2[t - 1] + beta * sigma2[t - 1]
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                am = arch_model(returns * 1e4, vol="Garch", p=1, q=1, mean="Zero", dist="Normal")
+                res = am.fit(disp="off", show_warning=False, options={"maxiter": 300})
 
-        sigma2 = np.maximum(sigma2, 1e-12)
-
-        # Gaussian log-likelihood (up to constant)
-        ll = -0.5 * np.sum(np.log(sigma2) + r2 / sigma2)
-        return -ll  # minimise → negate
+            omega_scaled = float(res.params["omega"])
+            alpha = float(res.params["alpha[1]"])
+            beta = float(res.params["beta[1]"])
+            # arch fits on returns*1e4; undo the variance scaling (scale² = 1e8)
+            omega = omega_scaled / 1e8
+            # Enforce stationarity
+            if alpha + beta >= 0.9999:
+                total = alpha + beta
+                alpha = alpha / total * 0.998
+                beta = beta / total * 0.998
+            return float(omega), float(alpha), float(beta)
+        except Exception:
+            logger.warning("arch GARCH(1,1) fit failed; using fallback params.")
+            return (var0 * 0.05, 0.05, 0.90)
 
     @staticmethod
     def _garch_filter(
@@ -278,7 +288,7 @@ class DCCGARCHBaseline:
         all_std_res = np.empty_like(returns)
 
         for j in range(n_assets):
-            omega, alpha, beta = self._fit_garch_single(returns[:, j])
+            omega, alpha, beta = self._fit_garch_arch(returns[:, j])
             self.garch_params.append((omega, alpha, beta))
             _, std_res = self._garch_filter(omega, alpha, beta, returns[:, j])
             all_std_res[:, j] = std_res
@@ -322,6 +332,8 @@ class DCCGARCHBaseline:
             Call .numpy() only when numpy is explicitly required.
         """
         x_np = x.cpu().numpy() if x.is_cuda else x.numpy()
+        if x_np.ndim == 4:
+            x_np = x_np[..., 0]
         batch_size, window, n_assets = x_np.shape
 
         preds = []
@@ -331,27 +343,34 @@ class DCCGARCHBaseline:
             if self._fitted and len(self.garch_params) == n_assets:
                 # Run GARCH filter on this window using fitted params
                 std_res = np.empty_like(returns)
+                sigma_last = np.empty(n_assets)
                 for j in range(n_assets):
                     omega, alpha, beta = self.garch_params[j]
-                    _, sr = self._garch_filter(omega, alpha, beta, returns[:, j])
+                    sigma2_j, sr = self._garch_filter(omega, alpha, beta, returns[:, j])
                     std_res[:, j] = sr
+                    sigma_last[j] = np.sqrt(max(float(sigma2_j[-1]), 1e-12))
 
-                # Run DCC recursion
+                # Run DCC recursion to get conditional correlation
                 R = self._dcc_filter(self.dcc_a, self.dcc_b, std_res, self.Q_bar)
+                # Build conditional covariance: D @ R @ D
+                D = np.diag(sigma_last)
+                preds.append(D @ R @ D)
             else:
-                # Fallback: sample correlation when not fitted / dimension mismatch
+                # Fallback: sample covariance when not fitted / dimension mismatch
                 with warnings.catch_warnings():
                     warnings.simplefilter("ignore", category=RuntimeWarning)
-                    R = np.corrcoef(returns, rowvar=False)
+                    cov = np.cov(returns, rowvar=False)
 
-                if R.ndim == 0:
-                    R = np.array([[1.0]])
+                if cov.ndim == 0:
+                    cov = np.array([[1.0]])
 
-                R = np.nan_to_num(R, nan=0.0, posinf=0.0, neginf=0.0)
-                R = (R + R.T) / 2.0
-                np.fill_diagonal(R, 1.0)
-
-            preds.append(R)
+                cov = np.nan_to_num(cov, nan=0.0, posinf=0.0, neginf=0.0)
+                cov = (cov + cov.T) / 2.0
+                # Ensure PSD
+                lam_min = np.linalg.eigvalsh(cov).min()
+                if lam_min < 0:
+                    cov += (-lam_min + 1e-10) * np.eye(n_assets)
+                preds.append(cov)
 
         return torch.from_numpy(np.array(preds, dtype=np.float32))
 

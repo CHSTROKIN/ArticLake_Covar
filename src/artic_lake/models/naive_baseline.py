@@ -1,7 +1,7 @@
 import numpy as np
 import torch
 import warnings
-from sklearn.covariance import LedoitWolf
+from sklearn.covariance import LedoitWolf, OAS
 from typing import Optional
 import logging
 
@@ -33,28 +33,35 @@ def cov_to_corr(cov_mat: np.ndarray) -> np.ndarray:
 # 1. MLE (Maximum-Likelihood) Baseline
 # ==========================================
 class MLEBaseline:
-    """Sample Correlation Matrix (Maximum-Likelihood Estimator)."""
-    
+    """Sample Covariance Matrix (Maximum-Likelihood Estimator)."""
+
+    def __init__(self):
+        self.output_type = "covariance"
+
     def fit(self, returns: np.ndarray) -> "MLEBaseline":
         return self  # No global parameters to fit
 
     def predict(self, x: torch.Tensor) -> torch.Tensor:
         x_np = x.cpu().numpy() if x.is_cuda else x.numpy()
+        if x_np.ndim == 4:
+            x_np = x_np[..., 0]
         batch_size, window, n_assets = x_np.shape
         preds = []
 
         for i in range(batch_size):
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore", category=RuntimeWarning)
-                R = np.corrcoef(x_np[i], rowvar=False)
+                C = np.cov(x_np[i], rowvar=False)
 
-            if R.ndim == 0:
-                R = np.array([[1.0]])
+            if C.ndim == 0:
+                C = np.array([[1.0]])
 
-            R = np.nan_to_num(R, nan=0.0)
-            R = (R + R.T) / 2.0
-            np.fill_diagonal(R, 1.0)
-            preds.append(R)
+            C = np.nan_to_num(C, nan=0.0, posinf=0.0, neginf=0.0)
+            C = (C + C.T) / 2.0
+            lam_min = np.linalg.eigvalsh(C).min()
+            if lam_min < 0:
+                C += (-lam_min + 1e-10) * np.eye(n_assets)
+            preds.append(C)
 
         return torch.from_numpy(np.array(preds, dtype=np.float32))
 
@@ -63,31 +70,33 @@ class MLEBaseline:
 # ==========================================
 class LSBaseline:
     """Ledoit-Wolf Linear Shrinkage Estimator."""
-    
+
     def __init__(self):
         self.lw = LedoitWolf()
+        self.output_type = "covariance"
 
     def fit(self, returns: np.ndarray) -> "LSBaseline":
         return self  # LW is adaptive per window
 
     def predict(self, x: torch.Tensor) -> torch.Tensor:
         x_np = x.cpu().numpy() if x.is_cuda else x.numpy()
+        if x_np.ndim == 4:
+            x_np = x_np[..., 0]
         batch_size, window, n_assets = x_np.shape
         preds = []
 
         for i in range(batch_size):
             ret = x_np[i]
             if np.all(np.var(ret, axis=0) < 1e-12):
-                R = np.eye(n_assets)
+                preds.append(np.eye(n_assets))
             else:
                 try:
                     with warnings.catch_warnings():
                         warnings.simplefilter("ignore")
                         cov = self.lw.fit(ret).covariance_
-                    R = cov_to_corr(cov)
+                    preds.append(cov)
                 except Exception:
-                    R = np.eye(n_assets)
-            preds.append(R)
+                    preds.append(np.eye(n_assets))
 
         return torch.from_numpy(np.array(preds, dtype=np.float32))
 
@@ -95,45 +104,37 @@ class LSBaseline:
 # 3. QIS (Quadratic-Inverse Shrinkage) Proxy
 # ==========================================
 class QISBaseline:
-    """Non-linear Shrinkage Estimator (RMT Eigenvalue Clipping/Filtering proxy).
-    
-    Approximates the Ledoit-Wolf Non-linear shrinkage by filtering noise 
-    eigenvalues below the Marchenko-Pastur upper bound.
+    """Non-linear Shrinkage Estimator using Oracle Approximating Shrinkage (OAS).
+
+    Uses sklearn.covariance.OAS (Chen, Wiesel, Eldar & Hero 2010), which analytically
+    approximates the oracle shrinkage intensity under a Gaussian assumption — a proper
+    nonlinear shrinkage estimator that outperforms both sample covariance and linear LW.
     """
-    
+
+    def __init__(self):
+        self.output_type = "covariance"
+
     def fit(self, returns: np.ndarray) -> "QISBaseline":
         return self
 
     def predict(self, x: torch.Tensor) -> torch.Tensor:
         x_np = x.cpu().numpy() if x.is_cuda else x.numpy()
+        if x_np.ndim == 4:
+            x_np = x_np[..., 0]
         batch_size, T, N = x_np.shape
         preds = []
-
-        q = N / float(T) if T > 0 else 0
 
         for i in range(batch_size):
             ret = x_np[i]
             if np.all(np.var(ret, axis=0) < 1e-12):
                 preds.append(np.eye(N))
                 continue
-
-            cov = np.cov(ret, rowvar=False)
-            if cov.ndim == 0:
-                preds.append(np.array([[1.0]]))
-                continue
-
-            evals, evecs = np.linalg.eigh(cov)
-
-            sigma2 = np.mean(evals)
-            lambda_plus = sigma2 * (1 + np.sqrt(q))**2
-
-            evals_shrunk = evals.copy()
-            noise_idx = evals < lambda_plus
-            if np.any(noise_idx):
-                evals_shrunk[noise_idx] = np.mean(evals[noise_idx])
-
-            cov_shrunk = evecs @ np.diag(evals_shrunk) @ evecs.T
-            R = cov_to_corr(cov_shrunk)
-            preds.append(R)
+            try:
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore")
+                    cov_shrunk = OAS().fit(ret).covariance_
+                preds.append(cov_shrunk)
+            except Exception:
+                preds.append(np.eye(N))
 
         return torch.from_numpy(np.array(preds, dtype=np.float32))

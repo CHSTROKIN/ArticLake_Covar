@@ -94,7 +94,7 @@ class BaseModel(nn.Module, ABC):
         Returns:
             Predicted correlation matrix (batch, n_assets, n_assets)
         """
-        x = self._zscore_normalize(x)
+        x = self._normalize_features(x)
         hidden = self._encode(x)
         return self.decoder(hidden)
 
@@ -262,6 +262,7 @@ class EWMABaseline:
             alpha: Smoothing factor (0 < alpha < 1)
         """
         self.alpha = alpha
+        self.output_type = "covariance"
 
     def predict(self, x: torch.Tensor) -> torch.Tensor:
         """Predict correlation using EWMA.
@@ -295,11 +296,7 @@ class EWMABaseline:
             # Weighted covariance
             cov = (demeaned.T * weights) @ demeaned
 
-            # Convert to correlation
-            d_inv = np.diag(1.0 / np.sqrt(np.diag(cov) + 1e-6))
-            corr = d_inv @ cov @ d_inv
-
-            preds.append(corr)
+            preds.append(cov)
 
         return torch.from_numpy(np.array(preds, dtype=np.float32))
 

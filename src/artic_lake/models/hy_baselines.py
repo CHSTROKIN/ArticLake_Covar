@@ -31,13 +31,13 @@ from typing import Optional
 import numpy as np
 import torch
 from scipy.optimize import nnls
-from sklearn.covariance import ledoit_wolf
+from sklearn.covariance import ledoit_wolf, OAS
 
 from .har_drd import HARDRDBaseline
 from .vhar import VHARBaseline
 from .dcc_garch import DCCGARCHBaseline
 from .base import EWMABaseline
-from .naive_baseline import MLEBaseline, LSBaseline, QISBaseline, cov_to_corr
+from .naive_baseline import MLEBaseline, LSBaseline, QISBaseline
 
 logger = logging.getLogger(__name__)
 
@@ -160,6 +160,7 @@ class HARDRDHYBaseline(HARDRDBaseline):
     ):
         super().__init__(short_win=short_win, med_win=med_win, long_win=long_win)
         self.bandwidth = bandwidth
+        self.output_type = "covariance"
 
     def _rk_corr(self, returns: np.ndarray) -> np.ndarray:
         if returns.shape[0] < 2:
@@ -217,6 +218,8 @@ class HARDRDHYBaseline(HARDRDBaseline):
 
     def predict(self, x: torch.Tensor) -> torch.Tensor:
         x_np = x.cpu().numpy() if x.is_cuda else x.numpy()
+        if x_np.ndim == 4:
+            x_np = x_np[..., 0]
         batch_size, window, n_assets = x_np.shape
 
         if not self._fitted or self.R_bar is None or self.R_bar.shape[0] != n_assets:
@@ -235,7 +238,11 @@ class HARDRDHYBaseline(HARDRDBaseline):
             R_pred = np.clip(R_pred, -0.9999, 0.9999)
             R_pred = (R_pred + R_pred.T) * 0.5
             np.fill_diagonal(R_pred, 1.0)
-            preds.append(R_pred)
+
+            rk_cov = realized_kernel_cov(ret, bandwidth=self.bandwidth)
+            var = np.maximum(np.diag(rk_cov), 1e-16)
+            D = np.diag(np.sqrt(var))
+            preds.append(D @ R_pred @ D)
 
         return torch.from_numpy(np.array(preds, dtype=np.float32))
 
@@ -270,12 +277,51 @@ class VHARHYBaseline(VHARBaseline):
     ):
         super().__init__(short_win=short_win, med_win=med_win, long_win=long_win)
         self.bandwidth = bandwidth
+        self.output_type = "covariance"
 
     def _get_corr(self, returns: np.ndarray) -> np.ndarray:  # type: ignore[override]
         if returns.shape[0] < 2:
             n = returns.shape[1] if returns.ndim == 2 else 1
             return np.eye(n)
         return realized_kernel_corr(returns, bandwidth=self.bandwidth)
+
+    def predict(self, x: torch.Tensor) -> torch.Tensor:
+        x_np = x.cpu().numpy() if x.is_cuda else x.numpy()
+        if x_np.ndim == 4:
+            x_np = x_np[..., 0]
+        batch_size, window, n_assets = x_np.shape
+
+        if not self._fitted or self.W_s is None or self.W_s.shape[0] != n_assets:
+            self.W_s = np.full((n_assets, n_assets), 0.6)
+            self.W_m = np.full((n_assets, n_assets), 0.3)
+            self.W_l = np.full((n_assets, n_assets), 0.1)
+            self.W_bar = np.zeros((n_assets, n_assets))
+            self.R_bar = np.eye(n_assets)
+
+        preds = []
+        for i in range(batch_size):
+            ret = x_np[i]
+
+            s_idx = max(0, window - self.short_win)
+            R_s = self._get_corr(ret[s_idx:])
+            m_idx = max(0, window - self.med_win)
+            R_m = self._get_corr(ret[m_idx:])
+            l_idx = max(0, window - self.long_win)
+            R_l = self._get_corr(ret[l_idx:])
+
+            R_pred = (self.W_bar * self.R_bar
+                      + self.W_s * R_s
+                      + self.W_m * R_m
+                      + self.W_l * R_l)
+            R_pred = np.clip(R_pred, -0.9999, 0.9999)
+            R_pred = self._project_to_valid_corr(R_pred)
+
+            rk_cov = realized_kernel_cov(ret, bandwidth=self.bandwidth)
+            var = np.maximum(np.diag(rk_cov), 1e-16)
+            D = np.diag(np.sqrt(var))
+            preds.append(D @ R_pred @ D)
+
+        return torch.from_numpy(np.array(preds, dtype=np.float32))
 
     def __repr__(self) -> str:
         status = "fitted" if self._fitted else "not fitted"
@@ -314,7 +360,7 @@ class DCCGARCHHYBaseline(DCCGARCHBaseline):
         self.garch_params = []
         all_std_res = np.empty_like(returns)
         for j in range(n_assets):
-            omega, alpha, beta = self._fit_garch_single(returns[:, j])
+            omega, alpha, beta = self._fit_garch_arch(returns[:, j])
             self.garch_params.append((omega, alpha, beta))
             _, sr = self._garch_filter(omega, alpha, beta, returns[:, j])
             all_std_res[:, j] = sr
@@ -366,6 +412,7 @@ class EWMAHYBaseline(EWMABaseline):
     def __init__(self, alpha: float = 0.94, bandwidth: Optional[int] = None):
         super().__init__(alpha=alpha)
         self.bandwidth = bandwidth
+        self.output_type = "covariance"
 
     def predict(self, x: torch.Tensor) -> torch.Tensor:
         x_np = x.cpu().numpy() if x.is_cuda else x.numpy()
@@ -384,8 +431,7 @@ class EWMAHYBaseline(EWMABaseline):
             scaled = ret * np.sqrt(weights[:, None])
 
             cov = realized_kernel_cov(scaled, bandwidth=self.bandwidth)
-            corr = cov_to_corr(cov)
-            preds.append(corr)
+            preds.append(cov)
 
         return torch.from_numpy(np.array(preds, dtype=np.float32))
 
@@ -413,6 +459,8 @@ class MLEHYBaseline(MLEBaseline):
 
     def predict(self, x: torch.Tensor) -> torch.Tensor:
         x_np = x.cpu().numpy() if x.is_cuda else x.numpy()
+        if x_np.ndim == 4:
+            x_np = x_np[..., 0]
         batch_size, window, n_assets = x_np.shape
         preds = []
         for i in range(batch_size):
@@ -420,7 +468,7 @@ class MLEHYBaseline(MLEBaseline):
             if ret.shape[0] < 2:
                 preds.append(np.eye(n_assets))
                 continue
-            preds.append(realized_kernel_corr(ret, bandwidth=self.bandwidth))
+            preds.append(realized_kernel_cov(ret, bandwidth=self.bandwidth))
         return torch.from_numpy(np.array(preds, dtype=np.float32))
 
     def __repr__(self) -> str:
@@ -449,9 +497,12 @@ class LSHYBaseline(LSBaseline):
     def __init__(self, bandwidth: Optional[int] = None):
         super().__init__()
         self.bandwidth = bandwidth
+        self.output_type = "covariance"
 
     def predict(self, x: torch.Tensor) -> torch.Tensor:
         x_np = x.cpu().numpy() if x.is_cuda else x.numpy()
+        if x_np.ndim == 4:
+            x_np = x_np[..., 0]
         batch_size, window, n_assets = x_np.shape
         preds = []
 
@@ -467,7 +518,7 @@ class LSHYBaseline(LSBaseline):
                     _, alpha = ledoit_wolf(ret, assume_centered=False)
                 mu = np.trace(rk_cov) / n_assets
                 cov_shrunk = (1.0 - alpha) * rk_cov + alpha * mu * np.eye(n_assets)
-                preds.append(cov_to_corr(cov_shrunk))
+                preds.append(cov_shrunk)
             except Exception:
                 preds.append(np.eye(n_assets))
 
@@ -482,11 +533,12 @@ class LSHYBaseline(LSBaseline):
 # ---------------------------------------------------------------------------
 
 class QISHYBaseline(QISBaseline):
-    """RMT eigenvalue clipping applied to the Realized Kernel covariance.
+    """OAS nonlinear shrinkage applied to the Realized Kernel covariance.
 
-    Same logic as QISBaseline (Marchenko-Pastur noise-eigenvalue filter) but
-    starting from the RK covariance matrix rather than the raw sample covariance,
-    so noise eigenvalues are estimated after microstructure bias is already removed.
+    Combines Realized Kernel noise correction (microstructure bias removal) with
+    Oracle Approximating Shrinkage (OAS, Chen et al. 2010) for finite-sample
+    eigenvalue regularisation.  OAS shrinkage intensity is estimated from raw
+    returns; the shrinkage target (scaled identity) is applied to the RK covariance.
 
     Args:
         bandwidth: RK bandwidth H. None → auto per window.
@@ -495,11 +547,13 @@ class QISHYBaseline(QISBaseline):
     def __init__(self, bandwidth: Optional[int] = None):
         super().__init__()
         self.bandwidth = bandwidth
+        self.output_type = "covariance"
 
     def predict(self, x: torch.Tensor) -> torch.Tensor:
         x_np = x.cpu().numpy() if x.is_cuda else x.numpy()
+        if x_np.ndim == 4:
+            x_np = x_np[..., 0]
         batch_size, T, N = x_np.shape
-        q = N / float(T) if T > 0 else 0.0
         preds = []
 
         for i in range(batch_size):
@@ -508,22 +562,15 @@ class QISHYBaseline(QISBaseline):
                 preds.append(np.eye(N))
                 continue
             try:
-                cov = realized_kernel_cov(ret, bandwidth=self.bandwidth)
-                if cov.ndim == 0:
-                    preds.append(np.array([[1.0]]))
-                    continue
-
-                evals, evecs = np.linalg.eigh(cov)
-                sigma2 = np.mean(evals)
-                lambda_plus = sigma2 * (1.0 + np.sqrt(q)) ** 2
-
-                evals_shrunk = evals.copy()
-                noise_idx = evals < lambda_plus
-                if np.any(noise_idx):
-                    evals_shrunk[noise_idx] = np.mean(evals[noise_idx])
-
-                cov_shrunk = evecs @ np.diag(evals_shrunk) @ evecs.T
-                preds.append(cov_to_corr(cov_shrunk))
+                rk_cov = realized_kernel_cov(ret, bandwidth=self.bandwidth)
+                # Estimate OAS shrinkage intensity from raw returns, apply to RK cov
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore")
+                    oas = OAS().fit(ret)
+                alpha = float(oas.shrinkage_)
+                mu = np.trace(rk_cov) / N
+                cov_shrunk = (1.0 - alpha) * rk_cov + alpha * mu * np.eye(N)
+                preds.append(cov_shrunk)
             except Exception:
                 preds.append(np.eye(N))
 
