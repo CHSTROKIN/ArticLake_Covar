@@ -23,6 +23,7 @@ from utils import (
     generate_gif_from_images,
     generate_price_line_charts,
     analyze_matrix_activity,
+    plot_variance_diagnostics,
 )
 from tqdm import tqdm
 
@@ -33,6 +34,7 @@ from artic_lake.data import (
     ArrowDataFetcher,
     DataProcessor,
     create_time_split_dataloaders,
+    resolve_asset_map,
 )
 from artic_lake.models import (
     SimpleNN,
@@ -48,6 +50,7 @@ from artic_lake.models import (
     GraphAblationTransformerAxial,
     GraphTransformerDual,
     GraphTransformerJoint,
+    GraphTransformerJointAblationAverage,
 )
 from artic_lake.models.vhar import VHARBaseline
 from artic_lake.models.average import AverageOracleBaseline, HistoricalAverageBaseline, HistoricalBasicBaseline, PreviousDayHYBaseline, IdentityBaseline
@@ -62,9 +65,8 @@ from artic_lake.models.hy_baselines import (
     QISHYBaseline,
 )
 from artic_lake.models.variance_predictor import VariancePredictor
-from artic_lake.data.constants import FEATURE_RETURN_SCALE
+from artic_lake.data.constants import FEATURE_RETURN_SCALE, RETURN_BPS_SCALE, build_anchor_map
 from artic_lake.config.constants import (
-    DEFAULT_ASSETS,
     DEFAULT_ARROW_PATH,
     DEFAULT_BAR_SIZE_BACKTEST,
     BACKTEST_TRAIN_START,
@@ -129,6 +131,8 @@ from artic_lake.config.constants import (
     DEFAULT_CHECKPOINT_VARIANCE_PREDICTOR,
     DEFAULT_USE_GRAPH_TRANSFORMER_JOINT,
     DEFAULT_CHECKPOINT_GRAPH_TRANSFORMER_JOINT,
+    DEFAULT_USE_GRAPH_TRANSFORMER_JOINT_ABLATION_AVERAGE,
+    DEFAULT_CHECKPOINT_GRAPH_TRANSFORMER_JOINT_ABLATION_AVERAGE,
     DEFAULT_USE_JOINT_VARIANCE_PREDICTOR,
     DEFAULT_CHECKPOINT_JOINT_VARIANCE_PREDICTOR,
     DEFAULT_SAE_CHECKPOINT_DIR,
@@ -429,6 +433,38 @@ def build_active_models(args, n_assets, n_metals, n_tenors, window_size, device)
         else:
             logger.warning(f"GraphTransformerJoint checkpoint not found at {checkpoint_path}, skipping.")
 
+    if args.use_graph_transformer_joint_ablation_average:
+        checkpoint_path = args.checkpoint_graph_transformer_joint_ablation_average
+        if checkpoint_path and Path(checkpoint_path).exists():
+            logger.info(f"Loading GraphTransformerJointAblationAverage from {checkpoint_path}...")
+            checkpoint = torch.load(checkpoint_path, map_location=device)
+            _validate_checkpoint_params(checkpoint_path, checkpoint, args, "GraphTransformerJointAblationAverage", n_assets)
+            state_dict = (
+                checkpoint["model_state_dict"] if "model_state_dict" in checkpoint else checkpoint
+            )
+
+            n_features = 4
+            if "time_encoder.weight_ih_l0" in state_dict:
+                n_features = state_dict["time_encoder.weight_ih_l0"].shape[1]
+
+            model = GraphTransformerJointAblationAverage(
+                n_metals=n_metals,
+                n_tenors=n_tenors,
+                window_size=window_size,
+                d_model=64,
+                n_head=4,
+                l_max=60,
+                n_features=n_features,
+                device=device,
+            )
+            model.load_state_dict(state_dict)
+            model.to(device)
+            model.eval()
+            models["GraphTransformerJointAblationAverage"] = model
+            logger.info("GraphTransformerJointAblationAverage loaded successfully.")
+        else:
+            logger.warning(f"GraphTransformerJointAblationAverage checkpoint not found at {checkpoint_path}, skipping.")
+
     if args.use_transformer:
         checkpoint_path = args.checkpoint_transformer
         if checkpoint_path and Path(checkpoint_path).exists():
@@ -644,23 +680,19 @@ def main(args):
     cache_manager = CacheManager(cache_enabled=True) # Instantiate CacheManager
     
 
-    discovered_assets = fetcher.peek_available_assets(force_refresh=False)
-    available_assets = [col for col in args.assets if col in discovered_assets]
-    if not available_assets:
-        for asset in args.assets:
-            matched_cols = [c for c in discovered_assets if c.startswith(f"{asset}_")]
-            available_assets.extend(matched_cols)
-    if not available_assets:
-        available_assets = list(discovered_assets)
-
+    outright_assets = fetcher.peek_curated_assets()
+    mixed_assets = fetcher.peek_mixed_assets()
+    available_assets = outright_assets  # model-facing asset list (n=20, all single legs)
     n_assets = len(available_assets)
-    logger.info(f"Using {n_assets} assets: {available_assets}")
+    logger.info(f"Outright assets ({n_assets}): {available_assets}")
+    logger.info(f"Mixed HY inputs ({len(mixed_assets)}): {mixed_assets}")
 
     train_loader, _, _ = create_time_split_dataloaders(
         fetcher=fetcher,
         processor=processor,
         cache_manager=cache_manager,
-        available_assets=available_assets,
+        mixed_assets=mixed_assets,
+        outright_assets=outright_assets,
         train_start=args.train_start,
         train_end=args.train_end,
         test_start=args.test_start,
@@ -673,7 +705,8 @@ def main(args):
         fetcher=test_fetcher,
         processor=processor,
         cache_manager=cache_manager,
-        available_assets=available_assets,
+        mixed_assets=mixed_assets,
+        outright_assets=outright_assets,
         train_start=args.train_start,
         train_end=args.train_end,
         test_start=args.test_start,
@@ -761,8 +794,10 @@ def main(args):
         data=fetcher.data_path,
         start=args.train_start,
         end=args.train_end,
-        assets=",".join(sorted(available_assets)),
+        mixed=",".join(sorted(mixed_assets)),
+        outright=",".join(sorted(outright_assets)),
         bar=args.bar_size,
+        version="v5_spread_recon",
     )
     _tr_cache_path = Path(cache_manager.cache_dir) / f"train_returns_{_tr_cache_key}.npz"
 
@@ -791,22 +826,35 @@ def main(args):
 
         if not loaded_from_cache:
             logger.info("Extracting training returns for baseline fitting...")
+            # Ingest the MIXED universe (3M outrights + MAR-3M/DEC-3M spreads have
+            # dense ticks); reconstruct outright bar prices via P_MAR = P_3M + S
+            # before differencing so baselines see the same outright units as the
+            # model targets.
+            from artic_lake.data.reconstruction import reconstruct_outright_prices
             train_price_chunks = []
             for raw_chunk in tqdm(fetcher.iter_raw_data(
                 start_date=args.train_start, end_date=args.train_end
             )):
-                price_df, _ = processor._raw_to_bars_and_ticks(raw_chunk, available_assets)
+                ref_time = pd.Timestamp(raw_chunk["time"].iloc[0])
+                asset_map = resolve_asset_map(ref_time)
+                price_df, _ = processor._raw_to_bars_and_ticks(raw_chunk, mixed_assets, asset_map=asset_map)
                 if not price_df.empty:
-                    clean_df = processor.clean_data(price_df, available_assets)
+                    clean_df = processor.clean_data(price_df, mixed_assets)
                     if isinstance(clean_df.columns, pd.MultiIndex):
                         train_price_chunks.append(clean_df["mid_price"])
                     else:
                         train_price_chunks.append(clean_df)
 
             if train_price_chunks:
-                train_prices = pd.concat(train_price_chunks)
-                train_prices = train_prices[~train_prices.index.duplicated()].sort_index()
-                train_ret_df = processor.compute_log_returns(train_prices)
+                mixed_prices = pd.concat(train_price_chunks)
+                mixed_prices = mixed_prices[~mixed_prices.index.duplicated()].sort_index()
+
+                mixed_arr = mixed_prices[mixed_assets].values
+                outright_arr = reconstruct_outright_prices(mixed_arr, mixed_assets, outright_assets)
+                mi = pd.MultiIndex.from_product([["mid_price"], outright_assets])
+                train_prices = pd.DataFrame(outright_arr, index=mixed_prices.index, columns=mi)
+
+                train_ret_df = processor.compute_price_diffs(train_prices, anchor_map=build_anchor_map(outright_assets))
                 if isinstance(train_ret_df.columns, pd.MultiIndex):
                     train_ret_df = train_ret_df["mid_price"]
                 train_returns = train_ret_df.values
@@ -862,6 +910,8 @@ def main(args):
 
     sample_idx = 0
     ground_truth_corrs_list = []  # For paired heatmaps
+    vol_pred_list = []   # Collected when vol_mode uses a predictor model
+    vol_true_list = []
     logger.info("Starting backtest loop over test_loader...")
 
     # Initialize metrics for all models
@@ -874,7 +924,7 @@ def main(args):
     for model_name in models.keys():
         metrics[model_name] = {
             "vars": [], "rets": [], "weights": [],
-            "frob_err": [], "rmse_err": [],
+            "frob_err": [], "rmse_err": [], "cov_rmse_err": [],
             "predicted_covs": [], "predicted_corrs": [],
         }
 
@@ -886,6 +936,12 @@ def main(args):
         return np.sqrt(np.mean((pred_c[mask] - true_c[mask]) ** 2))
 
     sample_idx = 0
+
+    # Pre-compute anchor mapping for spread-contract return normalisation.
+    # anchor_idx[j] gives the index of asset j's anchor in available_assets.
+    _anchor_map = build_anchor_map(available_assets)
+    _anchor_idx = np.array([available_assets.index(_anchor_map.get(a, a)) for a in available_assets])
+
     for batch_x, batch_y, batch_v, batch_ps, batch_pe in tqdm(test_loader):
         # batch_x: (B, window, n_assets) or (B, window, n_assets, n_features)
         # batch_y: (B, n_assets, n_assets) - HY correlation from target period
@@ -914,9 +970,23 @@ def main(args):
             # fall back to true realized vol (preserves existing behavior).
             if args.vol_mode == "variance_predictor":
                 if variance_predictor is None:
-                    raise ValueError("--vol_mode variance_predictor requires --use_variance_predictor and a valid --checkpoint_variance_predictor")
+                    raise ValueError(...)
                 with torch.no_grad():
-                    pred_vol = variance_predictor.predict(x_i).numpy()[0]  # (n_assets,)
+                    pred_vol = variance_predictor.predict(x_i).numpy()[0]
+                
+                # Liquidity filter: if historical vol of asset is below dead-water threshold,
+                # the asset has no real risk in this period — override model output.
+                if x_i.dim() == 4:
+                    returns_window = x_i[0, :, :, 0].cpu().numpy() / FEATURE_RETURN_SCALE
+                else:
+                    returns_window = x_i[0].cpu().numpy() / FEATURE_RETURN_SCALE
+                hist_vol = np.nanstd(returns_window, axis=0)
+                
+                # Dead water: replace model prediction with historical (will be ~0)
+                DEAD_THRESHOLD = 1e-4
+                is_dead = hist_vol < DEAD_THRESHOLD
+                pred_vol = np.where(is_dead, np.maximum(hist_vol, 1e-8), pred_vol)
+                
                 pred_vol = np.clip(pred_vol, a_min=1e-8, a_max=None)
                 D_pred = np.diag(pred_vol)
             elif args.vol_mode == "joint_variance_predictor":
@@ -946,6 +1016,10 @@ def main(args):
                     hist_vol[no_data_mask] = hist_vol[~no_data_mask].max()
                 hist_vol = np.clip(hist_vol, a_min=1e-8, a_max=None)
                 D_pred = np.diag(hist_vol)
+
+            # Collect vol predictions for Table 3 / variance diagnostics plots (all modes).
+            vol_pred_list.append(np.diag(D_pred).copy())
+            vol_true_list.append(target_vol.copy())
 
             # Visualize attention graph on first sample (GraphTransformer or GraphFactorTransformer)
             _attn_key = next(
@@ -988,18 +1062,25 @@ def main(args):
             spread_mask = np.array(['-' in name for name in available_assets])
             outright_mask = ~spread_mask
 
-            # Actual target-period returns (dimensionless, consistent with training convention)
+            # Anchor-normalised actual target-period returns, scaled to bps.
+            # Outright:  (P_end - P_start) / P_start * BPS_SCALE
+            # Spread:   (S_end - S_start) / P_anchor_start * BPS_SCALE
+            anchor_p_start = p_start[_anchor_idx]
+            # Guard against NaN/zero anchor prices
+            anchor_p_start = np.where(
+                np.isfinite(anchor_p_start) & (np.abs(anchor_p_start) > 1e-12),
+                anchor_p_start, 1.0,
+            )
+
             actual_return = np.zeros(n_assets)
             actual_return[outright_mask] = (p_end[outright_mask] - p_start[outright_mask]) / p_start[outright_mask]
-            actual_return[spread_mask] = (p_end[spread_mask] - p_start[spread_mask]) / (np.abs(p_start[spread_mask]) + 1e-8)
+            actual_return[spread_mask] = (p_end[spread_mask] - p_start[spread_mask]) / anchor_p_start[spread_mask]
+            actual_return *= RETURN_BPS_SCALE
 
-            # Return-space covariance (dimensionless, consistent with actual_return).
-            # target_vol is the HY-realized log-return / semi-elasticity vol over the
-            # target period, so D_ret @ corr @ D_ret has units (fraction return)^2 —
-            # the same units as actual_return, making variance and return comparable.
-            # Using price-space vol (target_vol * p_start) instead would bias the
-            # min-var optimizer toward low-priced spread contracts (large return vol,
-            # small price vol) and produce variance metrics in incompatible units.
+            # Return-space covariance in bps², consistent with actual_return.
+            # target_vol is the HY-realized bps vol over the target period,
+            # so D_ret @ corr @ D_ret has units bps² — same as actual_return
+            # squared, making variance and return comparable.
             target_vol = np.clip(target_vol, a_min=1e-8, a_max=None)
             D_ret = np.diag(target_vol)
             true_cov_ret = D_ret @ true_corr_mat @ D_ret
@@ -1041,20 +1122,48 @@ def main(args):
                     with torch.no_grad():
                         pred_output = model.predict(input_x)
                         if isinstance(pred_output, torch.Tensor):
-                            pred_corr = pred_output.cpu().numpy()[0]
+                            pred_raw = pred_output.cpu().numpy()[0]
                         else:
-                            pred_corr = pred_output[0]
+                            pred_raw = pred_output[0]
 
-                    pred_cov_ret = D_pred @ pred_corr @ D_pred
+                    is_cov_model = getattr(model, "output_type", "correlation") == "covariance"
+                    if is_cov_model:
+                        # pred_raw is in (log_return * FEATURE_RETURN_SCALE)^2 per-bar units;
+                        # scale to (log_return)^2 per target-period units to match true_cov_ret
+                        scale = args.target_size / (FEATURE_RETURN_SCALE ** 2)
+                        pred_cov_ret = pred_raw * scale
+                        # Back-extract correlation for cross-model comparable error metrics
+                        pred_var = np.diag(pred_cov_ret).clip(min=1e-16)
+                        pred_std = np.sqrt(pred_var)
+                        pred_corr_for_err = pred_cov_ret / np.outer(pred_std, pred_std)
+                        np.fill_diagonal(pred_corr_for_err, 1.0)
+                        pred_corr_for_err = np.clip(pred_corr_for_err, -1.0, 1.0)
+                    else:
+                        if (
+                            (isinstance(model, GraphTransformerJoint) or isinstance(model, GraphTransformerJointAblationAverage))
+                            and hasattr(model, "last_pred_var")
+                            and model.last_pred_var is not None
+                        ):
+                            _joint_vol = model.last_pred_var.cpu().numpy()[0]
+                            _joint_vol = np.clip(_joint_vol, a_min=1e-8, a_max=None)
+                            _D = np.diag(_joint_vol)
+                        else:
+                            _D = D_pred
+                        pred_cov_ret = _D @ pred_raw @ _D
+                        pred_corr_for_err = pred_raw
 
-                    # Compute errors (correlation-level, unchanged)
-                    metrics[model_name]["frob_err"].append(get_frob_err(pred_corr, true_corr_mat))
-                    metrics[model_name]["rmse_err"].append(get_rmse_err(pred_corr, true_corr_mat))
+                    # Correlation-space errors (comparable across all models)
+                    metrics[model_name]["frob_err"].append(get_frob_err(pred_corr_for_err, true_corr_mat))
+                    metrics[model_name]["rmse_err"].append(get_rmse_err(pred_corr_for_err, true_corr_mat))
+                    # Covariance-space RMSE (all elements including diagonal)
+                    metrics[model_name]["cov_rmse_err"].append(
+                        np.sqrt(np.mean((pred_cov_ret - true_cov_ret) ** 2))
+                    )
 
                     # Save predictions for any model requested via --heatmap_models
                     if model_name in heatmap_model_set:
                         metrics[model_name]["predicted_covs"].append(pred_cov_ret)
-                        metrics[model_name]["predicted_corrs"].append(pred_corr)
+                        metrics[model_name]["predicted_corrs"].append(pred_corr_for_err)
 
                     # Portfolio optimization with return-space covariance
                     w_model = get_min_variance_weights(pred_cov_ret, mode=args.weight_mode, max_leverage=args.max_leverage)
@@ -1088,17 +1197,18 @@ def main(args):
     n_test_samples = sample_idx
     logger.info(f"Processed {n_test_samples} test samples.")
 
+    # Determine all strategies (ground truth, all models, equal weight)
+    all_strategies = ["ground_truth"] + sorted(list(models.keys())) + ["equal_weight"]
+
+    # ── Table 1: Portfolio metrics + correlation-space errors ────────────────
     print("\n" + "=" * 100)
-    print("BACKTEST RESULTS (Test Set Average Metrics)")
+    print("BACKTEST RESULTS — Table 1: Portfolio Metrics & Correlation-Space Errors")
     print("=" * 100)
     print(
-        f"{'Strategy':<20} | {'Mean Var (Risk)':<20} | {'Mean Return':<20} "
+        f"{'Strategy':<24} | {'Mean Var (Risk)':<20} | {'Mean Return':<20} "
         f"| {'Avg Frob Err':<14} | {'Avg RMSE Err':<14}"
     )
     print("-" * 100)
-
-    # Determine all strategies (ground truth, all models, equal weight)
-    all_strategies = ["ground_truth"] + sorted(list(models.keys())) + ["equal_weight"]
 
     for strategy in all_strategies:
         if strategy not in metrics:
@@ -1109,14 +1219,13 @@ def main(args):
 
         frob_str = (
             f"{np.nanmean(metrics[strategy]['frob_err']):.6f}"
-            if "frob_err" in metrics[strategy] and metrics[strategy]["frob_err"] else "N/A"
+            if metrics[strategy].get("frob_err") else "N/A"
         )
         rmse_str = (
             f"{np.nanmean(metrics[strategy]['rmse_err']):.6f}"
-            if "rmse_err" in metrics[strategy] and metrics[strategy]["rmse_err"] else "N/A"
+            if metrics[strategy].get("rmse_err") else "N/A"
         )
 
-        # Annotate Oracle and HistAvg as upper bounds
         label = strategy
         if strategy == "OracleAvg":
             label = f"{strategy} (upper bound)"
@@ -1124,11 +1233,68 @@ def main(args):
             label = f"{strategy} (legal baseline)"
 
         print(
-            f"{label:<20} | {mean_var:<20.6e} | {mean_ret:<20.6e} "
+            f"{label:<24} | {mean_var:<20.6e} | {mean_ret:<20.6e} "
             f"| {frob_str:<14} | {rmse_str:<14}"
         )
 
     print("=" * 100)
+
+    # ── Table 2: Covariance-space RMSE ───────────────────────────────────────
+    print("\n" + "=" * 70)
+    print("BACKTEST RESULTS — Table 2: Covariance-Space RMSE")
+    print("  (corr models: D_pred @ corr @ D_pred vs true_cov_ret)")
+    print("  (cov  models: direct prediction vs true_cov_ret)")
+    print("=" * 70)
+    print(f"{'Strategy':<24} | {'Cov-RMSE':<14} | {'Output Type':<12}")
+    print("-" * 70)
+
+    for strategy in all_strategies:
+        if strategy not in metrics or not metrics[strategy].get("cov_rmse_err"):
+            continue
+
+        cov_rmse_str = f"{np.nanmean(metrics[strategy]['cov_rmse_err']):.6e}"
+        model_obj = models.get(strategy)
+        out_type = getattr(model_obj, "output_type", "correlation") if model_obj else "—"
+
+        label = strategy
+        if strategy == "OracleAvg":
+            label = f"{strategy} (upper bound)"
+        elif strategy in ("HistAvgHY", "HistAvgBasic"):
+            label = f"{strategy} (legal baseline)"
+
+        print(f"{label:<24} | {cov_rmse_str:<14} | {out_type:<12}")
+
+    print("=" * 70)
+
+    # ── Table 3: Variance Predictor Evaluation ───────────────────────────────
+    vp = vt = None  # set inside if-block; used again after out_dir is defined
+    if vol_pred_list:
+        vp = np.stack(vol_pred_list)   # (N, n_assets)
+        vt = np.stack(vol_true_list)   # (N, n_assets)
+        per_asset_rmse = np.sqrt(np.mean((vp - vt) ** 2, axis=0))
+        per_asset_mae  = np.mean(np.abs(vp - vt), axis=0)
+        per_asset_pred_mean = vp.mean(axis=0)
+        per_asset_true_mean = vt.mean(axis=0)
+
+        print("\n" + "=" * 75)
+        print("BACKTEST RESULTS — Table 3: Variance Predictor Evaluation")
+        print(f"  vol_mode: {args.vol_mode} | N samples: {len(vol_pred_list)}")
+        print("=" * 75)
+        print(f"{'Asset':<22} | {'Vol RMSE':<12} | {'Vol MAE':<12} | {'Mean pred':<12} | {'Mean true':<12}")
+        print("-" * 75)
+        for j, asset_name in enumerate(available_assets):
+            print(
+                f"{asset_name:<22} | {per_asset_rmse[j]:<12.4e} | {per_asset_mae[j]:<12.4e} "
+                f"| {per_asset_pred_mean[j]:<12.4e} | {per_asset_true_mean[j]:<12.4e}"
+            )
+        overall_rmse = np.sqrt(np.mean((vp - vt) ** 2))
+        overall_mae  = np.mean(np.abs(vp - vt))
+        print("-" * 75)
+        print(
+            f"{'ALL ASSETS (avg)':<22} | {overall_rmse:<12.4e} | {overall_mae:<12.4e} "
+            f"| {vp.mean():<12.4e} | {vt.mean():<12.4e}"
+        )
+        print("=" * 75)
 
     out_dir = Path("data_metals")
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -1138,6 +1304,8 @@ def main(args):
     plot_returns_and_variance(metrics, active_model_keys, out_dir, args, n_test_samples)
     plot_portfolio_weights(metrics, active_model_keys, out_dir, args, n_test_samples, available_assets, n_assets)
     plot_extra_analytics(metrics, active_model_keys, out_dir, args, n_test_samples)
+    if vp is not None:
+        plot_variance_diagnostics(vp, vt, available_assets, out_dir, args)
 
     for heatmap_key in heatmap_model_set:
         predicted_corrs = metrics.get(heatmap_key, {}).get("predicted_corrs", [])
@@ -1178,20 +1346,26 @@ def main(args):
     if args.plot_bar_charts:
         logger.info("Fetching raw price data to generate mid-price line charts for test set...")
         try:
+            from artic_lake.data.reconstruction import reconstruct_outright_prices
             test_price_chunks = []
             for raw_chunk in tqdm(fetcher.iter_raw_data(
-                start_date=args.test_start, 
+                start_date=args.test_start,
                 end_date=args.test_end
             )):
-                price_df, _ = processor._raw_to_bars_and_ticks(raw_chunk, available_assets)
+                ref_time = pd.Timestamp(raw_chunk["time"].iloc[0])
+                asset_map = resolve_asset_map(ref_time)
+                price_df, _ = processor._raw_to_bars_and_ticks(raw_chunk, mixed_assets, asset_map=asset_map)
                 if not price_df.empty:
-                    clean_df = processor.clean_data(price_df, available_assets)
-                    mid_prices = clean_df["mid_price"]    
+                    clean_df = processor.clean_data(price_df, mixed_assets)
+                    mid_prices = clean_df["mid_price"]
                     test_price_chunks.append(mid_prices)
-            
+
             if test_price_chunks:
-                full_test_prices = pd.concat(test_price_chunks)
-                full_test_prices = full_test_prices[~full_test_prices.index.duplicated()].sort_index()
+                mixed_test_prices = pd.concat(test_price_chunks)
+                mixed_test_prices = mixed_test_prices[~mixed_test_prices.index.duplicated()].sort_index()
+                mixed_arr = mixed_test_prices[mixed_assets].values
+                outright_arr = reconstruct_outright_prices(mixed_arr, mixed_assets, outright_assets)
+                full_test_prices = pd.DataFrame(outright_arr, index=mixed_test_prices.index, columns=outright_assets)
                 logger.info(f"Full test prices shape: {full_test_prices.shape}, columns: {list(full_test_prices.columns)}")
                 generate_price_line_charts(
                     df=full_test_prices,
@@ -1246,12 +1420,6 @@ def main(args):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument(
-        "--assets",
-        type=str,
-        nargs="+",
-        default=DEFAULT_ASSETS,
-    )
     parser.add_argument(
         "--arrow_path",
         type=str,
@@ -1361,6 +1529,18 @@ if __name__ == "__main__":
         type=str,
         default=DEFAULT_CHECKPOINT_GRAPH_TRANSFORMER_JOINT,
         help="Path to GraphTransformerJoint checkpoint",
+    )
+    parser.add_argument(
+        "--use_graph_transformer_joint_ablation_average",
+        action="store_true",
+        default=DEFAULT_USE_GRAPH_TRANSFORMER_JOINT_ABLATION_AVERAGE,
+        help="Enable GraphTransformerJointAblationAverage model (joint model with time-mean pooling instead of cross-lag attention)",
+    )
+    parser.add_argument(
+        "--checkpoint_graph_transformer_joint_ablation_average",
+        type=str,
+        default=DEFAULT_CHECKPOINT_GRAPH_TRANSFORMER_JOINT_ABLATION_AVERAGE,
+        help="Path to GraphTransformerJointAblationAverage checkpoint",
     )
     parser.add_argument(
         "--use_joint_variance_predictor",
@@ -1719,6 +1899,16 @@ if __name__ == "__main__":
         action="store_true",
         default=True,
         help="Generate extra analytics plots (risk-return, drawdowns, Sharpe)",
+    )
+    parser.add_argument(
+        "--plot_variance_diagnostics",
+        action="store_true",
+        default=True,
+        help=(
+            "Generate variance predictor diagnostic plots when --vol_mode is "
+            "variance_predictor or joint_variance_predictor. Produces: "
+            "variance_timeseries.png, variance_scatter.png, variance_bias_analysis.png."
+        ),
     )
 
     parser.add_argument(

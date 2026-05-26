@@ -49,13 +49,13 @@ from artic_lake.data.cache_manager import CacheManager
 from artic_lake.data import ArrowDataFetcher, DataProcessor, create_time_split_dataloaders
 from artic_lake.data.constants import FEATURE_RETURN_SCALE, FEATURE_SIZE_SCALE
 from artic_lake.config.constants import (
-    DEFAULT_ASSETS,
     DEFAULT_ARROW_PATH,
     DEFAULT_BAR_SIZE_BACKTEST,
     BACKTEST_TRAIN_START,
     BACKTEST_TRAIN_END,
     BACKTEST_TEST_START,
     BACKTEST_TEST_END,
+    DEFAULT_N_LEVEL,
     DEFAULT_N_TENORS,
     DEFAULT_WINDOW_SIZE,
     DEFAULT_STRIDE,
@@ -253,6 +253,112 @@ def verify_and_visualize_all_features(dataloader, asset_names):
 
 
 # ─────────────────────────────────────────────────────────────────────────────
+# Test 19 – Per-Level Features Heatmap
+# ─────────────────────────────────────────────────────────────────────────────
+
+def verify_and_visualize_level_features(dataloader, asset_names):
+    logger.info("[Exp: Level Features Visualization] Running...")
+    X_batch, Y_batch = None, None
+    for X, Y, *_ in dataloader:
+        X_batch, Y_batch = X, Y
+        break
+
+    if X_batch is None:
+        logger.warning("Level Features Visualization SKIPPED: DataLoader is empty.")
+        return
+
+    X_np = X_batch.numpy()
+    Y_np = Y_batch.numpy()
+
+    if X_np.ndim != 4:
+        logger.warning("Level Features Visualization SKIPPED: expected 4-D tensor, got %s", X_np.shape)
+        return
+
+    batch_size, window_size, n_assets, n_features = X_np.shape
+
+    # n_feat = 3 + 4*(n_levels-1)  →  n_levels = (n_features - 3) // 4 + 1
+    n_extra_levels = (n_features - 3) // 4
+    n_levels = 1 + n_extra_levels
+
+    sample_idx = next(
+        (i for i in range(batch_size)
+         if not np.allclose(Y_np[i] - np.eye(n_assets), 0, atol=1e-5)),
+        0,
+    )
+    print(f"Visualising sample {sample_idx}  (n_features={n_features}, n_levels={n_levels})")
+
+    # ── Level 1 (base): returns / bid size / offer size / Y ──────────────────
+    fig, axes = plt.subplots(2, 2, figsize=(22, 14))
+    fig.suptitle("Level 1 (Base): Returns · Bid Size · Offer Size", fontsize=13)
+
+    sns.heatmap(X_np[sample_idx, :, :, 0].T, cmap="RdBu", center=0, ax=axes[0, 0])
+    axes[0, 0].set_title("Feature 0: Mid-Price Returns")
+    axes[0, 0].set_ylabel("Asset")
+    axes[0, 0].set_yticks(np.arange(n_assets) + 0.5)
+    axes[0, 0].set_yticklabels(asset_names, rotation=0)
+
+    sns.heatmap(X_np[sample_idx, :, :, 1].T, cmap="Blues", ax=axes[0, 1])
+    axes[0, 1].set_title("Feature 1: Best Bid Size")
+    axes[0, 1].set_yticks(np.arange(n_assets) + 0.5)
+    axes[0, 1].set_yticklabels(asset_names, rotation=0)
+
+    sns.heatmap(X_np[sample_idx, :, :, 2].T, cmap="Reds", ax=axes[1, 0])
+    axes[1, 0].set_title("Feature 2: Best Offer Size")
+    axes[1, 0].set_yticks(np.arange(n_assets) + 0.5)
+    axes[1, 0].set_yticklabels(asset_names, rotation=0)
+
+    sns.heatmap(Y_np[sample_idx], cmap="coolwarm", center=0, vmin=-1, vmax=1,
+                annot=True, fmt=".2f", ax=axes[1, 1], square=True)
+    axes[1, 1].set_title("Y: Target HY Correlation Matrix")
+    axes[1, 1].set_xticks(np.arange(n_assets) + 0.5)
+    axes[1, 1].set_xticklabels(asset_names, rotation=45, ha="right")
+    axes[1, 1].set_yticks(np.arange(n_assets) + 0.5)
+    axes[1, 1].set_yticklabels(asset_names, rotation=0)
+
+    plt.tight_layout()
+    _save(fig, "19_level_01_features.png")
+
+    # ── Additional levels k = 2 … n_levels ───────────────────────────────────
+    for k in range(2, n_levels + 1):
+        base_feat     = 3 + 4 * (k - 2)
+        f_bid_depth   = base_feat + 0
+        f_offer_depth = base_feat + 1
+        f_bid_size    = base_feat + 2
+        f_offer_size  = base_feat + 3
+
+        if f_offer_size >= n_features:
+            logger.warning("Level %d: expected feature index %d but n_features=%d; stopping.", k, f_offer_size, n_features)
+            break
+
+        fig, axes = plt.subplots(2, 2, figsize=(22, 14))
+        fig.suptitle(f"Level {k}: Bid Depth · Offer Depth · Bid Size · Offer Size", fontsize=13)
+
+        sns.heatmap(X_np[sample_idx, :, :, f_bid_depth].T, cmap="Blues", ax=axes[0, 0])
+        axes[0, 0].set_title(f"Feature {f_bid_depth}: Bid Depth (Level {k})")
+        axes[0, 0].set_ylabel("Asset")
+        axes[0, 0].set_yticks(np.arange(n_assets) + 0.5)
+        axes[0, 0].set_yticklabels(asset_names, rotation=0)
+
+        sns.heatmap(X_np[sample_idx, :, :, f_offer_depth].T, cmap="Reds", ax=axes[0, 1])
+        axes[0, 1].set_title(f"Feature {f_offer_depth}: Offer Depth (Level {k})")
+        axes[0, 1].set_yticks(np.arange(n_assets) + 0.5)
+        axes[0, 1].set_yticklabels(asset_names, rotation=0)
+
+        sns.heatmap(X_np[sample_idx, :, :, f_bid_size].T, cmap="Greens", ax=axes[1, 0])
+        axes[1, 0].set_title(f"Feature {f_bid_size}: Bid Size (Level {k})")
+        axes[1, 0].set_yticks(np.arange(n_assets) + 0.5)
+        axes[1, 0].set_yticklabels(asset_names, rotation=0)
+
+        sns.heatmap(X_np[sample_idx, :, :, f_offer_size].T, cmap="Oranges", ax=axes[1, 1])
+        axes[1, 1].set_title(f"Feature {f_offer_size}: Offer Size (Level {k})")
+        axes[1, 1].set_yticks(np.arange(n_assets) + 0.5)
+        axes[1, 1].set_yticklabels(asset_names, rotation=0)
+
+        plt.tight_layout()
+        _save(fig, f"19_level_{k:02d}_features.png")
+
+
+# ─────────────────────────────────────────────────────────────────────────────
 # Test 3 – Matrix Diagnostics
 # ─────────────────────────────────────────────────────────────────────────────
 
@@ -436,7 +542,7 @@ def plot_returns_and_prices(
     combined   = pd.concat(price_frames)
     combined   = combined[~combined.index.duplicated(keep="last")].sort_index()
     filled     = processor.clean_data(combined, available_assets)
-    log_ret_df = processor.compute_log_returns(filled)
+    log_ret_df = processor.compute_price_diffs(filled)
 
     if isinstance(log_ret_df.columns, pd.MultiIndex):
         all_returns = log_ret_df["mid_price"][available_assets]
@@ -517,7 +623,7 @@ def plot_returns_and_prices_with_time(
     combined = pd.concat(price_frames)
     combined = combined[~combined.index.duplicated(keep="last")].sort_index()
     filled     = processor.clean_data(combined, available_assets)
-    log_ret_df = processor.compute_log_returns(filled)
+    log_ret_df = processor.compute_price_diffs(filled)
 
     if isinstance(log_ret_df.columns, pd.MultiIndex):
         all_returns = log_ret_df["mid_price"][available_assets]
@@ -593,10 +699,7 @@ def plot_mid_price(
     _processor = DataProcessor(bar_size=bar_size, fill_method=fill_method,
                                window_size=1, stride=1, target_horizon=1)
 
-    all_assets = _fetcher.peek_available_assets()
-    if not all_assets:
-        logger.warning("Mid Price Diagnostics SKIPPED: no assets found.")
-        return
+    all_assets = _fetcher.peek_curated_assets()
     selected = [a for a in (assets or all_assets) if a in all_assets]
     if not selected:
         logger.warning("Mid Price Diagnostics SKIPPED: no valid assets.")
@@ -619,7 +722,7 @@ def plot_mid_price(
     combined = pd.concat(price_frames)
     combined = combined[~combined.index.duplicated(keep="last")].sort_index()
     filled   = _processor.clean_data(combined, selected)
-    ret_df   = _processor.compute_log_returns(filled)
+    ret_df   = _processor.compute_price_diffs(filled)
 
     returns = (ret_df["mid_price"][selected]
                if isinstance(ret_df.columns, pd.MultiIndex)
@@ -708,7 +811,7 @@ def diagnose_price_data(
     _fetcher   = ArrowDataFetcher(data_path=arrow_path, max_tenors=max_tenors)
     _processor = DataProcessor(bar_size=bar_size, fill_method="ffill",
                                window_size=1, stride=1, target_horizon=1)
-    selected = assets or _fetcher.peek_available_assets()
+    selected = assets or _fetcher.peek_curated_assets()
 
     frames = []
     for raw_chunk in _fetcher.iter_raw_data(start_date=start_date, end_date=end_date):
@@ -728,7 +831,7 @@ def diagnose_price_data(
     mid     = (filled["mid_price"][selected]
                if isinstance(filled.columns, pd.MultiIndex)
                else filled[selected])
-    ret_df  = _processor.compute_log_returns(filled)
+    ret_df  = _processor.compute_price_diffs(filled)
     returns = (ret_df["mid_price"][selected]
                if isinstance(ret_df.columns, pd.MultiIndex)
                else ret_df[selected])
@@ -1121,7 +1224,7 @@ def plot_feature_distributions(
     logger.info("[Exp: Feature Distributions] Running (max_batches=%d) ...", max_batches)
 
     FEATURE_META = [
-        {"name": "Feature 0: Mid-Price Log Returns", "xlabel": f"Log Return (×{FEATURE_RETURN_SCALE:.0f})", "cmap": "Blues"},
+        {"name": "Feature 0: Mid-Price BPS Returns", "xlabel": "BPS Return (×10000 pct)", "cmap": "Blues"},
         {"name": "Feature 1: Best Bid Size",          "xlabel": f"Bid Size (÷{FEATURE_SIZE_SCALE:.0f})",    "cmap": "Greens"},
         {"name": "Feature 2: Best Offer Size",        "xlabel": f"Offer Size (÷{FEATURE_SIZE_SCALE:.0f})",  "cmap": "Oranges"},
     ]
@@ -1263,20 +1366,24 @@ def main():
     )
 
     # ── Time period configuration
-    parser.add_argument("--start-date", type=str, default=BACKTEST_TEST_START, 
+    parser.add_argument("--start-date", type=str, default="2025-07-01",
                         help=f"Test period start date. Defaults to {BACKTEST_TEST_START}.")
-    parser.add_argument("--end-date", type=str, default=BACKTEST_TEST_END, 
+    parser.add_argument("--end-date", type=str, default="2025-08-10",
                         help=f"Test period end date. Defaults to {BACKTEST_TEST_END}.")
+    parser.add_argument("--n-levels", type=int, default=DEFAULT_N_LEVEL,
+                        help="Number of order book levels. n_features = 3 + 4*(n_levels-1).")
     parser.add_argument("--seed", type=int, default=DEFAULT_SEED, help="Random seed setting.")
+    parser.add_argument("--force-refresh", action="store_true", default=True,
+                        help="Force rebuild of the asset discovery cache and file index (ignores existing .cache/ files).")
 
     # ── Explicit experiment toggles
     parser.add_argument("--exp-data-verification", type=str2bool, default=False,
                         help="[Experiment 1] Verify data shape, check NaNs, and visualize basic return heatmaps.")
-    parser.add_argument("--exp-features-viz", type=str2bool, default=True,
+    parser.add_argument("--exp-features-viz", type=str2bool, default=False,
                         help="[Experiment 2] Visualize all inputs: returns, bid size, offer size, and target matrix.")
     parser.add_argument("--exp-matrix-diagnostics", type=str2bool, default=False,
                         help="[Experiment 3] Analyze activity, symmetry, PSD ratio, and condition numbers of Y matrices.")
-    parser.add_argument("--exp-feature-inspection", type=str2bool, default=True,
+    parser.add_argument("--exp-feature-inspection", type=str2bool, default=False,
                         help="[Experiment 4] Inspect sparsity and min/max ranges of features, plus heatmap.")
     parser.add_argument("--exp-returns-prices", type=str2bool, default=False,
                         help="[Experiment 5] Plot log returns / percentage returns and reconstructed prices for the full date range.")
@@ -1294,8 +1401,10 @@ def main():
                         help="[Experiment 11-16] Generate standard market analysis charts (MACD, Volatility, Correlation).")
     parser.add_argument("--exp-x-distributions", type=str2bool, default=False,
                         help="[Experiment 17] Plot per-asset return value distributions (histogram + KDE + fitted normal).")
-    parser.add_argument("--exp-feature-distributions", type=str2bool, default=True,
+    parser.add_argument("--exp-feature-distributions", type=str2bool, default=False,
                         help="[Experiment 18] Per-asset histogram+KDE for all 3 X features (log returns, bid size, offer size).")
+    parser.add_argument("--exp-level-features-viz", type=str2bool, default=True,
+                        help="[Experiment 19] Per-level heatmaps (bid depth, offer depth, bid size, offer size) matching Exp 2 format.")
 
     args = parser.parse_args()
 
@@ -1306,26 +1415,33 @@ def main():
 
     # ── data setup ──────────────────────────────────────────────────────────
     fetcher = ArrowDataFetcher(data_path=ARROW_PATH, max_tenors=DEFAULT_N_TENORS)
+    if args.force_refresh:
+        logger.info("--force-refresh: rebuilding file index and asset discovery cache.")
+        fetcher._build_file_index(force_refresh=True)
     processor = DataProcessor(
         bar_size=DEFAULT_BAR_SIZE_BACKTEST,
         window_size=DEFAULT_WINDOW_SIZE,
         stride=DEFAULT_STRIDE,
         target_horizon=DEFAULT_TARGET_HORIZON,
+        n_levels=args.n_levels,
     )
     cache_manager = CacheManager(cache_enabled=False)
-    available_assets = fetcher.peek_available_assets()
-    logger.info("Available assets (%d): %s", len(available_assets), available_assets)
+    outright_assets = fetcher.peek_curated_assets()
+    mixed_assets = fetcher.peek_mixed_assets()
+    available_assets = outright_assets
+    logger.info("Curated assets (%d): %s", len(available_assets), available_assets)
 
     # DataLoader initialized with the unified test timeframe from args
     train_loader, val_loader, test_loader = create_time_split_dataloaders(
         fetcher=fetcher,
         processor=processor,
         cache_manager=cache_manager,
-        available_assets=available_assets,
+        mixed_assets=mixed_assets,
+        outright_assets=outright_assets,
         train_start=BACKTEST_TRAIN_START,
         train_end=BACKTEST_TRAIN_END,
-        test_start=args.start_date,  
-        test_end=args.end_date,      
+        test_start=args.start_date,
+        test_end=args.end_date,
         n_splits=DEFAULT_N_SPLITS,
         fold_idx=-1,
         batch_size=DEFAULT_BATCH_SIZE_BACKTEST,
@@ -1376,6 +1492,9 @@ def main():
 
     if args.exp_feature_distributions:
         plot_feature_distributions(test_loader, available_assets)
+
+    if args.exp_level_features_viz:
+        verify_and_visualize_level_features(test_loader, available_assets)
 
     logger.info("All selected diagnostic tests complete. Check %s/ for plots.", OUT_DIR.resolve())
 

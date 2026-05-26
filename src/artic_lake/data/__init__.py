@@ -7,8 +7,15 @@ from .dataset import (
     StreamingCorrelationDataset,
     create_time_split_dataloaders,
 )
-
 from .cache_manager import CacheManager
+from .curated_assets import (
+    OUTRIGHT_ASSETS,
+    MIXED_ASSETS,
+    LOGICAL_ASSETS,
+    resolve_asset_map,
+    METAL_TO_PREFIX,
+)
+from .reconstruction import build_reconstruction_matrix, reconstruct_outright_prices
 
 __all__ = [
     "ArrowDataFetcher",
@@ -19,4 +26,11 @@ __all__ = [
     "CacheManager",
     "StreamingCorrelationDataset",
     "create_time_split_dataloaders",
+    "OUTRIGHT_ASSETS",
+    "MIXED_ASSETS",
+    "LOGICAL_ASSETS",
+    "resolve_asset_map",
+    "METAL_TO_PREFIX",
+    "build_reconstruction_matrix",
+    "reconstruct_outright_prices",
 ]

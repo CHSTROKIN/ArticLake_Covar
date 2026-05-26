@@ -2,16 +2,12 @@ import os
 import re
 import json
 import glob
-import hashlib
 import logging
 import pandas as pd
-import pyarrow as pa
 import pyarrow.dataset as ds
 import pyarrow.compute as pc
 from pathlib import Path
 from typing import Tuple, Optional, List, Iterator, Dict, Any
-from numba import njit, prange
-from torch.utils.data import Dataset, DataLoader, IterableDataset
 
 from artic_lake.data.constants import SYMBOL_MAP, MIN_VALID_TIME
 
@@ -23,7 +19,7 @@ _FILENAME_DATE_RE = re.compile(r'_(\d{8})\.arrow$')
 class ArrowDataFetcher:
     """[SOURCE] Streams raw data chunks from Arrow files without transforming them."""
     
-    def __init__(self, data_path: str = "dataset/*.arrow", chunk_rows: int = 10_000_000, max_tenors: int = 3, n_levels: int = 1):
+    def __init__(self, data_path: str = "dataset/*.arrow", chunk_rows: int = 10_000_000, max_tenors: int = 3, n_levels: int = 10):
         self.data_path = data_path
         self.chunk_rows = chunk_rows
         self.max_tenors = max_tenors
@@ -50,7 +46,8 @@ class ArrowDataFetcher:
         base_dir = Path(".cache")
 
         base_dir.mkdir(parents=True, exist_ok=True)
-        self._file_index_path = base_dir / f"file_index_{cache_key}.json"
+        # CACHE RENAME: Added _v2 to force refresh
+        self._file_index_path = base_dir / f"file_index_{cache_key}_v2.json"
         return self._file_index_path
 
     def _build_file_index(self, force_refresh: bool = False) -> list:
@@ -80,29 +77,28 @@ class ArrowDataFetcher:
         for fp in file_paths:
             try:
                 filename_date = self._extract_date_from_filename(fp)
-                single_ds = ds.dataset(fp, format="ipc")
-                if "time" not in single_ds.schema.names:
-                    continue
 
-                scanner = single_ds.scanner(columns=["time"], filter=filter_expr)
-                valid_times = []
-                for batch in scanner.to_batches():
-                    times = batch.column(0).to_pandas()
-                    if len(times) > 0:
-                        valid_times.extend([pd.Timestamp(times.min()), pd.Timestamp(times.max())])
-
-                if not valid_times:
-                    continue
-
-                min_ts, max_ts = min(valid_times[::2]), max(valid_times[1::2])
-
-                if filename_date and (pd.isna(min_ts) or min_ts < min_valid_ts):
+                if filename_date is not None:
                     min_ts = filename_date
-                if filename_date and (pd.isna(max_ts) or max_ts < min_valid_ts):
                     max_ts = filename_date + pd.Timedelta(days=1)
+                else:
+                    single_ds = ds.dataset(fp, format="ipc")
+                    if "time" not in single_ds.schema.names:
+                        continue
 
-                if pd.isna(min_ts) or pd.isna(max_ts):
-                    continue
+                    scanner = single_ds.scanner(columns=["time"], filter=filter_expr)
+                    valid_times = []
+                    for batch in scanner.to_batches():
+                        times = batch.column(0).to_pandas()
+                        if len(times) > 0:
+                            valid_times.extend([pd.Timestamp(times.min()), pd.Timestamp(times.max())])
+
+                    if not valid_times:
+                        continue
+
+                    min_ts, max_ts = min(valid_times[::2]), max(valid_times[1::2])
+                    if pd.isna(min_ts) or pd.isna(max_ts):
+                        continue
 
                 file_index.append({"path": str(fp), "min_time": min_ts.isoformat(), "max_time": max_ts.isoformat()})
             except Exception:
@@ -141,78 +137,26 @@ class ArrowDataFetcher:
         logger.info(f"There are {len(self._file_index)} arrow file, {len(matched_files)} match the range between {range_start}, {range_end}")
         return matched_files
         
-    def peek_available_assets(self, force_refresh: bool = False, min_total_size: float = 1.0) -> list:
-        # Include the sum of file mtimes AND min_total_size in the cache key.
-        # This ensures the cache invalidates if you change your liquidity threshold.
-        logger.info(f"Peeking available data and filtering for liquidity (min_size={min_total_size})...")
-        file_paths = [fp for fp in glob.glob(self.data_path) if Path(fp).suffix == '.arrow']
-        file_paths.sort()
-        
-        mtime_signature = 0.0
-        for fp in file_paths:
-            try:
-                mtime_signature += Path(fp).stat().st_mtime
-            except OSError:
-                pass
-        
-        cache_key = f"{self.data_path}_{self.max_tenors}_{mtime_signature:.0f}_liq{min_total_size}_v3".encode('utf-8')
-        cache_hash = hashlib.md5(cache_key).hexdigest()
+    def peek_curated_assets(self, reference_date=None) -> list:
+        """Return the curated outright asset list (model-facing target).
 
-        base_dir = Path('.cache')
-        base_dir.mkdir(parents=True, exist_ok=True)
-        cache_file = base_dir / f"arrow_assets_cache_{cache_hash}.json"
-        print(f'cache file is:{cache_file}, does it exist:{cache_file.exists()}')
-        if not force_refresh and cache_file.exists():
-            logger.info("Using the cache file to read the discovered assets")
-            with open(cache_file, 'r') as f:
-                self._discovered_assets = json.load(f).get("assets", [])
-                return self._discovered_assets
+        20 stable logical names — {Cash, 3M, MAR, DEC} per metal.  The MAR/DEC
+        slots carry no year suffix; per-chunk rollover resolution happens
+        inside iter_process via resolve_asset_map.  This is the asset universe
+        that downstream model outputs, plots, and backtests are indexed on.
+        """
+        from artic_lake.data.curated_assets import OUTRIGHT_ASSETS
+        return list(OUTRIGHT_ASSETS)
 
-        if not file_paths: 
-            logger.warning("No arrow files found.")
-            return []
-            
-        logger.info(f"Scanning {len(file_paths)} arrow files to build liquidity-weighted index, reading from scratch.")
-        dataset = ds.dataset(file_paths, format="ipc")
-        
-        # 1. Filter bid/ask presence in PyArrow; size check is deferred to pandas
-        # because bestBidSize/bestOfferSize are stored as int24 and their sum overflows
-        # the type during PyArrow expression evaluation.
-        liquidity_filter = (
-            (pc.field("bestBid") > 0) &
-            (pc.field("bestOffer") > 0)
-        )
+    def peek_mixed_assets(self, reference_date=None) -> list:
+        """Return the HY-input asset list (3M outrights + MAR-3M/DEC-3M spreads).
 
-        scanner = dataset.scanner(
-            columns=["symbol", "contract", "bestBidSize", "bestOfferSize"],
-            filter=liquidity_filter
-        )
-
-        global_counts = {}
-        for batch in scanner.to_batches():
-            df = batch.to_pandas()
-            df = df[(df["bestBidSize"].astype("int64") + df["bestOfferSize"].astype("int64")) >= min_total_size]
-            for (sym, cont), count in df.groupby(["symbol", "contract"]).size().items():
-                if sym not in SYMBOL_MAP: continue
-                if sym not in global_counts: global_counts[sym] = {}
-                # This count is now "number of highly liquid ticks", not just raw rows
-                global_counts[sym][cont] = global_counts[sym].get(cont, 0) + count
-
-        all_assets = []
-        for sym, contracts in global_counts.items():
-            mapped_name = SYMBOL_MAP[sym]
-            # 3. Select top contracts based on liquid tick counts
-            top_contracts = [c[0] for c in sorted(contracts.items(), key=lambda x: x[1], reverse=True)[: self.max_tenors]]
-            top_contracts.sort()
-            for cont in top_contracts:
-                all_assets.append(f"{mapped_name}_{cont}")
-
-        all_assets.sort()
-        self._discovered_assets = all_assets
-        with open(cache_file, 'w') as f: json.dump({"assets": all_assets}, f)
-        logging.info(f'Saving cache to {cache_file}')
-        logger.info(f"Discovered {len(all_assets)} liquid assets.")
-        return all_assets
+        20 logical names — {Cash, 3M, MAR-3M, DEC-3M} per metal.  These are the
+        contracts actually ingested for ticks and features; the outright
+        covariance is reconstructed from this universe by the data processor.
+        """
+        from artic_lake.data.curated_assets import MIXED_ASSETS
+        return list(MIXED_ASSETS)
 
     def iter_raw_data(self, start_date: str = None, end_date: str = None, use_file_index: bool = True) -> Iterator[pd.DataFrame]:
         """Yields raw dataframes, ensuring timestamps are not split across chunks."""
@@ -238,8 +182,6 @@ class ArrowDataFetcher:
         if end_date: filter_expr &= pc.field("time") < pd.Timestamp(end_date).to_datetime64()
 
         remainder = pd.DataFrame()
-        # Cap remainder size so that pathological inputs (e.g. all rows share the
-        # same timestamp) cannot accumulate unboundedly and OOM the worker.
         max_remainder_rows = self.chunk_rows * 2
 
         for batch in dataset.to_batches(columns=columns, batch_size=self.chunk_rows, filter=filter_expr):

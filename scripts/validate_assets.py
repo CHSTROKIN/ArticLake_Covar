@@ -35,9 +35,7 @@ def parse_args():
 def discover_and_group(arrow_path: str, max_tenors: int, min_total_size: float,
                        force_refresh: bool) -> list[str]:
     fetcher = ArrowDataFetcher(data_path=arrow_path, max_tenors=max_tenors)
-    assets = fetcher.peek_available_assets(force_refresh=force_refresh,
-                                           min_total_size=min_total_size)
-    return assets
+    return sorted(set(fetcher.peek_curated_assets()) | set(fetcher.peek_mixed_assets()))
 
 
 def build_summary(assets: list[str]) -> pd.DataFrame:

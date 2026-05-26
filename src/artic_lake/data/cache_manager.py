@@ -4,7 +4,9 @@ import hashlib
 import numpy as np 
 import pandas as pd
 import logging
+
 logger = logging.getLogger(__name__)
+
 class CacheManager:
     """[MIDDLEWARE] Manages stateful disk-based chunk caching for processed streams."""
     
@@ -28,7 +30,6 @@ class CacheManager:
         cache_path = os.path.join(self.cache_dir, stream_key)
         os.makedirs(cache_path, exist_ok=True)
         
-        # State flag: whether this stream has been fully processed
         complete_flag = os.path.join(cache_path, "_COMPLETE")
         is_complete = os.path.exists(complete_flag)
         
