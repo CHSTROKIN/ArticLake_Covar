@@ -23,17 +23,12 @@ LME spread quote direction (front-leg-first)
 LME always names calendar spreads with the EARLIER-delivering leg first.  The
 3M tenor is a rolling 3-months-forward contract, so a dated contract delivering
 before 3M is quoted as `MONTH{yy}-3M`, while one delivering after 3M is quoted
-as `3M-MONTH{yy}`.  This rotates with the calendar:
+as `3M-MONTH{yy}`.  This rotates with the calendar.
 
-    - In Jan, active MAR25 delivers in ~2 months  → `MAR25-3M`
-    - In Feb-Dec, active MAR26 delivers in 10+ months → `3M-MAR26`
-    - In Sep-Oct, active DEC25 delivers within 3 months → `DEC25-3M`
-    - In May-Aug, active DEC25 delivers 4-7 months out → `3M-DEC25`
-
-`resolve_asset_map` picks the format that matches the data at `ref` and
-records a sign multiplier (+1 for `MONTH-3M`, -1 for `3M-MONTH`) so that the
-processor can normalise the spread series into a single canonical convention
-(`MONTH - 3M`) before any downstream covariance arithmetic.
+`resolve_asset_map` picks the format that matches the data at `ref` by strictly
+comparing exact delivery dates, and records a sign multiplier (+1 for `MONTH-3M`, 
+-1 for `3M-MONTH`) so that the processor can normalise the spread series into a 
+single canonical convention (`MONTH - 3M`).
 """
 
 import pandas as pd
@@ -99,21 +94,28 @@ LOGICAL_ASSETS: list = OUTRIGHT_ASSETS
 METAL_TO_PREFIX: dict = {name: prefix for _, name, prefix in _METALS}
 
 
-# A dated leg is treated as "front of 3M" (and quoted MONTH-3M) when it
-# delivers within this many days of `ref`.  Outside this band the data uses
-# `3M-MONTH` instead.  Roughly 3 months + 10-day buffer to absorb the LME
-# 3rd-Wednesday delivery jitter around the boundary.
-_FRONT_OF_3M_DAYS = 100
-
-
 def _delivery_date(year: int, month: int) -> pd.Timestamp:
-    """Approximate LME monthly delivery (3rd Wednesday); day=15 is close enough."""
-    return pd.Timestamp(year=year, month=month, day=15)
+    """Calculate the exact LME monthly delivery date (3rd Wednesday)."""
+    # week=2 designates the 3rd occurrence (0-indexed)
+    # weekday=2 designates Wednesday (Monday=0)
+    return pd.Timestamp(year=year, month=month, day=1) + pd.offsets.WeekOfMonth(week=2, weekday=2)
+
+
+def _get_3m_date(ref: pd.Timestamp) -> pd.Timestamp:
+    """Calculate the 3M prompt date.
+    
+    Rule: Exactly 3 months forward from the reference date. If it falls on a 
+    weekend, it rolls to the next valid business day.
+    """
+    target_date = ref + pd.DateOffset(months=3)
+    return target_date + pd.offsets.BDay(0)
 
 
 def _spread_form(ref: pd.Timestamp, year: int, month_letters: str) -> Tuple[str, int]:
     """Return (actual_contract_suffix, sign_multiplier) for a dated-vs-3M spread.
 
+    Follows strict LME convention: the near leg (earlier delivery) is quoted first.
+    
     sign_multiplier = +1 when LME quotes the spread as `MONTH{yy}-3M`
                          (the dated leg is before 3M, our canonical direction).
     sign_multiplier = -1 when LME quotes it as `3M-MONTH{yy}`
@@ -121,9 +123,16 @@ def _spread_form(ref: pd.Timestamp, year: int, month_letters: str) -> Tuple[str,
                           series always represents `MONTH - 3M`).
     """
     month_num = {"MAR": 3, "DEC": 12}[month_letters]
-    days_to_delivery = (_delivery_date(year, month_num) - ref).days
+    
+    # Calculate exact prompt dates to determine the near leg
+    dated_delivery = _delivery_date(year, month_num)
+    three_month_delivery = _get_3m_date(ref)
+    
     yy = f"{year % 100:02d}"
-    if 0 < days_to_delivery < _FRONT_OF_3M_DAYS:
+    
+    # Near leg must be quoted first. If the dated contract delivery date is 
+    # less than or equal to the 3M delivery date, it sits at the front.
+    if dated_delivery <= three_month_delivery:
         return f"{month_letters}{yy}-3M", +1
     return f"3M-{month_letters}{yy}", -1
 
