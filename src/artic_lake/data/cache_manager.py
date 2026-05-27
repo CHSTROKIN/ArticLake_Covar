@@ -21,6 +21,35 @@ class CacheManager:
         key_str = "|".join(f"{k}:{v}" for k, v in sorted(kwargs.items()))
         return hashlib.sha256(key_str.encode()).hexdigest()[:16]
 
+    def is_complete(self, stream_key: str) -> bool:
+        if not self.cache_enabled:
+            return False
+        return os.path.exists(os.path.join(self.cache_dir, stream_key, "_COMPLETE"))
+
+    def peek_resume_time(self, stream_key: str) -> Optional[pd.Timestamp]:
+        """Return the last timestamp from the most recent intact chunk, or None.
+        Walks backward over chunks so a corrupted tail (from a crash mid-write)
+        falls back to the previous good chunk instead of forcing a full restart.
+        """
+        if not self.cache_enabled:
+            return None
+        cache_path = os.path.join(self.cache_dir, stream_key)
+        if not os.path.isdir(cache_path):
+            return None
+        chunk_idx = 0
+        while os.path.exists(os.path.join(cache_path, f"chunk_{chunk_idx:05d}.npz")):
+            chunk_idx += 1
+        for idx in range(chunk_idx - 1, -1, -1):
+            chunk_file = os.path.join(cache_path, f"chunk_{idx:05d}.npz")
+            try:
+                with np.load(chunk_file, allow_pickle=True) as data:
+                    T_loaded = data["T"].tolist()
+                if len(T_loaded) > 0:
+                    return pd.Timestamp(T_loaded[-1])
+            except Exception as e:
+                logger.warning(f"peek_resume_time: chunk {chunk_file} unreadable ({e}); trying earlier chunk.")
+        return None
+
     def iter_cached(self, stream_iterator: Iterator, stream_key: str) -> Iterator[Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, list]]:
         """Yields from cache if available; resumes seamlessly; marks complete."""
         if not self.cache_enabled:

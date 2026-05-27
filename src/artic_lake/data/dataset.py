@@ -120,11 +120,6 @@ def create_time_split_dataloaders(
 
         def stream_factory():
             from artic_lake.data.curated_assets import resolve_asset_map
-            raw_stream = fetcher.iter_raw_data(start_date=start, end_date=end)
-            processed_stream = processor.iter_process(
-                raw_stream, mixed_assets, outright_assets,
-                get_asset_map=resolve_asset_map,
-            )
 
             # v5_spread_recon: HY now runs on the {3M + MAR-3M/DEC-3M spread}
             # mixed universe and Y is the reconstructed outright correlation.
@@ -136,6 +131,29 @@ def create_time_split_dataloaders(
                 bar=processor.bar_size,
                 win=processor.window_size, horiz=processor.target_horizon, stride=processor.stride,
                 n_levels=processor.n_levels, version="v5_spread_recon"
+            )
+
+            # Fast-forward the source iterator to the last cached day so a
+            # crashed/resumed run skips arrow files and HY recomputation it
+            # has already persisted. iter_cached still de-dupes any overlap.
+            if cache_manager.is_complete(stream_key):
+                return cache_manager.iter_cached(iter([]), stream_key)
+
+            effective_start = start
+            resume_time = cache_manager.peek_resume_time(stream_key)
+            if resume_time is not None:
+                resume_day = resume_time.normalize().isoformat()
+                if resume_day > start:
+                    effective_start = resume_day
+                    logger.info(
+                        "Resuming cached stream %s: arrow start %s -> %s (last cached T=%s)",
+                        stream_key, start, effective_start, resume_time,
+                    )
+
+            raw_stream = fetcher.iter_raw_data(start_date=effective_start, end_date=end)
+            processed_stream = processor.iter_process(
+                raw_stream, mixed_assets, outright_assets,
+                get_asset_map=resolve_asset_map,
             )
             return cache_manager.iter_cached(processed_stream, stream_key)
 
