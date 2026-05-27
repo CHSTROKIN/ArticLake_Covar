@@ -272,11 +272,31 @@ class DataProcessor:
 
         valid_data = df[mask].copy()
 
+        is_spread = valid_data["contract"].str.contains("-", regex=False)
+        
+        # 定义 Spread 的合理物理边界 (根据你的具体品种调整)
+        SPREAD_LOWER = -1e30
+        SPREAD_UPPER = 1e30
+        
+        # 改进的过滤逻辑：
+        # - 对于 Spread：不为空且在合理边界内
+        # - 对于单边：不为空且严格大于 0
+        bid_ok = np.where(
+            is_spread, 
+            ~valid_data["bestBid"].isna() & (valid_data["bestBid"] >= SPREAD_LOWER) & (valid_data["bestBid"] <= SPREAD_UPPER), 
+            (valid_data["bestBid"] > 0.0) & ~valid_data["bestBid"].isna()
+        )
+        
+        offer_ok = np.where(
+            is_spread, 
+            ~valid_data["bestOffer"].isna() & (valid_data["bestOffer"] >= SPREAD_LOWER) & (valid_data["bestOffer"] <= SPREAD_UPPER), 
+            (valid_data["bestOffer"] > 0.0) & ~valid_data["bestOffer"].isna()
+        )
+
         valid_data = valid_data[
-            (valid_data["bestBid"] > 0) &
-            (valid_data["bestOffer"] > 0) &
+            bid_ok & offer_ok &
             (valid_data["bestBidSize"] + valid_data["bestOfferSize"] >= min_total_size)
-        ].copy() 
+        ].copy()
 
         if valid_data.empty: return pd.DataFrame(), pd.DataFrame()
 
@@ -286,10 +306,6 @@ class DataProcessor:
         valid_data = valid_data[valid_data["asset_name"].isin(asset_map)].copy()
         if valid_data.empty: return pd.DataFrame(), pd.DataFrame()
 
-        # asset_map values are (logical_name, sign) tuples — sign=-1 when LME
-        # quotes the spread in the opposite direction to our canonical
-        # `MONTH - 3M` convention; we negate the mid-price so the logical
-        # series is always in the canonical direction.
         logical_map = {k: v[0] for k, v in asset_map.items()}
         sign_map = {k: v[1] for k, v in asset_map.items()}
         signs = valid_data["asset_name"].map(sign_map).astype(float).values
@@ -338,7 +354,18 @@ class DataProcessor:
         return price_df, tick_df
 
     def clean_data(self, price_df: pd.DataFrame, asset_cols: List[str]) -> pd.DataFrame:
-        """clean the nan value in the data"""
+        """clean the nan value in the data and rigidly enforce fixed bar intervals"""
+        
+        # 强制对齐到固定的时间网格，确保不会有任何时间跳跃
+        if not price_df.empty:
+            full_index = pd.date_range(
+                start=price_df.index.min(), 
+                end=price_df.index.max(), 
+                freq=self.bar_size,
+                name="time"
+            )
+            price_df = price_df.reindex(full_index)
+
         features = price_df.columns.get_level_values(0).unique()
         mi = pd.MultiIndex.from_product([features, asset_cols])
         data = price_df.reindex(columns=mi).copy() # put nan if asset_cols have no data
@@ -497,8 +524,8 @@ class DataProcessor:
 
         for raw_chunk in raw_stream:
             ref_time = pd.Timestamp(raw_chunk["time"].iloc[0])
-            asset_map = get_asset_map(ref_time)
-            price_df, tick_df = self._raw_to_bars_and_ticks(raw_chunk, mixed_assets, asset_map=asset_map)
+            asset_map = get_asset_map(ref_time) #mapping from logical asset map to real asset according to the time(change for all the chunk, so the chunk can't be longer than 1 day)
+            price_df, tick_df = self._raw_to_bars_and_ticks(raw_chunk, mixed_assets, asset_map=asset_map) 
 
             if price_df.empty:
                 continue

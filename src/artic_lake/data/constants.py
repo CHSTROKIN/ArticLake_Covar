@@ -39,28 +39,25 @@ METAL_TO_PREFIX: Dict[str, str] = {
 
 
 def build_anchor_map(available_assets: list) -> Dict[str, str]:
-    """Return {asset: anchor_asset} using a universal per-metal 3M anchor.
-
-    Every asset of metal M (outright or spread) normalises its returns by the
-    same metal's 3M price.  3M itself anchors on itself (i.e. self-return).
-    This uniform denominator is what makes the spread-to-outright covariance
-    reconstruction algebraically exact:
-
-        R_MAR_outright = R_3M + R_{MAR-3M}     (all in the same 3M-anchored units)
-
-    Falls back to self-anchoring when the metal's 3M is not in the asset set
-    (defensive — should not occur with the curated universe).
-    """
     asset_set = set(available_assets)
     anchor_map: Dict[str, str] = {}
 
     for asset in available_assets:
         metal_name, _, _ = asset.rpartition("_")
         prefix = METAL_TO_PREFIX.get(metal_name)
+        
         if prefix is None:
             anchor_map[asset] = asset
             continue
+            
         anchor = f"{metal_name}_{prefix}3M"
-        anchor_map[asset] = anchor if anchor in asset_set else asset
+        
+        if anchor not in asset_set:
+            raise ValueError(
+                f"Data Corruption: Missing universal anchor '{anchor}' for '{asset}'. "
+                f"Cannot compute mathematical spread returns without it."
+            )
+        
+        anchor_map[asset] = anchor
 
     return anchor_map

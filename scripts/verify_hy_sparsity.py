@@ -343,14 +343,8 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument("--window", type=int, default=DEFAULT_WINDOW_SIZE)
     p.add_argument("--horizon", type=int, default=DEFAULT_TARGET_HORIZON)
-    p.add_argument("--days", type=int, default=45)
-    # LME contract nomenclature switched in April 2025; before that, raw rows
-    # carry old-format names that don't match MIXED_ASSETS / resolve_asset_map.
-    # The default start is also chosen so the active DEC25 and MAR26 calendar
-    # spreads (`DEC25-3M` and `3M-MAR26`) are both reasonably liquid; earlier
-    # in the year MAR spreads are very sparse (a microstructure reality, not
-    # a pipeline bug).
-    p.add_argument("--start", type=str, default="2025-01-15")
+    p.add_argument("--days", type=int, default=60)
+    p.add_argument("--start", type=str, default="2025-04-01")
     p.add_argument("--session", type=str, default="07:00-17:00",
                    help="UTC active session, format HH:MM-HH:MM")
     p.add_argument("--compare", action="store_true",
