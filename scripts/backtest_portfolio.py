@@ -3,6 +3,7 @@
 import argparse
 import logging
 import random
+import time
 import numpy as np
 import pandas as pd
 import torch
@@ -35,6 +36,8 @@ from artic_lake.data import (
     DataProcessor,
     create_time_split_dataloaders,
     resolve_asset_map,
+    OUTRIGHT_ASSETS,
+    MIXED_ASSETS,
 )
 from artic_lake.models import (
     SimpleNN,
@@ -680,8 +683,8 @@ def main(args):
     cache_manager = CacheManager(cache_enabled=True) # Instantiate CacheManager
     
 
-    outright_assets = fetcher.peek_curated_assets()
-    mixed_assets = fetcher.peek_mixed_assets()
+    outright_assets = list(OUTRIGHT_ASSETS)
+    mixed_assets = list(MIXED_ASSETS)
     available_assets = outright_assets  # model-facing asset list (n=20, all single legs)
     n_assets = len(available_assets)
     logger.info(f"Outright assets ({n_assets}): {available_assets}")
@@ -901,8 +904,16 @@ def main(args):
     # Online re-fit buffer: expanding window of train + test returns seen so far
     _har_vhar_types = (HARDRDBaseline, VHARBaseline, HARDRDHYBaseline, VHARHYBaseline)
     _dcc_types = (DCCGARCHBaseline, DCCGARCHHYBaseline)
-    _has_online_har = args.online_refit_interval > 0 and any(isinstance(m, _har_vhar_types) for m in models.values())
-    _has_online_dcc = args.dcc_refit_interval > 0 and any(isinstance(m, _dcc_types) for m in models.values())
+    _has_online_har = (
+        args.enable_online_refit
+        and args.online_refit_interval > 0
+        and any(isinstance(m, _har_vhar_types) for m in models.values())
+    )
+    _has_online_dcc = (
+        args.enable_online_refit
+        and args.dcc_refit_interval > 0
+        and any(isinstance(m, _dcc_types) for m in models.values())
+    )
     online_returns_buffer = None
     if (_has_online_har or _has_online_dcc) and train_returns is not None:
         online_returns_buffer = train_returns.copy()
@@ -927,6 +938,8 @@ def main(args):
             "frob_err": [], "rmse_err": [], "cov_rmse_err": [],
             "predicted_covs": [], "predicted_corrs": [],
         }
+
+    timing = {model_name: [] for model_name in models.keys()}
 
     def get_frob_err(pred_c, true_c):
         return np.linalg.norm(pred_c - true_c, ord="fro")
@@ -1120,7 +1133,11 @@ def main(args):
                     # All models should have predict() method returning (batch, n_assets, n_assets)
                     input_x = x_i if isinstance(model, torch.nn.Module) else x_for_baselines
                     with torch.no_grad():
+                        _t0 = time.perf_counter()
                         pred_output = model.predict(input_x)
+                        if device == "cuda":
+                            torch.cuda.synchronize()
+                        timing[model_name].append((time.perf_counter() - _t0) * 1000)
                         if isinstance(pred_output, torch.Tensor):
                             pred_raw = pred_output.cpu().numpy()[0]
                         else:
@@ -1196,6 +1213,27 @@ def main(args):
 
     n_test_samples = sample_idx
     logger.info(f"Processed {n_test_samples} test samples.")
+
+    # ── Inference Speed Table ─────────────────────────────────────────────────
+    if timing:
+        print("\n" + "=" * 90)
+        print("INFERENCE SPEED — per-model latency (ms) over all test samples")
+        print("=" * 90)
+        print(
+            f"{'Model':<32} | {'N':>6} | {'Mean':>8} | {'Median':>8} "
+            f"| {'P95':>8} | {'Min':>8} | {'Max':>8} | {'Total(s)':>9}"
+        )
+        print("-" * 90)
+        for mn, times in sorted(timing.items()):
+            if not times:
+                continue
+            arr = np.array(times)
+            print(
+                f"{mn:<32} | {len(arr):>6} | {arr.mean():>8.2f} | "
+                f"{np.median(arr):>8.2f} | {np.percentile(arr, 95):>8.2f} | "
+                f"{arr.min():>8.2f} | {arr.max():>8.2f} | {arr.sum() / 1000:>9.3f}"
+            )
+        print("=" * 90)
 
     # Determine all strategies (ground truth, all models, equal weight)
     all_strategies = ["ground_truth"] + sorted(list(models.keys())) + ["equal_weight"]
@@ -1436,7 +1474,8 @@ if __name__ == "__main__":
         type=int,
         default=10,
         help="Number of order book levels to include as features (1=L1 only, 10=full book). "
-             "n_features = 3 + 4*(n_levels-1). Use --n_levels 1 to match old 3-feature checkpoints.",
+             "n_features = 6 + 4*(n_levels-1) (ch0-2: return + L1 log-sizes; ch3-5: OFI, "
+             "relative spread, micro-price deviation; per level: log-depth x2 + log-size x2).",
     )
     parser.add_argument("--train_start", type=str, default=BACKTEST_TRAIN_START)
     parser.add_argument("--train_end", type=str, default=BACKTEST_TRAIN_END)
@@ -1843,13 +1882,23 @@ if __name__ == "__main__":
         help="EWMA smoothing parameter",
     )
     parser.add_argument(
+        "--enable_online_refit",
+        action="store_true",
+        default=False,
+        help=(
+            "Master switch for online re-fitting of statistical models (HAR-DRD, VHAR, DCC-GARCH) "
+            "during the test loop. Must also set --online_refit_interval / --dcc_refit_interval > 0. "
+            "Disabled by default; pass this flag to turn on expanding-window re-fitting."
+        ),
+    )
+    parser.add_argument(
         "--online_refit_interval",
         type=int,
         default=0,
         help=(
-            "If > 0, re-fit HAR-DRD and VHAR (and HY variants) every N test steps "
-            "using an expanding window of train + seen test returns. "
-            "0 = disabled (current behaviour). Typical: 1 (every step, cheap)."
+            "If > 0 and --enable_online_refit is set, re-fit HAR-DRD and VHAR (and HY variants) "
+            "every N test steps using an expanding window of train + seen test returns. "
+            "Typical: 1 (every step, cheap)."
         ),
     )
     parser.add_argument(
@@ -1857,9 +1906,9 @@ if __name__ == "__main__":
         type=int,
         default=0,
         help=(
-            "If > 0, re-fit DCC-GARCH (and HY variant) every N test steps "
-            "using an expanding window of train + seen test returns. "
-            "0 = disabled. Typical: 50 (expensive GARCH optimization)."
+            "If > 0 and --enable_online_refit is set, re-fit DCC-GARCH (and HY variant) "
+            "every N test steps using an expanding window of train + seen test returns. "
+            "Typical: 50 (expensive GARCH optimization)."
         ),
     )
 

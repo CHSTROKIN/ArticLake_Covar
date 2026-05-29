@@ -16,10 +16,12 @@ from artic_lake.data import (
     ArrowDataFetcher,
     DataProcessor,
     create_time_split_dataloaders,
+    OUTRIGHT_ASSETS,
+    MIXED_ASSETS,
 )
 from artic_lake.data.cache_manager import CacheManager
+from artic_lake.data.constants import RETURN_BPS_SCALE, build_anchor_map
 from artic_lake.config.constants import (
-    DEFAULT_ASSETS,
     DEFAULT_ARROW_PATH,
     DEFAULT_BAR_SIZE_BACKTEST,
     BACKTEST_TRAIN_START,
@@ -53,23 +55,19 @@ def main(args):
     )
     cache_manager = CacheManager(cache_enabled=True)
 
-    discovered_assets = fetcher.peek_available_assets(force_refresh=False)
-    available_assets = [col for col in args.assets if col in discovered_assets]
-    if not available_assets:
-        for asset in args.assets:
-            matched_cols = [c for c in discovered_assets if c.startswith(f"{asset}_")]
-            available_assets.extend(matched_cols)
-    if not available_assets:
-        available_assets = list(discovered_assets)
-
+    outright_assets = list(OUTRIGHT_ASSETS)
+    mixed_assets = list(MIXED_ASSETS)
+    available_assets = outright_assets
     n_assets = len(available_assets)
-    logger.info(f"Assets ({n_assets}): {available_assets}")
+    logger.info(f"Outright assets ({n_assets}): {available_assets}")
+    logger.info(f"Mixed HY inputs ({len(mixed_assets)}): {mixed_assets}")
 
     _, _, test_loader = create_time_split_dataloaders(
         fetcher=fetcher,
         processor=processor,
         cache_manager=cache_manager,
-        available_assets=available_assets,
+        mixed_assets=mixed_assets,
+        outright_assets=outright_assets,
         train_start=args.train_start,
         train_end=args.train_end,
         test_start=args.test_start,
@@ -83,6 +81,10 @@ def main(args):
     outright_mask = ~spread_mask
     w_eq = np.ones(n_assets) / n_assets
 
+    # Pre-compute anchor mapping
+    _anchor_map = build_anchor_map(available_assets)
+    _anchor_idx = np.array([available_assets.index(_anchor_map.get(a, a)) for a in available_assets])
+
     intraday_rows = []
 
     logger.info("Iterating test_loader...")
@@ -95,21 +97,26 @@ def main(args):
             p_start = batch_ps[i].numpy() / PRICE_SCALE
             p_end = batch_pe[i].numpy() / PRICE_SCALE
 
-            # Same NaN handling as backtest_portfolio.py lines 574-579
+            # Same NaN handling as backtest_portfolio.py
             nan_start_mask = np.isnan(p_start)
             p_start = np.where(nan_start_mask, 1.0, p_start)
             p_end = np.where(nan_start_mask, p_start, p_end)
             p_end = np.where(np.isnan(p_end), p_start, p_end)
 
-            # Actual return per target window (identical to backtest lines 587-588)
+            # Anchor-normalised actual returns in bps
+            anchor_p_start = p_start[_anchor_idx]
+            anchor_p_start = np.where(
+                np.isfinite(anchor_p_start) & (np.abs(anchor_p_start) > 1e-12),
+                anchor_p_start, 1.0,
+            )
             actual_return = np.zeros(n_assets)
             actual_return[outright_mask] = (
                 (p_end[outright_mask] - p_start[outright_mask]) / p_start[outright_mask]
             )
             actual_return[spread_mask] = (
-                (p_end[spread_mask] - p_start[spread_mask])
-                / (np.abs(p_start[spread_mask]) + 1e-8)
+                (p_end[spread_mask] - p_start[spread_mask]) / anchor_p_start[spread_mask]
             )
+            actual_return *= RETURN_BPS_SCALE
 
             # HY-vol-based return-space covariance (identical to backtest lines 597-599)
             target_vol = np.clip(v_i, 1e-8, None)
@@ -272,7 +279,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(
         description="Diagnostic: compute per-asset and portfolio variance over the backtest test period."
     )
-    parser.add_argument("--assets", type=str, nargs="+", default=DEFAULT_ASSETS)
     parser.add_argument("--arrow_path", type=str, default=DEFAULT_ARROW_PATH)
     parser.add_argument("--bar_size", type=str, default=DEFAULT_BAR_SIZE_BACKTEST)
     parser.add_argument("--train_start", type=str, default=BACKTEST_TRAIN_START)

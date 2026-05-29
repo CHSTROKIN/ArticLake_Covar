@@ -125,13 +125,21 @@ def create_time_split_dataloaders(
             # that V and Y are both derived from the same PSD-adjusted cov_out
             # (D_ret @ Y @ D_ret == cov_out exactly). Old v5 caches stored V
             # from the pre-PSD diagonal — they must be recomputed.
+            # v6_microstructure: X feature set extended with dimensionless
+            # microstructure channels (OFI, relative spread, micro-price
+            # deviation, multi-level log-depth replacing the old absolute-diff
+            # depth). n_features changes from 3+4*(L-1) to 6+4*(L-1), so old
+            # caches are incompatible and must be regenerated.
+            # v7_psd_clip_lw: make_psd now applies clip + analytic Ledoit-Wolf
+            # shrinkage toward μI (was bare eigenvalue clipping). Both Y and V
+            # targets change, so prior caches must be regenerated.
             stream_key = cache_manager.make_stream_key(
                 data=fetcher.data_path, start=start, end=end,
                 mixed=",".join(sorted(mixed_assets)),
                 outright=",".join(sorted(outright_assets)),
                 bar=processor.bar_size,
                 win=processor.window_size, horiz=processor.target_horizon, stride=processor.stride,
-                n_levels=processor.n_levels, version="v5_spread_recon"
+                n_levels=processor.n_levels, version="v7_psd_clip_lw"
             )
             
             # v6_psd_aligned_vol

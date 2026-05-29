@@ -28,6 +28,19 @@ FEATURE_SIZE_SCALE: float = 10.0
 # recovered as  Sigma_true = Sigma_pred / RETURN_BPS_SCALE^2.
 RETURN_BPS_SCALE: float = 10000.0
 
+# Dimensionless microstructure feature normalisation (divisors applied in
+# DataProcessor.process_data). Chosen so each channel lands ~O(0.1-1),
+# comparable to the return channel; relative-spread / micro-deviation /
+# log-depth are raw dimensionless ratios (sub-bps, ~1e-4..1e-3), so their
+# divisors are small to amplify them onto the same scale. Calibrate against
+# scripts/inspect_features.py before a full retrain. OFI is naturally in
+# [-1, 1] and is fed unscaled.
+# Calibrated against scripts/inspect_features.py (dataset/*.arrow, 2025-09-01..04,
+# 5min bars) so each channel's |p99| lands ~O(1), comparable to ch0/log-sizes.
+FEATURE_SPREAD_SCALE: float = 3e-2   # relative bid-ask spread:  (ask-bid)/denom
+FEATURE_MICRO_SCALE: float = 1.2e-2  # micro-price log deviation: Λ(micro)-Λ(mid)
+FEATURE_DEPTH_SCALE: float = 1e-2    # multi-level log depth:     Λ(best)-Λ(level_k)
+
 # Metal name -> contract prefix (derived from curated_assets._METALS).
 METAL_TO_PREFIX: Dict[str, str] = {
     "Aluminum (Al)": "AHD",

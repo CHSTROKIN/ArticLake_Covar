@@ -6,7 +6,16 @@ from typing import Tuple, List, Iterator
 import logging
 from numba import njit, prange
 
-from artic_lake.data.constants import SYMBOL_MAP, FEATURE_RETURN_SCALE, FEATURE_SIZE_SCALE, RETURN_BPS_SCALE, build_anchor_map
+from artic_lake.data.constants import (
+    SYMBOL_MAP,
+    FEATURE_RETURN_SCALE,
+    FEATURE_SIZE_SCALE,
+    RETURN_BPS_SCALE,
+    FEATURE_SPREAD_SCALE,
+    FEATURE_MICRO_SCALE,
+    FEATURE_DEPTH_SCALE,
+    build_anchor_map,
+)
 from artic_lake.data.reconstruction import build_reconstruction_matrix, reconstruct_outright_prices
 
 logger = logging.getLogger(__name__)
@@ -232,14 +241,52 @@ class HayashiYoshidaEstimator:
         return corr
     
     @staticmethod
-    def make_psd(cov_mat: np.ndarray, rel_epsilon: float = 1e-8) -> np.ndarray:
+    def _lw_analytic_alpha(cov: np.ndarray) -> float:
+        """Covariance-only approximation of the Ledoit-Wolf shrinkage intensity
+        toward μI (μ = tr Σ / N).
+
+        Canonical LW (2004) needs the raw return matrix to estimate the variance
+        of the sample-covariance entries; that assumption does not hold for the
+        asynchronous Hayashi-Yoshida estimator, so we use the trace-moment
+        approximation that depends on Σ alone. Returns α ∈ [0, 1].
+        """
+        n = cov.shape[0]
+        mu = np.trace(cov) / n
+        frob_sq = float(np.sum(cov ** 2))
+        diff = cov - mu * np.eye(n)
+        frob_diff_sq = float(np.sum(diff ** 2))
+        if frob_diff_sq < 1e-30:
+            return 0.0
+        numerator = (frob_sq + (np.trace(cov) ** 2) / n) / (n + 2)
+        return float(np.clip(numerator / frob_diff_sq, 0.0, 1.0))
+
+    @staticmethod
+    def make_psd(cov_mat: np.ndarray, rel_epsilon: float = 1e-8, method: str = "clip") -> np.ndarray:
+        """Project a symmetric matrix onto the PSD cone.
+
+        method="clip"    : floor eigenvalues at max_eig * rel_epsilon. This pins
+                           the condition number κ at 1/rel_epsilon, which leaves
+                           the downstream GMV inverse numerically unstable
+                           (the optimiser loads onto the floored null directions).
+        method="clip_lw" : clip, then apply analytic Ledoit-Wolf shrinkage toward
+                           μI. Guarantees PSD *and* controls κ; α adapts per
+                           matrix to how ill-conditioned the clipped result is.
+        """
         cov_mat = (cov_mat + cov_mat.T) / 2.0
         eigenvalues, eigenvectors = np.linalg.eigh(cov_mat)
         max_eig = max(float(eigenvalues.max()), 1e-16)
         abs_epsilon = max_eig * rel_epsilon
         eigenvalues = np.maximum(eigenvalues, abs_epsilon)
         psd_cov = eigenvectors @ np.diag(eigenvalues) @ eigenvectors.T
-        return psd_cov
+
+        if method == "clip":
+            return psd_cov
+        if method == "clip_lw":
+            n = psd_cov.shape[0]
+            alpha = HayashiYoshidaEstimator._lw_analytic_alpha(psd_cov)
+            mu = np.trace(psd_cov) / n
+            return (1.0 - alpha) * psd_cov + alpha * mu * np.eye(n)
+        raise ValueError(f"unknown make_psd method: {method!r}")
         
 
 class DataProcessor:
@@ -300,11 +347,29 @@ class DataProcessor:
         ask = valid_data["bestOffer"].values
         valid_data["mid_price"] = signs * (bid + ask) / 2
 
-        features = ["mid_price", "bestBidSize", "bestOfferSize"]
+        # Canonicalise the L1 book under the spread sign flip. For sign=-1 the
+        # instrument is negated (LME quotes `3M-MONTH`), so bid<->ask swap and
+        # negate, and their sizes swap. mid stays signs*(bid+ask)/2 as above.
+        pos = signs > 0
+        bsz_raw = valid_data["bestBidSize"].astype(float).values
+        asz_raw = valid_data["bestOfferSize"].astype(float).values
+        c_bid = np.where(pos, bid, -ask)
+        c_ask = np.where(pos, ask, -bid)
+        c_bidsz = np.where(pos, bsz_raw, asz_raw)
+        c_asksz = np.where(pos, asz_raw, bsz_raw)
+
+        valid_data["bestBidSize"] = c_bidsz
+        valid_data["bestOfferSize"] = c_asksz
+        # Canonical bid-ask width (>= 0, invariant to the sign flip).
+        valid_data["spread_width"] = np.maximum(c_ask - c_bid, 0.0)
+        # Size-weighted micro price (canonical); fall back to mid when no size.
+        denom_sz = c_bidsz + c_asksz
+        micro = np.where(denom_sz > 0.0, (c_bidsz * c_ask + c_asksz * c_bid) / np.maximum(denom_sz, 1e-12), valid_data["mid_price"].values)
+        valid_data["micro_price"] = micro
+
+        features = ["mid_price", "bestBidSize", "bestOfferSize", "micro_price", "spread_width"]
 
         if self.n_levels > 1:
-            best_b = valid_data["bestBid"]
-            best_o = valid_data["bestOffer"]
             for k in range(2, self.n_levels + 1):
                 bid_col   = f"bidPrc_level_{k}"
                 offer_col = f"offerPrc_level_{k}"
@@ -313,15 +378,22 @@ class DataProcessor:
                 if bid_col not in valid_data.columns:
                     logger.error(f"Invalid column appear in the raw to bar translation:{bid_col},{offer_col},{bsz_col},{osz_col}")
                     raise Exception(f"Invalid column appear in the raw to bar translation:{bid_col},{offer_col},{bsz_col},{osz_col}")
-                bid_k  = valid_data[bid_col].astype(float)
-                off_k  = valid_data[offer_col].astype(float)
-                
-                valid_data[f"bid_depth_{k}"]   = (best_b - bid_k).clip(lower=0.0).fillna(0)
-                valid_data[f"offer_depth_{k}"] = (off_k - best_o).clip(lower=0.0).fillna(0)
-                
-                valid_data[f"bid_size_{k}"]    = np.log(valid_data[bsz_col].astype(float) + 1)
-                valid_data[f"offer_size_{k}"]  = np.log(valid_data[osz_col].astype(float) + 1)
-                features.extend([f"bid_depth_{k}", f"offer_depth_{k}",
+                bidp = valid_data[bid_col].astype(float).values
+                offp = valid_data[offer_col].astype(float).values
+                bks  = valid_data[bsz_col].astype(float).values
+                oks  = valid_data[osz_col].astype(float).values
+
+                # Canonical level prices/sizes under the same sign flip.
+                c_bidp = np.where(pos, bidp, -offp)
+                c_offp = np.where(pos, offp, -bidp)
+                c_bks  = np.where(pos, bks, oks)
+                c_oks  = np.where(pos, oks, bks)
+
+                valid_data[f"bidPrc_{k}"]    = c_bidp
+                valid_data[f"offerPrc_{k}"]  = c_offp
+                valid_data[f"bid_size_{k}"]  = np.log(np.maximum(c_bks, 0.0) + 1)
+                valid_data[f"offer_size_{k}"] = np.log(np.maximum(c_oks, 0.0) + 1)
+                features.extend([f"bidPrc_{k}", f"offerPrc_{k}",
                                   f"bid_size_{k}", f"offer_size_{k}"])
                                   
         mi = pd.MultiIndex.from_product([features, available_assets])
@@ -358,22 +430,49 @@ class DataProcessor:
             data[col] = pd.to_numeric(data[col], errors="coerce")
 
         if "mid_price" in data.columns.levels[0]:
+            # Outright price levels must stay strictly positive; a zero means
+            # "no quote" and should be ffilled, not kept. Spreads are signed
+            # and can legitimately be <= 0, so they are left untouched.
+            price_feats = ["mid_price", "micro_price"]
+            for k in range(2, self.n_levels + 1):
+                price_feats += [f"bidPrc_{k}", f"offerPrc_{k}"]
+            available_feats = set(data.columns.get_level_values(0))
             outright_cols = [c for c in data["mid_price"].columns if "-" not in c]
-            for asset in outright_cols:
-                col = ("mid_price", asset)
-                data[col] = data[col].where(data[col] > 0.0, np.nan)
+            for feat in price_feats:
+                if feat not in available_feats:
+                    continue
+                for asset in outright_cols:
+                    col = (feat, asset)
+                    if col in data.columns:
+                        data[col] = data[col].where(data[col] > 0.0, np.nan)
 
         return data.ffill() if self.fill_method == "ffill" else data.dropna()
 
     def compute_price_diffs(self, price_df: pd.DataFrame, anchor_map: dict | None = None) -> pd.DataFrame:
-        """Compute percentage returns (bps) with anchor normalisation for spreads."""
+        """Build the dimensionless feature blocks consumed by ``process_data``.
+
+        ch0 (anchor-aware return) and the L1 log-sizes are unchanged so that the
+        HY baselines / historical-vol path that read ``x[..., 0]`` stay valid.
+        The new microstructure features (OFI, relative spread, micro-price
+        deviation, multi-level log-depth) are all dimensionless. Any log of a
+        price uses the spread-safe operator ``Λ``: a plain ``ln(Q)`` for outright
+        legs (Q > 0), and ``ln(1 + Q/P_3M)`` for signed calendar spreads, where
+        ``P_3M`` is the contemporaneous 3M anchor price. The latter equals
+        ``ln(P_3M + Q) - ln(P_3M)``, i.e. the log of the reconstructed outright
+        price, which stays well-defined even when the raw spread mid is <= 0.
+        """
         if anchor_map is None:
             anchor_map = {}
 
         features = price_df.columns.get_level_values(0).unique()
         parts = {}
-        if "mid_price" in features:
-            mid_df = price_df["mid_price"].copy()
+        eps = 1e-9
+
+        mid_df = price_df["mid_price"].copy() if "mid_price" in features else None
+
+        # ch0: anchor-aware bps returns (UNCHANGED — baselines / historical vol
+        # / VariancePredictor read this channel).
+        if mid_df is not None:
             ret_df = pd.DataFrame(index=mid_df.index, columns=mid_df.columns, dtype=np.float64)
             for col in mid_df.columns:
                 anchor_col = anchor_map.get(col, col)
@@ -384,16 +483,79 @@ class DataProcessor:
                 else:
                     # Outright: R = (P_t - P_{t-1}) / P_{t-1} * BPS
                     ret_df[col] = (mid_df[col].diff() / mid_df[col].shift(1)) * RETURN_BPS_SCALE
-            ret_df = ret_df.fillna(0)
-            parts["mid_price"] = ret_df
-        if "bestBidSize" in features:
-            parts["bestBidSize"] = np.log(price_df["bestBidSize"].fillna(0) + 1)
-        if "bestOfferSize" in features:
-            parts["bestOfferSize"] = np.log(price_df["bestOfferSize"].fillna(0) + 1)
-        known = {"mid_price", "bestBidSize", "bestOfferSize"}
-        for feat in features:
-            if feat not in known:
-                parts[feat] = price_df[feat].fillna(0)
+            parts["mid_price"] = ret_df.fillna(0)
+
+        # ch1 / ch2: canonical L1 log-sizes (UNCHANGED).
+        bb = price_df["bestBidSize"].fillna(0).clip(lower=0) if "bestBidSize" in features else None
+        bo = price_df["bestOfferSize"].fillna(0).clip(lower=0) if "bestOfferSize" in features else None
+        if bb is not None:
+            parts["bestBidSize"] = np.log(bb + 1)
+        if bo is not None:
+            parts["bestOfferSize"] = np.log(bo + 1)
+
+        # ch3: order-flow imbalance (dimensionless, in [-1, 1], no anchor).
+        if bb is not None and bo is not None:
+            parts["ofi"] = ((bb - bo) / (bb + bo + eps)).fillna(0)
+
+        def lam(q: pd.Series, col: str, anchor_col: str) -> pd.Series:
+            """Spread-safe log of a price-level quantity q for asset `col`."""
+            if "-" in col and anchor_col in mid_df.columns:
+                ratio = 1.0 + q / mid_df[anchor_col]
+                return np.log(ratio.clip(lower=eps))
+            return np.log(q.clip(lower=eps))
+
+        has_width = "spread_width" in features
+        has_micro = "micro_price" in features
+        l1_bid = l1_ask = None
+        if mid_df is not None and has_width:
+            half = price_df["spread_width"] / 2.0
+            l1_bid = mid_df - half
+            l1_ask = mid_df + half
+
+        # ch4: relative bid-ask spread. Denominator is the own mid for outright
+        # legs and the (always positive) 3M anchor for signed spreads.
+        if mid_df is not None and has_width:
+            width_df = price_df["spread_width"]
+            rs = pd.DataFrame(index=mid_df.index, columns=mid_df.columns, dtype=np.float64)
+            for col in mid_df.columns:
+                anchor_col = anchor_map.get(col, col)
+                if "-" in col and anchor_col in mid_df.columns:
+                    denom = mid_df[anchor_col]
+                else:
+                    denom = mid_df[col]
+                rs[col] = width_df[col] / denom.replace(0.0, np.nan)
+            parts["rel_spread"] = rs.fillna(0)
+
+        # ch5: micro-price deviation  Λ(micro) - Λ(mid).
+        if mid_df is not None and has_micro:
+            micro_df = price_df["micro_price"]
+            md = pd.DataFrame(index=mid_df.index, columns=mid_df.columns, dtype=np.float64)
+            for col in mid_df.columns:
+                anchor_col = anchor_map.get(col, col)
+                md[col] = lam(micro_df[col], col, anchor_col) - lam(mid_df[col], col, anchor_col)
+            parts["micro_dev"] = md.fillna(0)
+
+        # Per-level log-depth (replaces the old 1e11-scaled absolute diff) plus
+        # the passthrough canonical log-sizes.
+        for k in range(2, self.n_levels + 1):
+            bidprc, offprc = f"bidPrc_{k}", f"offerPrc_{k}"
+            bsz, osz = f"bid_size_{k}", f"offer_size_{k}"
+            if bidprc in features and l1_bid is not None:
+                bidp_df = price_df[bidprc]
+                offp_df = price_df[offprc]
+                lbd = pd.DataFrame(index=mid_df.index, columns=mid_df.columns, dtype=np.float64)
+                lod = pd.DataFrame(index=mid_df.index, columns=mid_df.columns, dtype=np.float64)
+                for col in mid_df.columns:
+                    anchor_col = anchor_map.get(col, col)
+                    lbd[col] = lam(l1_bid[col], col, anchor_col) - lam(bidp_df[col], col, anchor_col)
+                    lod[col] = lam(offp_df[col], col, anchor_col) - lam(l1_ask[col], col, anchor_col)
+                parts[f"log_bid_depth_{k}"] = lbd.fillna(0)
+                parts[f"log_offer_depth_{k}"] = lod.fillna(0)
+            if bsz in features:
+                parts[bsz] = price_df[bsz].fillna(0)
+            if osz in features:
+                parts[osz] = price_df[osz].fillna(0)
+
         return pd.concat(parts, axis=1)
 
     def process_data(self, filled_prices: pd.DataFrame, raw_tick_df: pd.DataFrame, mixed_assets: List[str], outright_assets: List[str], M: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, List[pd.Timestamp]]:
@@ -420,11 +582,14 @@ class DataProcessor:
         arr_mid = get_arr("mid_price")
         arr_bid = get_arr("bestBidSize")
         arr_off = get_arr("bestOfferSize")
+        arr_ofi = get_arr("ofi")
+        arr_spr = get_arr("rel_spread")
+        arr_micro = get_arr("micro_dev")
         level_arrs = []
         for k in range(2, self.n_levels + 1):
             level_arrs.append((
-                get_arr(f"bid_depth_{k}"),
-                get_arr(f"offer_depth_{k}"),
+                get_arr(f"log_bid_depth_{k}"),
+                get_arr(f"log_offer_depth_{k}"),
                 get_arr(f"bid_size_{k}"),
                 get_arr(f"offer_size_{k}"),
             ))
@@ -444,15 +609,18 @@ class DataProcessor:
                 break
 
             start_x = t - self.window_size
-            n_feat = 3 + 4 * len(level_arrs)
+            n_feat = 6 + 4 * len(level_arrs)
             x_window = np.zeros((self.window_size, len(mixed_assets), n_feat), dtype=np.float32)
             x_window[:, :, 0] = arr_mid[start_x:t] / (FEATURE_RETURN_SCALE * 100)
             x_window[:, :, 1] = arr_bid[start_x:t] / FEATURE_SIZE_SCALE
             x_window[:, :, 2] = arr_off[start_x:t] / FEATURE_SIZE_SCALE
+            x_window[:, :, 3] = arr_ofi[start_x:t]                       # already in [-1, 1]
+            x_window[:, :, 4] = arr_spr[start_x:t] / FEATURE_SPREAD_SCALE
+            x_window[:, :, 5] = arr_micro[start_x:t] / FEATURE_MICRO_SCALE
             for j, (arr_bd, arr_od, arr_bs, arr_os) in enumerate(level_arrs):
-                base = 3 + 4 * j
-                x_window[:, :, base + 0] = arr_bd[start_x:t] / (FEATURE_RETURN_SCALE * 1e11)
-                x_window[:, :, base + 1] = arr_od[start_x:t] / (FEATURE_RETURN_SCALE * 1e11)
+                base = 6 + 4 * j
+                x_window[:, :, base + 0] = arr_bd[start_x:t] / FEATURE_DEPTH_SCALE
+                x_window[:, :, base + 1] = arr_od[start_x:t] / FEATURE_DEPTH_SCALE
                 x_window[:, :, base + 2] = arr_bs[start_x:t] / FEATURE_SIZE_SCALE
                 x_window[:, :, base + 3] = arr_os[start_x:t] / FEATURE_SIZE_SCALE
 
@@ -482,7 +650,10 @@ class DataProcessor:
             # the *same* matrix. Otherwise D_ret @ Y @ D_ret (used downstream
             # to reconstruct the covariance) is a re-scaled, non-PSD-preserving
             # version of cov_out, which breaks GMV optimisation.
-            cov_out = HayashiYoshidaEstimator.make_psd(cov_out)
+            # clip_lw: clip + Ledoit-Wolf shrinkage. Bare clip pins κ at 1e8 and
+            # makes the GMV inverse load onto floored null directions (≈19x
+            # leverage); clip_lw drops κ to ~1e2 and leverage to ~1.1x.
+            cov_out = HayashiYoshidaEstimator.make_psd(cov_out, method="clip_lw")
             target_vol = np.sqrt(np.maximum(np.diag(cov_out), 1e-12))
             hy_corr = HayashiYoshidaEstimator.covariance_to_correlation(cov_out)
 

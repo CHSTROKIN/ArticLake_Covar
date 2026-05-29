@@ -27,6 +27,7 @@ from .hy_baselines import (
 from .variance_predictor import VariancePredictor
 from .graph_transformer_dual import GraphTransformerDual
 from .graph_transformer_joint import GraphTransformerJoint
+from .graph_transformer_joint_ablation_average import GraphTransformerJointAblationAverage
 __all__ = [
     "BaseModel",
     "PSDDecoder",
@@ -55,4 +56,5 @@ __all__ = [
     "VariancePredictor",
     "GraphTransformerDual",
     "GraphTransformerJoint",
+    "GraphTransformerJointAblationAverage",
 ]
