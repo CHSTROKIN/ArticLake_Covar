@@ -8,7 +8,7 @@ import os
 import matplotlib.dates as mdates
 from pathlib import Path
 import logging
-from scipy.optimize import minimize
+import cvxpy as cp
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -74,9 +74,14 @@ def get_min_variance_weights(
 ) -> np.ndarray:
     """Global minimum variance weights with selectable constraint mode.
 
+    Solved as a convex QP via CVXPY (Clarabel). The covariance is symmetrised
+    and ridge-regularised before being wrapped in cp.psd_wrap so the solver
+    treats it as exactly PSD even when numerical noise pushes it slightly
+    indefinite.
+
     Modes:
-        long_only   – bounds [0, 1], sum = 1 (default, long-only GMV)
-        short_only  – bounds [-1, 0], sum = -1 (fully short GMV)
+        long_only   – bounds [0, 1], sum = 1
+        short_only  – bounds [-1, 0], sum = -1
         long_short  – bounds [-max_leverage, max_leverage], sum = 1,
                       gross exposure ≤ max_leverage
         unlimited   – analytical solution w ∝ Σ⁻¹1, no bounds
@@ -102,45 +107,40 @@ def get_min_variance_weights(
             sub_weights = w_raw / denom if abs(denom) > 1e-12 else ones / m
         except np.linalg.LinAlgError:
             sub_weights = ones / m
+        weights[live_assets] = sub_weights
+        return weights
 
-    elif mode == "short_only":
-        x0 = -np.ones(m) / m
-        result = minimize(
-            fun=lambda w: w @ sub_cov @ w,
-            x0=x0,
-            method='SLSQP',
-            bounds=[(-1.0, 0.0)] * m,
-            constraints={'type': 'eq', 'fun': lambda w: w.sum() + 1},
-            options={'ftol': 1e-12, 'maxiter': 1000},
-        )
-        sub_weights = np.minimum(result.x, 0) if result.success else x0
+    sub_cov_sym = 0.5 * (sub_cov + sub_cov.T)
+    ridge = max(np.trace(sub_cov_sym) / m, 1e-12) * 1e-10
+    sub_cov_sym = sub_cov_sym + np.eye(m) * ridge
+    Sigma = cp.psd_wrap(sub_cov_sym)
 
+    w = cp.Variable(m)
+    objective = cp.Minimize(cp.quad_form(w, Sigma))
+
+    if mode == "short_only":
+        constraints = [w >= -1.0, w <= 0.0, cp.sum(w) == -1.0]
+        fallback = -np.ones(m) / m
+        post = lambda x: np.minimum(x, 0.0)
     elif mode == "long_short":
-        x0 = np.ones(m) / m
-        result = minimize(
-            fun=lambda w: w @ sub_cov @ w,
-            x0=x0,
-            method='SLSQP',
-            bounds=[(-max_leverage, max_leverage)] * m,
-            constraints=[
-                {'type': 'eq',  'fun': lambda w: w.sum() - 1},
-                {'type': 'ineq', 'fun': lambda w: max_leverage - np.sum(np.abs(w))},
-            ],
-            options={'ftol': 1e-12, 'maxiter': 1000},
-        )
-        sub_weights = result.x if result.success else x0
-
+        constraints = [
+            w >= -max_leverage,
+            w <= max_leverage,
+            cp.sum(w) == 1.0,
+            cp.norm1(w) <= max_leverage,
+        ]
+        fallback = np.ones(m) / m
+        post = lambda x: x
     else:  # long_only (default)
-        x0 = np.ones(m) / m
-        result = minimize(
-            fun=lambda w: w @ sub_cov @ w,
-            x0=x0,
-            method='SLSQP',
-            bounds=[(0.0, 1.0)] * m,
-            constraints={'type': 'eq', 'fun': lambda w: w.sum() - 1},
-            options={'ftol': 1e-12, 'maxiter': 1000},
-        )
-        sub_weights = np.maximum(result.x, 0) if result.success else x0
+        constraints = [w >= 0.0, w <= 1.0, cp.sum(w) == 1.0]
+        fallback = np.ones(m) / m
+        post = lambda x: np.maximum(x, 0.0)
+
+    try:
+        cp.Problem(objective, constraints).solve(solver=cp.CLARABEL)
+        sub_weights = post(w.value) if w.value is not None else fallback
+    except (cp.error.SolverError, cp.error.DCPError):
+        sub_weights = fallback
 
     weights[live_assets] = sub_weights
     return weights
@@ -671,3 +671,322 @@ def diagnose_prediction_dynamics(predicted_corrs):
         print("The matrices are changing. If they look identical in heatmaps, ")
         print("it is likely a visual scaling issue (vmin/vmax too wide).")
     print("="*60 + "\n")
+
+
+def plot_variance_diagnostics(vp, vt, available_assets, out_dir, args):
+    """Diagnostic plots for VariancePredictor quality.
+
+    Produces three files in out_dir:
+        variance_timeseries.png   — per-asset true vs pred vol time series grid
+        variance_scatter.png      — log-log scatter true vs pred, colored by asset
+        variance_bias_analysis.png — relative error over time, per-asset RMSE bar,
+                                     log(pred/true) histogram
+    """
+    import matplotlib.pyplot as plt
+    import math
+
+    if not getattr(args, "plot_variance_diagnostics", True):
+        return
+    if vp is None or vt is None or len(vp) == 0:
+        logger.warning("plot_variance_diagnostics: no vol prediction data, skipping.")
+        return
+
+    n_assets = len(available_assets)
+    per_asset_rmse = np.sqrt(np.nanmean((vp - vt) ** 2, axis=0))
+
+    # ── File 1: variance_timeseries.png ──────────────────────────────────────
+    n_cols = math.ceil(math.sqrt(n_assets))
+    n_rows = math.ceil(n_assets / n_cols)
+    fig, axes = plt.subplots(
+        n_rows, n_cols,
+        figsize=(n_cols * 4, min(n_rows * 2.5, 60)),
+        squeeze=False,
+    )
+    for j in range(n_assets):
+        row, col = divmod(j, n_cols)
+        ax = axes[row][col]
+        ax.plot(vt[:, j], color="steelblue", linewidth=0.8, label="true")
+        ax.plot(vp[:, j], color="darkorange", linewidth=0.8, label="pred")
+        ax.set_title(f"{available_assets[j]}\nRMSE={per_asset_rmse[j]:.3e}", fontsize=7, pad=2)
+        ax.tick_params(labelsize=6)
+        ax.grid(True, alpha=0.3, linestyle="--")
+    for j in range(n_assets, n_rows * n_cols):
+        row, col = divmod(j, n_cols)
+        axes[row][col].set_visible(False)
+    handles, labels = axes[0][0].get_legend_handles_labels()
+    fig.legend(handles, labels, loc="upper right", fontsize=8, framealpha=0.9)
+    fig.suptitle("Variance Predictor: True vs Predicted Vol Over Time", fontsize=10, y=1.005)
+    plt.tight_layout()
+    plt.savefig(out_dir / "variance_timeseries.png", dpi=100, bbox_inches="tight")
+    plt.close(fig)
+
+    # ── File 2: variance_scatter.png ─────────────────────────────────────────
+    cmap = plt.get_cmap("tab20")
+    fig, ax = plt.subplots(figsize=(8, 7))
+    for j in range(n_assets):
+        xj, yj = vt[:, j], vp[:, j]
+        mask = np.isfinite(xj) & np.isfinite(yj) & (xj > 0) & (yj > 0)
+        if mask.sum() < 2:
+            continue
+        color = cmap(j % 20)
+        ss_res = np.sum((yj[mask] - xj[mask]) ** 2)
+        ss_tot = np.sum((xj[mask] - xj[mask].mean()) ** 2)
+        r2 = 1 - ss_res / ss_tot if ss_tot > 1e-20 else float("nan")
+        ax.scatter(xj[mask], yj[mask], s=4, alpha=0.4, color=color,
+                   label=f"{available_assets[j]} R²={r2:.2f}")
+    all_vals = np.concatenate([vt.ravel(), vp.ravel()])
+    finite_pos = all_vals[np.isfinite(all_vals) & (all_vals > 0)]
+    if len(finite_pos):
+        lo, hi = finite_pos.min(), finite_pos.max()
+        ax.plot([lo, hi], [lo, hi], "r-", linewidth=1.5, label="y=x (perfect)")
+    ax.set_xscale("log")
+    ax.set_yscale("log")
+    ax.set_xlabel("True Vol (realized)", fontsize=9)
+    ax.set_ylabel("Predicted Vol", fontsize=9)
+    ax.grid(True, alpha=0.3, which="both", linestyle="--")
+    mask_all = np.isfinite(vt) & np.isfinite(vp) & (vt > 0) & (vp > 0)
+    if mask_all.sum() >= 2:
+        ss_res = np.sum((vp[mask_all] - vt[mask_all]) ** 2)
+        ss_tot = np.sum((vt[mask_all] - vt[mask_all].mean()) ** 2)
+        overall_r2 = 1 - ss_res / ss_tot if ss_tot > 1e-20 else float("nan")
+        mean_log_ratio = np.mean(np.log(vp[mask_all] / vt[mask_all]))
+        ax.annotate(
+            f"Overall R²={overall_r2:.3f}\nMean log(pred/true)={mean_log_ratio:+.3f}",
+            xy=(0.04, 0.96), xycoords="axes fraction", fontsize=8, va="top",
+            bbox=dict(boxstyle="round,pad=0.3", fc="white", alpha=0.8),
+        )
+    ax.legend(loc="upper left", bbox_to_anchor=(1.02, 1), fontsize=6,
+              framealpha=0.9, markerscale=2, ncol=max(1, n_assets // 20))
+    ax.set_title("Variance Predictor: Scatter (True vs Predicted)", fontsize=10)
+    plt.tight_layout()
+    plt.savefig(out_dir / "variance_scatter.png", dpi=120, bbox_inches="tight")
+    plt.close(fig)
+
+    # ── File 3: variance_bias_analysis.png ───────────────────────────────────
+    fig, axes = plt.subplots(3, 1, figsize=(12, 13))
+    mask_t = (vt > 0) & np.isfinite(vt) & np.isfinite(vp)
+    rel_err = np.where(mask_t, (vp - vt) / vt, np.nan)
+    mean_rel = np.nanmean(rel_err, axis=1)
+    std_rel = np.nanstd(rel_err, axis=1)
+    steps = np.arange(len(mean_rel))
+    axes[0].plot(steps, mean_rel, color="steelblue", linewidth=1.0, label="Mean rel error")
+    axes[0].fill_between(steps, mean_rel - std_rel, mean_rel + std_rel,
+                         alpha=0.25, color="steelblue", label="±1 std")
+    axes[0].axhline(0, color="red", linewidth=0.8, linestyle="--")
+    axes[0].set_title("Relative Error Over Time: (pred - true) / true", fontsize=10)
+    axes[0].set_xlabel("Test Step")
+    axes[0].set_ylabel("Relative Error")
+    axes[0].legend(fontsize=8)
+    axes[0].grid(True, alpha=0.3, linestyle="--")
+
+    sort_idx = np.argsort(per_asset_rmse)[::-1]
+    sorted_names = [available_assets[i] for i in sort_idx]
+    sorted_rmse = per_asset_rmse[sort_idx]
+    bar_width = max(0.3, min(0.8, 20 / max(len(available_assets), 1)))
+    axes[1].bar(np.arange(len(sorted_rmse)), sorted_rmse, width=bar_width,
+                color="steelblue", alpha=0.8)
+    axes[1].set_xticks(np.arange(len(sorted_names)))
+    axes[1].set_xticklabels(sorted_names, rotation=45, ha="right",
+                             fontsize=max(5, 9 - len(sorted_names) // 8))
+    axes[1].set_title("Per-Asset Vol RMSE (sorted descending)", fontsize=10)
+    axes[1].set_ylabel("RMSE")
+    axes[1].grid(True, alpha=0.3, axis="y", linestyle="--")
+
+    mask_pos = (vt > 0) & (vp > 0) & np.isfinite(vt) & np.isfinite(vp)
+    log_ratio = np.log(vp[mask_pos] / vt[mask_pos]).ravel()
+    if len(log_ratio) > 0:
+        axes[2].hist(log_ratio, bins=60, color="mediumseagreen", alpha=0.8, edgecolor="none")
+        axes[2].axvline(0, color="red", linewidth=1.2, linestyle="--", label="Unbiased (0)")
+        axes[2].axvline(log_ratio.mean(), color="navy", linewidth=1.2,
+                        label=f"Mean={log_ratio.mean():+.3f}")
+        axes[2].set_title(
+            "Distribution of log(pred/true)  [0=unbiased, +ve=over-prediction]", fontsize=10
+        )
+        axes[2].set_xlabel("log(pred vol / true vol)")
+        axes[2].set_ylabel("Count")
+        axes[2].legend(fontsize=8)
+        axes[2].grid(True, alpha=0.3, linestyle="--")
+    else:
+        axes[2].text(0.5, 0.5, "No valid (pred, true) pairs for log-ratio",
+                     ha="center", va="center", transform=axes[2].transAxes)
+
+    fig.suptitle("Variance Predictor Bias Analysis", fontsize=11, fontweight="bold")
+    plt.tight_layout()
+    plt.savefig(out_dir / "variance_bias_analysis.png", dpi=100, bbox_inches="tight")
+    plt.close(fig)
+
+    logger.info(
+        f"Saved variance diagnostics → {out_dir}/variance_timeseries.png, "
+        "variance_scatter.png, variance_bias_analysis.png"
+    )
+
+
+def plot_variance_diagnostics_all_modes(all_preds: dict, vt: np.ndarray, available_assets: list, out_dir, args):
+    """Combined diagnostic plots comparing multiple vol prediction modes on the same axes.
+
+    Args:
+        all_preds : {mode_name: np.ndarray (N, n_assets)} — predictions per mode
+        vt        : np.ndarray (N, n_assets) — shared ground-truth vol
+        available_assets: list of asset name strings
+        out_dir   : Path or str — output directory
+        args      : argparse namespace (reads plot_variance_diagnostics flag)
+
+    Produces three files in out_dir:
+        variance_timeseries_all.png   — per-asset grid, true + all mode preds overlaid
+        variance_scatter_all.png      — log-log scatter, one cloud per mode
+        variance_bias_all.png         — relative-error time series, grouped RMSE bars,
+                                        overlaid log(pred/true) histograms
+    """
+    import matplotlib.pyplot as plt
+    import math
+
+    if not getattr(args, "plot_variance_diagnostics", True):
+        return
+    if not all_preds or vt is None or len(vt) == 0:
+        logger.warning("plot_variance_diagnostics_all_modes: no data, skipping.")
+        return
+
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    modes = list(all_preds.keys())
+    n_assets = len(available_assets)
+
+    # Fixed color palette per mode — consistent across all three plots
+    _palette = {
+        "oracle":                   ("green",     "o"),
+        "historical":               ("gray",      "s"),
+        "variance_predictor":       ("darkorange", "^"),
+        "joint_variance_predictor": ("mediumpurple", "D"),
+    }
+    def _style(mode):
+        return _palette.get(mode, ("steelblue", "x"))
+
+    # ── Plot 1: timeseries grid ───────────────────────────────────────────────
+    n_cols = math.ceil(math.sqrt(n_assets))
+    n_rows = math.ceil(n_assets / n_cols)
+    fig, axes = plt.subplots(
+        n_rows, n_cols,
+        figsize=(n_cols * 4, min(n_rows * 2.8, 70)),
+        squeeze=False,
+    )
+    for j in range(n_assets):
+        row, col = divmod(j, n_cols)
+        ax = axes[row][col]
+        ax.plot(vt[:, j], color="steelblue", linewidth=1.0, label="true", zorder=3)
+        rmse_parts = []
+        for mode in modes:
+            vp = all_preds[mode]
+            color, _ = _style(mode)
+            rmse_j = np.sqrt(np.nanmean((vp[:, j] - vt[:, j]) ** 2))
+            ax.plot(vp[:, j], color=color, linewidth=0.7, alpha=0.85, label=mode)
+            rmse_parts.append(f"{mode}={rmse_j:.2e}")
+        ax.set_title(f"{available_assets[j]}", fontsize=7, pad=2)
+        ax.set_xlabel("\n".join(rmse_parts), fontsize=5.5)
+        ax.tick_params(labelsize=6)
+        ax.grid(True, alpha=0.3, linestyle="--")
+    for j in range(n_assets, n_rows * n_cols):
+        row, col = divmod(j, n_cols)
+        axes[row][col].set_visible(False)
+    handles, labels = axes[0][0].get_legend_handles_labels()
+    fig.legend(handles, labels, loc="upper right", fontsize=8, framealpha=0.9)
+    fig.suptitle("True vs Predicted Vol — all modes", fontsize=11, y=1.002)
+    plt.tight_layout()
+    plt.savefig(out_dir / "variance_timeseries_all.png", dpi=100, bbox_inches="tight")
+    plt.close(fig)
+
+    # ── Plot 2: scatter (log-log), one cloud per mode ─────────────────────────
+    fig, ax = plt.subplots(figsize=(8, 7))
+    all_vals = [vt]
+    for mode in modes:
+        vp = all_preds[mode]
+        color, marker = _style(mode)
+        mask = np.isfinite(vt) & np.isfinite(vp) & (vt > 0) & (vp > 0)
+        if mask.sum() < 2:
+            continue
+        ss_res = np.sum((vp[mask] - vt[mask]) ** 2)
+        ss_tot = np.sum((vt[mask] - vt[mask].mean()) ** 2)
+        r2 = 1 - ss_res / ss_tot if ss_tot > 1e-20 else float("nan")
+        ax.scatter(vt[mask], vp[mask], s=3, alpha=0.35, color=color, marker=marker,
+                   label=f"{mode}  R²={r2:.3f}")
+        all_vals.append(vp)
+    finite_pos = np.concatenate([v.ravel() for v in all_vals])
+    finite_pos = finite_pos[np.isfinite(finite_pos) & (finite_pos > 0)]
+    if len(finite_pos):
+        lo, hi = finite_pos.min(), finite_pos.max()
+        ax.plot([lo, hi], [lo, hi], "r-", linewidth=1.5, label="y=x (perfect)", zorder=5)
+    ax.set_xscale("log")
+    ax.set_yscale("log")
+    ax.set_xlabel("True Vol (realized)", fontsize=9)
+    ax.set_ylabel("Predicted Vol", fontsize=9)
+    ax.set_title("Scatter: True vs Predicted Vol — all modes", fontsize=10)
+    ax.legend(loc="upper left", fontsize=8, framealpha=0.9, markerscale=2)
+    ax.grid(True, alpha=0.3, which="both", linestyle="--")
+    plt.tight_layout()
+    plt.savefig(out_dir / "variance_scatter_all.png", dpi=120, bbox_inches="tight")
+    plt.close(fig)
+
+    # ── Plot 3: bias analysis ─────────────────────────────────────────────────
+    fig, axes = plt.subplots(3, 1, figsize=(13, 14))
+
+    # Panel A: mean relative error over time per mode
+    for mode in modes:
+        vp = all_preds[mode]
+        color, _ = _style(mode)
+        mask_t = (vt > 0) & np.isfinite(vt) & np.isfinite(vp)
+        rel_err = np.where(mask_t, (vp - vt) / vt, np.nan)
+        mean_rel = np.nanmean(rel_err, axis=1)
+        axes[0].plot(mean_rel, color=color, linewidth=1.0, alpha=0.85, label=mode)
+    axes[0].axhline(0, color="red", linewidth=0.8, linestyle="--")
+    axes[0].set_title("Mean Relative Error Over Time: (pred − true) / true", fontsize=10)
+    axes[0].set_xlabel("Test Step")
+    axes[0].set_ylabel("Relative Error")
+    axes[0].legend(fontsize=8)
+    axes[0].grid(True, alpha=0.3, linestyle="--")
+
+    # Panel B: grouped per-asset RMSE bar chart
+    x = np.arange(n_assets)
+    bar_w = 0.8 / max(len(modes), 1)
+    for k, mode in enumerate(modes):
+        vp = all_preds[mode]
+        rmse_per_asset = np.sqrt(np.nanmean((vp - vt) ** 2, axis=0))
+        color, _ = _style(mode)
+        offset = (k - len(modes) / 2 + 0.5) * bar_w
+        axes[1].bar(x + offset, rmse_per_asset, width=bar_w, color=color,
+                    alpha=0.8, label=mode)
+    axes[1].set_xticks(x)
+    axes[1].set_xticklabels(
+        available_assets, rotation=45, ha="right",
+        fontsize=max(5, 9 - n_assets // 8),
+    )
+    axes[1].set_title("Per-Asset Vol RMSE by Mode", fontsize=10)
+    axes[1].set_ylabel("RMSE")
+    axes[1].legend(fontsize=8)
+    axes[1].grid(True, alpha=0.3, axis="y", linestyle="--")
+
+    # Panel C: overlaid log(pred/true) histograms
+    for mode in modes:
+        vp = all_preds[mode]
+        color, _ = _style(mode)
+        mask_pos = (vt > 0) & (vp > 0) & np.isfinite(vt) & np.isfinite(vp)
+        log_ratio = np.log(vp[mask_pos] / vt[mask_pos]).ravel()
+        if len(log_ratio) == 0:
+            continue
+        axes[2].hist(log_ratio, bins=60, color=color, alpha=0.45, edgecolor="none",
+                     label=f"{mode}  mean={log_ratio.mean():+.3f}")
+    axes[2].axvline(0, color="red", linewidth=1.2, linestyle="--", label="Unbiased (0)")
+    axes[2].set_title("log(pred / true) Distribution  [0 = unbiased, +ve = over-prediction]", fontsize=10)
+    axes[2].set_xlabel("log(pred vol / true vol)")
+    axes[2].set_ylabel("Count")
+    axes[2].legend(fontsize=8)
+    axes[2].grid(True, alpha=0.3, linestyle="--")
+
+    fig.suptitle("Variance Predictor Bias Analysis — all modes", fontsize=11, fontweight="bold")
+    plt.tight_layout()
+    plt.savefig(out_dir / "variance_bias_all.png", dpi=100, bbox_inches="tight")
+    plt.close(fig)
+
+    logger.info(
+        f"Saved combined variance diagnostics → {out_dir}/variance_timeseries_all.png, "
+        "variance_scatter_all.png, variance_bias_all.png"
+    )
