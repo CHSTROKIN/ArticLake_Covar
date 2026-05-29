@@ -46,7 +46,7 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(mess
 logger = logging.getLogger(__name__)
 
 from artic_lake.data.cache_manager import CacheManager
-from artic_lake.data import ArrowDataFetcher, DataProcessor, create_time_split_dataloaders
+from artic_lake.data import ArrowDataFetcher, DataProcessor, create_time_split_dataloaders, OUTRIGHT_ASSETS, MIXED_ASSETS
 from artic_lake.data.constants import FEATURE_RETURN_SCALE, FEATURE_SIZE_SCALE
 from artic_lake.config.constants import (
     DEFAULT_ARROW_PATH,
@@ -699,7 +699,7 @@ def plot_mid_price(
     _processor = DataProcessor(bar_size=bar_size, fill_method=fill_method,
                                window_size=1, stride=1, target_horizon=1)
 
-    all_assets = _fetcher.peek_curated_assets()
+    all_assets = list(OUTRIGHT_ASSETS)
     selected = [a for a in (assets or all_assets) if a in all_assets]
     if not selected:
         logger.warning("Mid Price Diagnostics SKIPPED: no valid assets.")
@@ -811,7 +811,7 @@ def diagnose_price_data(
     _fetcher   = ArrowDataFetcher(data_path=arrow_path, max_tenors=max_tenors)
     _processor = DataProcessor(bar_size=bar_size, fill_method="ffill",
                                window_size=1, stride=1, target_horizon=1)
-    selected = assets or _fetcher.peek_curated_assets()
+    selected = assets or list(OUTRIGHT_ASSETS)
 
     frames = []
     for raw_chunk in _fetcher.iter_raw_data(start_date=start_date, end_date=end_date):
@@ -1366,9 +1366,9 @@ def main():
     )
 
     # ── Time period configuration
-    parser.add_argument("--start-date", type=str, default="2025-07-01",
+    parser.add_argument("--start-date", type=str, default="2025-04-01",
                         help=f"Test period start date. Defaults to {BACKTEST_TEST_START}.")
-    parser.add_argument("--end-date", type=str, default="2025-08-10",
+    parser.add_argument("--end-date", type=str, default="2025-05-10",
                         help=f"Test period end date. Defaults to {BACKTEST_TEST_END}.")
     parser.add_argument("--n-levels", type=int, default=DEFAULT_N_LEVEL,
                         help="Number of order book levels. n_features = 3 + 4*(n_levels-1).")
@@ -1426,8 +1426,8 @@ def main():
         n_levels=args.n_levels,
     )
     cache_manager = CacheManager(cache_enabled=False)
-    outright_assets = fetcher.peek_curated_assets()
-    mixed_assets = fetcher.peek_mixed_assets()
+    outright_assets = list(OUTRIGHT_ASSETS)
+    mixed_assets = list(MIXED_ASSETS)
     available_assets = outright_assets
     logger.info("Curated assets (%d): %s", len(available_assets), available_assets)
 

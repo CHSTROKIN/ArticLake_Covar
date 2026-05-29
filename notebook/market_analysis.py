@@ -34,6 +34,7 @@ from typing import Dict, List, Optional, Tuple
 
 from artic_lake.data.arrow_fetcher import ArrowDataFetcher
 from artic_lake.data.constants import SYMBOL_MAP
+from artic_lake.data.curated_assets import OUTRIGHT_ASSETS
 from artic_lake.config.constants import DEFAULT_ARROW_PATH
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -560,20 +561,7 @@ def main():
     fetcher = ArrowDataFetcher(data_path=args.arrow_path, max_tenors=args.n_tenors)
 
     # Resolve asset list
-    if args.assets:
-        assets = args.assets
-    else:
-        discovered = fetcher.peek_available_assets()
-        seen_metals: set = set()
-        assets = []
-        for a in discovered:
-            metal = a.rsplit("_", 1)[0]
-            if metal not in seen_metals:
-                assets.append(a)
-                seen_metals.add(metal)
-        if not assets:
-            logger.error("No assets discovered. Check --arrow_path.")
-            sys.exit(1)
+    assets = args.assets if args.assets else list(OUTRIGHT_ASSETS)
 
     logger.info("Analysing %d assets: %s", len(assets), assets)
 
