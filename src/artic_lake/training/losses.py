@@ -17,6 +17,24 @@ import logging
 
 logger = logging.getLogger(__name__)
 
+class LogHuberLoss(nn.Module):
+    """Huber loss on log-volatility — robust to outlier samples.
+
+    L = mean( huber( log v_pred - log v_true, delta ) )
+
+    More robust than LogMSE when the dataset contains semi-quiet samples
+    whose log-error is large but not informative (噪声主导的样本).
+    """
+
+    def __init__(self, delta: float = 1.0, eps: float = 1e-8):
+        super().__init__()
+        self.delta = delta
+        self.eps = eps
+
+    def forward(self, pred_vol: torch.Tensor, target_vol: torch.Tensor) -> torch.Tensor:
+        log_pred = torch.log(pred_vol.clamp(min=self.eps))
+        log_true = torch.log(target_vol.clamp(min=self.eps))
+        return F.huber_loss(log_pred, log_true, delta=self.delta)
 
 class PortfolioVarianceLoss(nn.Module):
     """Portfolio variance loss for end-to-end covariance estimation.
@@ -318,7 +336,7 @@ class GMVPortfolioLoss(nn.Module):
         sol = torch.linalg.solve(pred_reg, ones)                              # (batch, n, 1)
         denom = torch.bmm(ones.transpose(1, 2), sol).view(batch_size).clamp(min=self.eps)
         w = sol.squeeze(-1) / denom.unsqueeze(-1)  
-        w = torch.clamp(w, min=-10.0, max=10.0)# (batch, n)
+        w = torch.clamp(w, min=-5.0, max=5.0)# (batch, n)
 
         # Realized portfolio variance: w^T @ target_reg @ w
         port_var = torch.bmm(
@@ -358,6 +376,16 @@ class WeightedSumLoss(nn.Module):
             total = total + weight * raw
         self._last_components["loss/total"] = total.item()
         return total
+
+    def set_model(self, model: nn.Module) -> None:
+        for sub in self._loss_modules.values():
+            if hasattr(sub, "set_model"):
+                sub.set_model(model)
+
+    def set_vol_target(self, v: torch.Tensor) -> None:
+        for sub in self._loss_modules.values():
+            if hasattr(sub, "set_vol_target"):
+                sub.set_vol_target(v)
 
     def get_loss_components(self) -> dict:
         return dict(self._last_components)
@@ -671,8 +699,62 @@ class FullCovGMVLoss(nn.Module):
         if self.scale_by_n:
             port_var = n * port_var
 
-        loss = port_var.mean()
+        # Normalize by mean per-asset target variance so loss stays O(1) regardless
+        # of vol scale (intraday σ² ≈ 1e-6 would otherwise dwarf other O(1) losses).
+        # After normalization: loss ≈ n·w^T Σ_target w / avg_var, which is O(1) for
+        # equal weights and dimensionless (ratio of portfolio var to average asset var).
+        avg_var = torch.diagonal(Sigma_target_reg, dim1=-2, dim2=-1).mean().clamp(min=self.eps)
+        loss = port_var.mean() / avg_var
+
         self._last_components = {"loss/FullCovGMV": loss.item()}
+        return loss
+
+    def get_loss_components(self) -> dict:
+        return dict(self._last_components)
+
+
+class VolAuxLoss(nn.Module):
+    """Auxiliary per-asset volatility loss for joint models (e.g. GraphTransformerJoint).
+
+    Reads model.last_pred_var (b, n) cached during model.forward(), and compares
+    it against realized per-asset volatility set via set_vol_target(V).
+
+    Follows the same out-of-band setter pattern as FullCovGMVLoss so it composes
+    cleanly inside WeightedSumLoss without changing any training loop signatures.
+
+    If the model has not cached last_pred_var or vol target is not set, returns 0
+    gracefully (safe for non-joint models).
+
+    Args:
+        inner_loss: Any loss with forward(pred_vol, target_vol) -> scalar,
+                    e.g. QLikeLoss(), LogMSELoss(), VolRMSELoss(), VolMAELoss()
+    """
+
+    def __init__(self, inner_loss: nn.Module):
+        super().__init__()
+        self.inner_loss = inner_loss
+        self._model_ref = None
+        self._v_target = None
+        self._last_components: dict = {}
+
+    def set_model(self, model: nn.Module) -> None:
+        self._model_ref = model
+
+    def set_vol_target(self, v: torch.Tensor) -> None:
+        self._v_target = v
+
+    def forward(self, pred_corr: torch.Tensor, target_corr: torch.Tensor) -> torch.Tensor:
+        if (
+            self._model_ref is None
+            or not hasattr(self._model_ref, "last_pred_var")
+            or self._v_target is None
+        ):
+            return torch.tensor(0.0, device=pred_corr.device, dtype=pred_corr.dtype)
+
+        pred_vol = self._model_ref.last_pred_var                       # (b, n)
+        target_vol = self._v_target.to(dtype=pred_corr.dtype)         # (b, n)
+        loss = self.inner_loss(pred_vol, target_vol)
+        self._last_components = {"loss/vol_aux": loss.item()}
         return loss
 
     def get_loss_components(self) -> dict:
