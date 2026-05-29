@@ -13,7 +13,9 @@ import sys
 from pathlib import Path
 from datetime import datetime
 from tqdm import tqdm
+import torch.nn as nn
 
+import torch.nn.functional as F
 try:
     import wandb
     WANDB_AVAILABLE = True
@@ -25,11 +27,12 @@ from artic_lake.data import (
     ArrowDataFetcher,
     create_time_split_dataloaders,
     CacheManager,
+    OUTRIGHT_ASSETS,
+    MIXED_ASSETS,
 )
 from artic_lake.models.variance_predictor import VariancePredictor
-from artic_lake.training.losses import QLikeLoss, LogMSELoss, WeightedSumLoss, VolRMSELoss, VolMAELoss
+from artic_lake.training.losses import QLikeLoss, LogMSELoss, WeightedSumLoss, VolRMSELoss, VolMAELoss, LogHuberLoss
 from artic_lake.config.constants import (
-    DEFAULT_ASSETS,
     DEFAULT_ARROW_PATH,
     DEFAULT_BAR_SIZE_TRAIN,
     TRAIN_START,
@@ -62,6 +65,8 @@ def build_variance_loss_module(name: str) -> torch.nn.Module:
         return VolRMSELoss()
     elif name == "VolMAE":
         return VolMAELoss()
+    elif name == "LogHuber":
+        return LogHuberLoss() 
     else:
         raise ValueError(f"Unknown variance loss '{name}'. Valid: QLike, LogMSE, VolRMSE, VolMAE")
 
@@ -72,74 +77,123 @@ def set_seed(seed: int):
     torch.manual_seed(seed)
     if torch.cuda.is_available():
         torch.cuda.manual_seed_all(seed)
-
-
 def train_epoch(model, loader, optimizer, criterion, device):
     model.train()
-    total_loss, total_samples = 0.0, 0
+    total_loss, total_mse, total_samples = 0.0, 0.0, 0
     pbar = tqdm(loader, desc="Training")
+
+    # Dead water: true vol < 1e-4 (0.01% per bar) — pure noise, mask out
+    # Quiet:      1e-4 <= true vol < 1e-3 — downweight rather than mask
+    DEAD_THRESHOLD = 1e-4
+    QUIET_THRESHOLD = 1e-3
+    QUIET_WEIGHT = 0.1
+
     for batch in pbar:
         X, _Y, V, _ps, _pe = batch
         X, V = X.to(device), V.to(device)
 
         optimizer.zero_grad()
-        pred_vol = model(X)          # (batch, n_assets)
-        loss = criterion(pred_vol, V)
+        pred_vol = model(X)
 
-        if torch.isnan(loss):
-            logger.error("NaN loss detected — skipping batch.")
+        # Build per-element weight: 0 for dead, 0.1 for quiet, 1.0 for active
+        dead_mask = (V <= DEAD_THRESHOLD).float()
+        quiet_mask = ((V > DEAD_THRESHOLD) & (V <= QUIET_THRESHOLD)).float()
+        active_mask = (V > QUIET_THRESHOLD).float()
+        weight = active_mask + QUIET_WEIGHT * quiet_mask  # dead -> 0
+
+        if weight.sum() == 0:
+            continue
+
+        # Neutral substitution where weight=0 so log/ratio losses stay finite
+        valid = (weight > 0).float()
+        safe_pred = pred_vol * valid + (1.0 - valid)
+        safe_V = V * valid + (1.0 - valid)
+
+        raw_loss = criterion(safe_pred, safe_V)
+        # Rescale: criterion took mean over all elements, but only `weight` should count
+        total_w = weight.sum()
+        loss = raw_loss * (weight.numel() / total_w.clamp(min=1.0))
+
+        if torch.isnan(loss) or torch.isinf(loss):
+            logger.error("NaN/Inf loss detected — skipping batch.")
             continue
 
         loss.backward()
-        torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
+        torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=0.5)
         optimizer.step()
 
         bs = X.size(0)
-        total_loss += loss.item() * bs
-        total_samples += bs
+        valid_mse_sum = (((pred_vol - V) * (weight > 0).float()) ** 2).sum().item()
+        n_valid = (weight > 0).float().sum().item()
+
+        total_loss += loss.item() * n_valid
+        total_mse += valid_mse_sum
+        total_samples += n_valid
         pbar.set_postfix(loss=f"{loss.item():.4f}")
 
-    return total_loss / max(total_samples, 1)
+    n = max(total_samples, 1)
+    return total_loss / n, (total_mse / n) ** 0.5
 
 
 @torch.no_grad()
 def eval_epoch(model, loader, criterion, device):
     model.eval()
-    total_loss, total_samples = 0.0, 0
+    total_loss, total_mse, total_samples = 0.0, 0.0, 0
+    DEAD_THRESHOLD = 1e-4
+    QUIET_THRESHOLD = 1e-3
+    QUIET_WEIGHT = 0.1
+
     for batch in loader:
         X, _Y, V, _ps, _pe = batch
         X, V = X.to(device), V.to(device)
         pred_vol = model(X)
-        loss = criterion(pred_vol, V)
-        bs = X.size(0)
-        total_loss += loss.item() * bs
-        total_samples += bs
-    return total_loss / max(total_samples, 1)
 
+        dead_mask = (V <= DEAD_THRESHOLD).float()
+        quiet_mask = ((V > DEAD_THRESHOLD) & (V <= QUIET_THRESHOLD)).float()
+        active_mask = (V > QUIET_THRESHOLD).float()
+        weight = active_mask + QUIET_WEIGHT * quiet_mask
 
+        if weight.sum() == 0:
+            continue
+
+        valid = (weight > 0).float()
+        safe_pred = pred_vol * valid + (1.0 - valid)
+        safe_V = V * valid + (1.0 - valid)
+
+        raw_loss = criterion(safe_pred, safe_V)
+        total_w = weight.sum()
+        loss = raw_loss * (weight.numel() / total_w.clamp(min=1.0))
+
+        valid_mse_sum = (((pred_vol - V) * (weight > 0).float()) ** 2).sum().item()
+        n_valid = (weight > 0).float().sum().item()
+
+        total_loss += loss.item() * n_valid
+        total_mse += valid_mse_sum
+        total_samples += n_valid
+
+    n = max(total_samples, 1)
+    return total_loss / n, (total_mse / n) ** 0.5
+    
 def main(args):
     set_seed(args.seed)
     device = "cuda" if torch.cuda.is_available() else "cpu"
     logger.info(f"Using device: {device}")
 
     # ---- Data ----------------------------------------------------------------
-    fetcher = ArrowDataFetcher(data_path=args.arrow_path, max_tenors=args.n_tenors)
+    fetcher = ArrowDataFetcher(data_path=args.arrow_path, max_tenors=args.n_tenors, n_levels=args.n_levels)
 
-    logger.info("Discovering available assets...")
-    discovered_assets = fetcher.peek_available_assets()
-    available_assets = [col for col in args.assets if col in discovered_assets]
-    if not available_assets:
-        for asset in args.assets:
-            available_assets.extend([c for c in discovered_assets if c.startswith(f"{asset}_")])
-    if not available_assets:
-        available_assets = discovered_assets
-    logger.info(f"Using assets: {available_assets}")
+    outright_assets = list(OUTRIGHT_ASSETS)
+    mixed_assets = list(MIXED_ASSETS)
+    available_assets = outright_assets  # legacy name used for model output / plots
+    logger.info(f"Outright targets ({len(outright_assets)}): {outright_assets}")
+    logger.info(f"Mixed HY inputs  ({len(mixed_assets)}): {mixed_assets}")
 
     processor = DataProcessor(
         bar_size=args.bar_size,
         window_size=args.window_size,
         stride=args.stride,
         target_horizon=args.target_size,
+        n_levels=args.n_levels,
     )
     cache_manager = CacheManager(
         cache_dir=args.cache_dir if args.cache_dir else None,
@@ -150,7 +204,8 @@ def main(args):
         fetcher=fetcher,
         processor=processor,
         cache_manager=cache_manager,
-        available_assets=available_assets,
+        mixed_assets=mixed_assets,
+        outright_assets=outright_assets,
         train_start=args.train_start,
         train_end=args.train_end,
         test_start=args.test_start,
@@ -217,9 +272,17 @@ def main(args):
     logger.info(f"Loss: {loss_name}")
 
     # ---- Optimizer -----------------------------------------------------------
-    optimizer = torch.optim.Adam(
+    optimizer = torch.optim.AdamW(   # 改 Adam -> AdamW
         model.parameters(), lr=args.lr, weight_decay=args.weight_decay
     )
+
+    # Cosine annealing with warm restart-free schedule
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
+        optimizer,
+        T_max=args.epochs,
+        eta_min=args.lr * 0.01,
+    )
+
 
     # ---- WandB ---------------------------------------------------------------
     use_wandb = args.wandb and WANDB_AVAILABLE
@@ -229,7 +292,7 @@ def main(args):
             project="artic_lake_variance",
             config={
                 "model": "VariancePredictor",
-                "loss": args.loss,
+                "loss": loss_name,
                 "n_metals": n_metals,
                 "n_tenors": n_tenors,
                 "n_assets": n_assets,
@@ -254,15 +317,23 @@ def main(args):
     patience_counter = 0
 
     for epoch in range(args.epochs):
-        train_loss = train_epoch(model, train_loader, optimizer, criterion, device)
-        test_loss = eval_epoch(model, test_loader, criterion, device)
-
+        train_loss, train_vol_rmse = train_epoch(model, train_loader, optimizer, criterion, device)
+        test_loss, test_vol_rmse = eval_epoch(model, test_loader, criterion, device)
+        scheduler.step()
         logger.info(
-            f"Epoch {epoch + 1}/{args.epochs} — train: {train_loss:.6f}, test: {test_loss:.6f}"
+            f"Epoch {epoch + 1}/{args.epochs} — "
+            f"train: {train_loss:.6f} (vol_rmse={train_vol_rmse:.6f}), "
+            f"test: {test_loss:.6f} (vol_rmse={test_vol_rmse:.6f})"
         )
 
         if use_wandb:
-            wandb.log({"epoch": epoch + 1, "train_loss": train_loss, "test_loss": test_loss})
+            wandb.log({
+                "epoch": epoch + 1,
+                "train_loss": train_loss,
+                "train_vol_rmse": train_vol_rmse,
+                "test_loss": test_loss,
+                "test_vol_rmse": test_vol_rmse,
+            })
 
         if test_loss < best_loss:
             best_loss = test_loss
@@ -315,9 +386,9 @@ def main(args):
         else:
             patience_counter += 1
 
-        # if args.patience > 0 and patience_counter >= args.patience:
-        #     logger.info(f"Early stopping at epoch {epoch + 1}")
-        #     break
+        if args.patience > 0 and patience_counter >= args.patience:
+            logger.info(f"Early stopping at epoch {epoch + 1}")
+            break
 
     logger.info(f"Training complete. Best test loss: {best_loss:.6f}")
     if use_wandb:
@@ -330,7 +401,6 @@ if __name__ == "__main__":
     # Data args (mirror train.py)
     parser.add_argument("--arrow_path", type=str, default=DEFAULT_ARROW_PATH)
     parser.add_argument("--bar_size", type=str, default=DEFAULT_BAR_SIZE_TRAIN)
-    parser.add_argument("--assets", type=str, nargs="+", default=DEFAULT_ASSETS)
     parser.add_argument("--train_start", type=str, default=TRAIN_START)
     parser.add_argument("--train_end", type=str, default=TRAIN_END)
     parser.add_argument("--test_start", type=str, default=TRAIN_TEST_START)
@@ -341,19 +411,22 @@ if __name__ == "__main__":
     # Model args
     parser.add_argument("--n_metals", type=int, default=DEFAULT_N_METALS)
     parser.add_argument("--n_tenors", type=int, default=DEFAULT_N_TENORS)
+    parser.add_argument("--n_levels", type=int, default=10,
+                        help="Number of order book levels (1=L1 only, 10=full book). "
+                             "n_features = 3 + 4*(n_levels-1).")
     parser.add_argument("--window_size", type=int, default=DEFAULT_WINDOW_SIZE)
     parser.add_argument("--target_size", type=int, default=DEFAULT_TARGET_HORIZON)
     parser.add_argument("--stride", type=int, default=DEFAULT_STRIDE)
-    parser.add_argument("--d_model", type=int, default=64)
+    parser.add_argument("--d_model", type=int, default=8)
 
     # Loss
-    parser.add_argument("--loss", type=str, default="LogMSE",
-                        choices=["QLike", "LogMSE", "VolRMSE", "VolMAE"])
-    parser.add_argument("--losses", type=str, nargs="+", default=["QLike", "LogMSE"],
+    parser.add_argument("--loss", type=str, default=None,
+                        choices=["QLike", "LogMSE", "VolRMSE", "VolMAE", "LogHuber"])
+    parser.add_argument("--losses", type=str, nargs="+", default=["QLike", "LogHuber"],
                         metavar="LOSS_NAME",
                         help="Multi-loss mode: space-separated names (QLike LogMSE VolRMSE VolMAE). "
                              "Takes precedence over --loss.")
-    parser.add_argument("--loss_weights", type=float, nargs="+", default=[100.0, 1.0],
+    parser.add_argument("--loss_weights", type=float, nargs="+", default=[1.0, 0.3],
                         metavar="W",
                         help="Weights for each loss in --losses (same order). Defaults to 1.0 each.")
 
@@ -361,8 +434,8 @@ if __name__ == "__main__":
     parser.add_argument("--epochs", type=int, default=DEFAULT_EPOCHS)
     parser.add_argument("--lr", type=float, default=DEFAULT_LR)
     parser.add_argument("--batch_size", type=int, default=DEFAULT_BATCH_SIZE_TRAIN)
-    parser.add_argument("--weight_decay", type=float, default=0.0)
-    parser.add_argument("--patience", type=int, default=20,
+    parser.add_argument("--weight_decay", type=float, default=1e-3)
+    parser.add_argument("--patience", type=int, default=30,
                         help="Early stopping patience (0 = disabled)")
     parser.add_argument("--seed", type=int, default=DEFAULT_SEED)
 

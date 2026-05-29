@@ -14,11 +14,10 @@ sys.path.insert(0, str(Path(__file__).parent))
 sys.path.insert(0, str(Path(__file__).parent.parent / "src"))
 
 from artic_lake.models import GraphTransformer
-from artic_lake.data import ArrowDataFetcher, DataProcessor, create_time_split_dataloaders
+from artic_lake.data import ArrowDataFetcher, DataProcessor, create_time_split_dataloaders, OUTRIGHT_ASSETS, MIXED_ASSETS
 from artic_lake.data.cache_manager import CacheManager
 from artic_lake.interpretability.sparse_autoencoder import SparseAutoencoder, ZCollector
 from artic_lake.config.constants import (
-    DEFAULT_ASSETS,
     DEFAULT_ARROW_PATH,
     DEFAULT_ARROW_PATH_2,
     DEFAULT_BAR_SIZE_BACKTEST,
@@ -167,18 +166,18 @@ def main(args):
     )
     cache_manager = CacheManager(cache_enabled=True)
 
-    discovered_assets = fetcher.peek_available_assets(force_refresh=False)
-    available_assets = [c for c in args.assets if c in discovered_assets]
-    if not available_assets:
-        available_assets = list(discovered_assets)
-    n_assets = len(available_assets)
-    logger.info(f"Using {n_assets} assets")
+    outright_assets = list(OUTRIGHT_ASSETS)
+    mixed_assets = list(MIXED_ASSETS)
+    available_assets = outright_assets  # model-facing asset list
+    n_assets = len(outright_assets)
+    logger.info(f"Using {n_assets} outright assets, {len(mixed_assets)} mixed HY inputs")
 
     train_loader, _, _ = create_time_split_dataloaders(
         fetcher=fetcher,
         processor=processor,
         cache_manager=cache_manager,
-        available_assets=available_assets,
+        mixed_assets=mixed_assets,
+        outright_assets=outright_assets,
         train_start=args.train_start,
         train_end=args.train_end,
         test_start=args.test_start,
@@ -227,7 +226,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Train SAE on GraphTransformer Z activations")
 
     # Data args (mirror backtest_portfolio.py)
-    parser.add_argument("--assets", type=str, nargs="+", default=DEFAULT_ASSETS)
     parser.add_argument("--arrow_path", type=str, default=DEFAULT_ARROW_PATH)
     parser.add_argument("--bar_size", type=str, default=DEFAULT_BAR_SIZE_BACKTEST)
     parser.add_argument("--train_start", type=str, default=BACKTEST_TRAIN_START)

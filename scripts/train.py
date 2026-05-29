@@ -14,6 +14,8 @@ from artic_lake.data import (
     ArrowDataFetcher,
     create_time_split_dataloaders,
     CacheManager,
+    OUTRIGHT_ASSETS,
+    MIXED_ASSETS,
 )
 
 from artic_lake.models import (
@@ -31,7 +33,7 @@ from artic_lake.models import (
     GraphTransformerJointAblationAverage,
 )
 from artic_lake.training import Trainer, compare_with_baseline
-from artic_lake.training.losses import OffDiagonalLoss, FisherZHuberLoss, SteinLoss
+from artic_lake.training.losses import OffDiagonalLoss, FisherZHuberLoss, SteinLoss, LogHuberLoss
 from artic_lake.visualization import CorrelationPlotter
 from artic_lake.config.settings import (
     DataFetcherConfig,
@@ -42,7 +44,6 @@ from artic_lake.config.settings import (
     GraphTransformerConfig,
 )
 from artic_lake.config.constants import (
-    DEFAULT_ASSETS,
     DEFAULT_ARROW_PATH,
     DEFAULT_BAR_SIZE_TRAIN,
     DEFAULT_OUTPUT_DIR,
@@ -66,7 +67,11 @@ from artic_lake.config.constants import (
     DEFAULT_N_LEVEL,
 )
 
-from artic_lake.training.losses import WeightedOffDiagonalLoss, GMVPortfolioLoss, WeightedSumLoss, PrecisionL1Loss, EigenvalueBarrierLoss, DualMatrixLoss, FullCovGMVLoss
+from artic_lake.training.losses import (
+    WeightedOffDiagonalLoss, GMVPortfolioLoss, WeightedSumLoss, PrecisionL1Loss,
+    EigenvalueBarrierLoss, DualMatrixLoss, FullCovGMVLoss, VolAuxLoss,
+    QLikeLoss, LogMSELoss, VolRMSELoss, VolMAELoss, LogHuberLoss
+)
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -93,9 +98,20 @@ def build_loss_module(name: str, args) -> torch.nn.Module:
         return DualMatrixLoss(lambda_sparse=args.dual_lambda_sparse, beta_consist=args.dual_beta_consist)
     elif name == "FullCovGMV":
         return FullCovGMVLoss(eps=args.gmv_eps, scale_by_n=not args.no_scale_by_n)
+    elif name == "VolQLike":
+        return VolAuxLoss(inner_loss=QLikeLoss(eps=args.loss_eps))
+    elif name == "VolLogMSE":
+        return VolAuxLoss(inner_loss=LogMSELoss(eps=args.loss_eps))
+    elif name == "VolRMSE":
+        return VolAuxLoss(inner_loss=VolRMSELoss())
+    elif name == "VolMAE":
+        return VolAuxLoss(inner_loss=VolMAELoss())
+    elif name == "LogHuberLoss":
+        return VolAuxLoss(inner_loss=LogHuberLoss())
     else:
         raise ValueError(
-            f"Unknown loss '{name}'. Valid: OffDiagonal, FisherZHuber, Stein, WeightedOffDiagonal, GMVPortfolio, EigenvalueBarrier, DualMatrix, FullCovGMV"
+            f"Unknown loss '{name}'. Valid: OffDiagonal, FisherZHuber, Stein, WeightedOffDiagonal, "
+            f"GMVPortfolio, EigenvalueBarrier, DualMatrix, FullCovGMV, VolQLike, VolLogMSE, VolRMSE, VolMAE"
         )
 
 
@@ -123,19 +139,11 @@ def main(args):
         data_path=args.arrow_path, max_tenors=args.n_tenors, n_levels=args.n_levels
     )
 
-    # Safe schema discovery — reads a small sample via Arrow-native slice, no generator
-    logger.info("Discovering available assets from Arrow schema...")
-    discovered_assets = fetcher.peek_available_assets()
-    logger.info("Finish discovering!")
-    available_assets = [col for col in args.assets if col in discovered_assets]
-    if not available_assets:
-        for asset in args.assets:
-            matched_cols = [c for c in discovered_assets if c.startswith(f"{asset}_")]
-            available_assets.extend(matched_cols)
-    if not available_assets:
-        available_assets = discovered_assets
-
-    logger.info(f"Using streaming assets: {available_assets}")
+    outright_assets = list(OUTRIGHT_ASSETS)
+    mixed_assets = list(MIXED_ASSETS)
+    available_assets = outright_assets  # legacy name used for model output / plots
+    logger.info(f"Outright targets ({len(outright_assets)}): {outright_assets}")
+    logger.info(f"Mixed HY inputs  ({len(mixed_assets)}): {mixed_assets}")
 
     processor = DataProcessor(
         bar_size=args.bar_size,
@@ -147,7 +155,7 @@ def main(args):
 
     cache_dir = args.cache_dir if args.cache_dir else None  # None → auto-detect
     cache_enabled = not args.no_cache
-    
+
     cache_manager = CacheManager(cache_dir=cache_dir, cache_enabled=cache_enabled)
 
     dates_provided = all([args.train_start, args.train_end, args.test_start, args.test_end])
@@ -163,7 +171,8 @@ def main(args):
             fetcher=fetcher,
             processor=processor,
             cache_manager=cache_manager,  # Pass the new CacheManager
-            available_assets=available_assets,
+            mixed_assets=mixed_assets,
+            outright_assets=outright_assets,
             train_start=args.train_start,
             train_end=args.train_end,
             test_start=args.test_start,
@@ -415,16 +424,11 @@ def main(args):
         criterion = build_loss_module(args.loss, args)
         loss_name = args.loss
 
-    # Bind model reference into DualMatrixLoss / FullCovGMVLoss
+    # Bind model reference into any loss that needs it (DualMatrixLoss, FullCovGMVLoss, VolAuxLoss, …)
+    # WeightedSumLoss.set_model cascades to all sub-losses automatically.
     def _bind_model_losses(loss_module, model):
-        for cls in (DualMatrixLoss, FullCovGMVLoss):
-            if isinstance(loss_module, cls):
-                loss_module.set_model(model)
-        if isinstance(loss_module, WeightedSumLoss):
-            for sub in loss_module._loss_modules.values():
-                for cls in (DualMatrixLoss, FullCovGMVLoss):
-                    if isinstance(sub, cls):
-                        sub.set_model(model)
+        if hasattr(loss_module, "set_model"):
+            loss_module.set_model(model)
 
     _bind_model_losses(criterion, model)
 
@@ -534,12 +538,6 @@ if __name__ == "__main__":
     parser.add_argument("--interval", type=str, default=DataFetcherConfig().interval)
     parser.add_argument("--period", type=str, default=DataFetcherConfig().period)
     parser.add_argument("--output_dir", type=str, default=DEFAULT_OUTPUT_DIR)
-    parser.add_argument(
-        "--assets",
-        type=str,
-        nargs="+",
-        default=DEFAULT_ASSETS,
-    )
     parser.add_argument("--dataset", type=str, default="arrow", choices=["arrow"])
     parser.add_argument("--arrow_path", type=str, default=DEFAULT_ARROW_PATH)
     parser.add_argument("--bar_size", type=str, default=DEFAULT_BAR_SIZE_TRAIN)
@@ -548,7 +546,8 @@ if __name__ == "__main__":
         type=int,
         default=DEFAULT_N_LEVEL,
         help="Number of order book levels to include as features (1=L1 only, 10=full book). "
-             "n_features = 3 + 4*(n_levels-1). Use --n_levels 1 to match old 3-feature checkpoints.",
+             "n_features = 6 + 4*(n_levels-1) (ch0-2: return + L1 log-sizes; ch3-5: OFI, "
+             "relative spread, micro-price deviation; per level: log-depth x2 + log-size x2).",
     )
 
     # Time-based split args (arrow dataset only)
@@ -620,23 +619,25 @@ if __name__ == "__main__":
     parser.add_argument("--batch_size", type=int, default=DEFAULT_BATCH_SIZE_TRAIN)
     parser.add_argument("--epochs", type=int, default=DEFAULT_EPOCHS)
     parser.add_argument("--lr", type=float, default=DEFAULT_LR)
-    parser.add_argument("--weight_decay", type=float, default=0.0)
+    parser.add_argument("--weight_decay", type=float, default=1e-4)
     parser.add_argument("--patience", type=int, default=10)
     parser.add_argument("--seed", type=int, default=DEFAULT_SEED)
 
     # Loss args
-    parser.add_argument("--loss", type=str, default="Stein", choices=["OffDiagonal", "FisherZHuber", "Stein", "WeightedOffDiagonal", "GMVPortfolio", "DualMatrix", "FullCovGMV"])
+    parser.add_argument("--loss", type=str, default=None, choices=["OffDiagonal", "FisherZHuber", "Stein", "WeightedOffDiagonal", "GMVPortfolio", "DualMatrix", "FullCovGMV", "VolQLike", "VolLogMSE", "VolRMSE", "VolMAE", "LogHuberLoss"])
     parser.add_argument("--loss_eps", type=float, default=1e-3, help="Epsilon for Stein loss regularization")
     parser.add_argument("--loss_delta", type=float, default=1.0, help="Delta for Huber loss in FisherZHuber")
     parser.add_argument("--loss_threshold", type=float, default=0.5, help="Threshold for WeightedOffDiagonal loss")
     parser.add_argument("--active_weight", type=float, default=10.0, help="Weight for active elements in WeightedOffDiagonal loss")
     parser.add_argument("--base_weight", type=float, default=1.0, help="Weight for inactive elements in WeightedOffDiagonal loss")
-    parser.add_argument("--losses", type=str, nargs="+", default=["FullCovGMV","FisherZHuber", "EigenvalueBarrier"],
+    parser.add_argument("--losses", type=str, nargs="+", default=["GMVPortfolio", "FisherZHuber", "EigenvalueBarrier"],
                         metavar="LOSS_NAME",
-                        help="Space-separated list of loss names for multi-loss mode (e.g. --losses GMVPortfolio Stein OffDiagonal). "
-                             "Valid: OffDiagonal FisherZHuber Stein WeightedOffDiagonal GMVPortfolio EigenvalueBarrier FullCovGMV. "
-                             "Use with --loss_weights. Takes precedence over --loss/--portfolio_weight.")
-    parser.add_argument("--loss_weights", type=float, nargs="+", default=[1.0, 2.0, 1.0],
+                        help="Space-separated list of loss names for multi-loss mode. "
+                             "Valid: OffDiagonal FisherZHuber Stein WeightedOffDiagonal GMVPortfolio "
+                             "EigenvalueBarrier FullCovGMV VolQLike VolLogMSE VolRMSE VolMAE LogHuberLoss."
+                             "VolQLike/VolLogMSE/VolRMSE/VolMAE require GraphTransformerJoint (or JointAblationAverage). "
+                             "Use with --loss_weights. Takes precedence over --loss.")
+    parser.add_argument("--loss_weights", type=float, nargs="+", default=[1.0, 1.0, 10.0],
                         metavar="W",
                         help="Space-separated weights for each loss in --losses (same order). Defaults to 1.0 for each.")
 
