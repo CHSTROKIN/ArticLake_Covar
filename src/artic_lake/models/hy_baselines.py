@@ -1,3 +1,4 @@
+
 """Realized-Kernel (HY-style) covariance estimators for high-frequency baselines.
 
 Sample covariance (np.corrcoef / np.cov) is biased for bar-level HFT data:
