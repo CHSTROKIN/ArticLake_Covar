@@ -137,27 +137,6 @@ class ArrowDataFetcher:
         logger.info(f"There are {len(self._file_index)} arrow file, {len(matched_files)} match the range between {range_start}, {range_end}")
         return matched_files
         
-    def peek_curated_assets(self, reference_date=None) -> list:
-        """Return the curated outright asset list (model-facing target).
-
-        20 stable logical names — {Cash, 3M, MAR, DEC} per metal.  The MAR/DEC
-        slots carry no year suffix; per-chunk rollover resolution happens
-        inside iter_process via resolve_asset_map.  This is the asset universe
-        that downstream model outputs, plots, and backtests are indexed on.
-        """
-        from artic_lake.data.curated_assets import OUTRIGHT_ASSETS
-        return list(OUTRIGHT_ASSETS)
-
-    def peek_mixed_assets(self, reference_date=None) -> list:
-        """Return the HY-input asset list (3M outrights + MAR-3M/DEC-3M spreads).
-
-        20 logical names — {Cash, 3M, MAR-3M, DEC-3M} per metal.  These are the
-        contracts actually ingested for ticks and features; the outright
-        covariance is reconstructed from this universe by the data processor.
-        """
-        from artic_lake.data.curated_assets import MIXED_ASSETS
-        return list(MIXED_ASSETS)
-
     def iter_raw_data(self, start_date: str = None, end_date: str = None, use_file_index: bool = True) -> Iterator[pd.DataFrame]:
         """Yields raw dataframes, ensuring timestamps are not split across chunks."""
         if use_file_index and (start_date is not None or end_date is not None):

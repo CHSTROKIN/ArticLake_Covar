@@ -121,9 +121,10 @@ def create_time_split_dataloaders(
         def stream_factory():
             from artic_lake.data.curated_assets import resolve_asset_map
 
-            # v5_spread_recon: HY now runs on the {3M + MAR-3M/DEC-3M spread}
-            # mixed universe and Y is the reconstructed outright correlation.
-            # Old caches (v4_anchor and earlier) become unreachable.
+            # v6_psd_aligned_vol: target_vol is now computed AFTER make_psd so
+            # that V and Y are both derived from the same PSD-adjusted cov_out
+            # (D_ret @ Y @ D_ret == cov_out exactly). Old v5 caches stored V
+            # from the pre-PSD diagonal — they must be recomputed.
             stream_key = cache_manager.make_stream_key(
                 data=fetcher.data_path, start=start, end=end,
                 mixed=",".join(sorted(mixed_assets)),
@@ -132,7 +133,8 @@ def create_time_split_dataloaders(
                 win=processor.window_size, horiz=processor.target_horizon, stride=processor.stride,
                 n_levels=processor.n_levels, version="v5_spread_recon"
             )
-
+            
+            # v6_psd_aligned_vol
             # Fast-forward the source iterator to the last cached day so a
             # crashed/resumed run skips arrow files and HY recomputation it
             # has already persisted. iter_cached still de-dupes any overlap.

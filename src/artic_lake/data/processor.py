@@ -252,17 +252,6 @@ class DataProcessor:
         self.fill_method = fill_method
         self.target_horizon = target_horizon
         self.n_levels = n_levels
-        # Cache of (mixed_tuple, outright_tuple) -> reconstruction matrix M to
-        # avoid rebuilding the (small) sparse map on every window.
-        self._recon_cache: dict = {}
-
-    def _get_recon_matrix(self, mixed_assets: List[str], outright_assets: List[str]) -> np.ndarray:
-        key = (tuple(mixed_assets), tuple(outright_assets))
-        M = self._recon_cache.get(key)
-        if M is None:
-            M = build_reconstruction_matrix(mixed_assets, outright_assets)
-            self._recon_cache[key] = M
-        return M
 
     def _raw_to_bars_and_ticks(self, df: pd.DataFrame, available_assets: list, min_total_size: float = 1.0, asset_map: dict = None) -> Tuple[pd.DataFrame, pd.DataFrame]:
         """sample the data in the raw tick stream, produce a long table(price_df) and a raw tick table(tick_df)"""
@@ -274,13 +263,9 @@ class DataProcessor:
 
         is_spread = valid_data["contract"].str.contains("-", regex=False)
         
-        # 定义 Spread 的合理物理边界 (根据你的具体品种调整)
         SPREAD_LOWER = -1e30
         SPREAD_UPPER = 1e30
-        
-        # 改进的过滤逻辑：
-        # - 对于 Spread：不为空且在合理边界内
-        # - 对于单边：不为空且严格大于 0
+
         bid_ok = np.where(
             is_spread, 
             ~valid_data["bestBid"].isna() & (valid_data["bestBid"] >= SPREAD_LOWER) & (valid_data["bestBid"] <= SPREAD_UPPER), 
@@ -356,7 +341,6 @@ class DataProcessor:
     def clean_data(self, price_df: pd.DataFrame, asset_cols: List[str]) -> pd.DataFrame:
         """clean the nan value in the data and rigidly enforce fixed bar intervals"""
         
-        # 强制对齐到固定的时间网格，确保不会有任何时间跳跃
         if not price_df.empty:
             full_index = pd.date_range(
                 start=price_df.index.min(), 
@@ -412,7 +396,7 @@ class DataProcessor:
                 parts[feat] = price_df[feat].fillna(0)
         return pd.concat(parts, axis=1)
 
-    def process_data(self, filled_prices: pd.DataFrame, raw_tick_df: pd.DataFrame, mixed_assets: List[str], outright_assets: List[str]) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, List[pd.Timestamp]]:
+    def process_data(self, filled_prices: pd.DataFrame, raw_tick_df: pd.DataFrame, mixed_assets: List[str], outright_assets: List[str], M: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, List[pd.Timestamp]]:
         """Compute X features, reconstructed outright HY correlation Y, and outright prices.
 
         Inputs are indexed over `mixed_assets` (the HY-observable universe of
@@ -424,7 +408,6 @@ class DataProcessor:
         """
         anchor_map = build_anchor_map(mixed_assets)
         clean_returns = self.compute_price_diffs(filled_prices, anchor_map=anchor_map)
-        M = self._get_recon_matrix(mixed_assets, outright_assets)
 
         X_data, Y_data, V_data, P_start_data, P_end_data, timestamps = [], [], [], [], [], []
         total_sampled = len(filled_prices)
@@ -495,9 +478,12 @@ class DataProcessor:
             cov_out = M @ cov_mix @ M.T
             cov_out = cov_out / self.target_horizon
 
-            target_vol = np.sqrt(np.maximum(np.diag(cov_out), 1e-12))
-
+            # Compute target_vol AFTER make_psd so that V and Y are taken from
+            # the *same* matrix. Otherwise D_ret @ Y @ D_ret (used downstream
+            # to reconstruct the covariance) is a re-scaled, non-PSD-preserving
+            # version of cov_out, which breaks GMV optimisation.
             cov_out = HayashiYoshidaEstimator.make_psd(cov_out)
+            target_vol = np.sqrt(np.maximum(np.diag(cov_out), 1e-12))
             hy_corr = HayashiYoshidaEstimator.covariance_to_correlation(cov_out)
 
             X_data.append(x_window)
@@ -518,6 +504,7 @@ class DataProcessor:
         features; `outright_assets` is the model-target universe whose
         correlation matrix is reconstructed from the mixed-space HY output.
         """
+        M = build_reconstruction_matrix(mixed_assets, outright_assets)
         price_buffer = []
         tick_buffer = []
         accumulated_price_len = 0
@@ -542,7 +529,7 @@ class DataProcessor:
                 combined_tick = pd.concat(tick_buffer)
                 filled_prices = self.clean_data(combined_price, mixed_assets)
 
-                X_chunk, Y_chunk, V_chunk, P_start_chunk, P_end_chunk, T_chunk = self.process_data(filled_prices, combined_tick, mixed_assets, outright_assets)
+                X_chunk, Y_chunk, V_chunk, P_start_chunk, P_end_chunk, T_chunk = self.process_data(filled_prices, combined_tick, mixed_assets, outright_assets, M)
                 if len(T_chunk) > 0:
                     yield X_chunk, Y_chunk, V_chunk, P_start_chunk, P_end_chunk, T_chunk
                 
