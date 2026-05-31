@@ -50,6 +50,7 @@ from artic_lake.config.constants import (
     DEFAULT_TARGET_HORIZON,
     DEFAULT_N_LEVEL,
     DEFAULT_CACHE_DIR,
+    DEFAULT_CHECKPOINT_GRAPH_TRANSFORMER_JOINT,
 )
 
 logging.basicConfig(level=logging.INFO)
@@ -213,7 +214,7 @@ def main(args):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Export predicted/target covariance spectra")
-    parser.add_argument("--checkpoint_path", type=str, required=True,
+    parser.add_argument("--checkpoint_path", type=str, default=DEFAULT_CHECKPOINT_GRAPH_TRANSFORMER_JOINT,
                         help="Path to a trained GraphTransformerJoint checkpoint.")
     parser.add_argument("--arrow_path", type=str, default=DEFAULT_ARROW_PATH)
     parser.add_argument("--bar_size", type=str, default=DEFAULT_BAR_SIZE_TRAIN)
