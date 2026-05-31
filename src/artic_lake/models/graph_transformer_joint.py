@@ -196,6 +196,75 @@ class GraphTransformerJoint(BaseModel):
     def _encode(self, x: torch.Tensor) -> torch.Tensor:
         return self._encode_joint(x)[0]
 
+    def _encode_with_flags(
+        self,
+        x: torch.Tensor,
+        ablate_hmax: bool = False,
+        ablate_node_emb: bool = False,
+    ) -> torch.Tensor:
+        """Ablation-capable encode: zero out the 0.5*H_max or node_emb terms in Q.
+
+        Mirrors `_encode_joint` exactly except for the ablated query terms, and
+        returns only Z so it slots into the interpretability AblationRunner.
+
+        Input is normalized internally (same as `forward`) so the ablated
+        prediction differs from the baseline *only* by the removed query term.
+        """
+        if x.dim() == 3:
+            x = x.unsqueeze(-1)
+        x = self._normalize_features(x)
+
+        b, t_win, n, f = x.shape
+
+        if f > self.n_features:
+            x = x[..., :self.n_features]
+            f = self.n_features
+
+        x_r = x.permute(0, 2, 1, 3).reshape(b * n, t_win, f)
+        H_all, _ = self.time_encoder(x_r)
+        H = H_all.reshape(b, n, t_win, self.d_model)
+
+        h_last = H[:, :, -1, :]
+
+        actual_l_max = min(self.l_max, t_win)
+
+        metal_ids = (torch.arange(n, device=x.device) // self.n_tenors).long()
+        tenor_ids = (torch.arange(n, device=x.device) % self.n_tenors).long()
+        node_emb = self.metal_emb(metal_ids) + self.tenor_emb(tenor_ids)
+
+        K_seq = H[:, :, -actual_l_max:, :]
+        V_seq = self.v_proj(H[:, :, -actual_l_max:, :])
+
+        pe = self.lag_pe[:, :, -actual_l_max:, :]
+        K_seq = K_seq + pe
+
+        H_max, _ = torch.max(H, dim=2)
+        H_max_contrib = torch.zeros_like(H_max) if ablate_hmax else H_max
+        node_emb_contrib = torch.zeros_like(node_emb) if ablate_node_emb else node_emb
+
+        Q = h_last + 0.5 * H_max_contrib + node_emb_contrib
+        Q_proj = self.node_mlp(Q)
+
+        head_dim = self.d_model // self.n_head
+        Q_h = Q_proj.view(b, n, self.n_head, head_dim)
+        K_h = K_seq.view(b, n, actual_l_max, self.n_head, head_dim)
+        V_h = V_seq.view(b, n, actual_l_max, self.n_head, head_dim)
+
+        A_attn = torch.einsum("b i h d, b j l h d -> b i j h l", Q_h, K_h)
+        A_attn = A_attn / math.sqrt(head_dim)
+        W = torch.softmax(A_attn, dim=-1)
+
+        Z = torch.einsum("b i j h l, b j l h d -> b i j h d", W, V_h)
+        Z = Z.reshape(b, n, n, self.d_model)
+
+        Z_row = Z.reshape(b * n, n, self.d_model)
+        Z = self.row_transformer(Z_row).reshape(b, n, n, self.d_model)
+
+        Z_col = Z.transpose(1, 2).reshape(b * n, n, self.d_model)
+        Z = self.col_transformer(Z_col).reshape(b, n, n, self.d_model).transpose(1, 2)
+
+        return Z
+
     # ------------------------------------------------------------------
     # Decode
     # ------------------------------------------------------------------
@@ -222,6 +291,34 @@ class GraphTransformerJoint(BaseModel):
         corr = corr * (1 - self.diag_mask) + self.diag_mask
 
         return corr, std
+
+    def _decode(self, Z: torch.Tensor) -> torch.Tensor:
+        """Correlation-only decode wrapper (drops the std tuple element).
+
+        Lets interpretability tooling that expects the legacy `_decode(Z) -> C`
+        signature (e.g. AblationRunner) run unchanged.
+        """
+        return self._decode_corr(Z)[0]
+
+    def complete_from_row_out(self, z_row_flat: torch.Tensor) -> torch.Tensor:
+        """Run col_transformer + correlation decoder from row_transformer output.
+
+        Enables SAE causal ablation: modify Z at the row_transformer boundary
+        (the layout ZCollector captures), then complete the forward pass to get
+        a new correlation matrix.
+
+        Args:
+            z_row_flat: [B*N, N, D] — same layout ZCollector captures
+        Returns:
+            C: [B, N, N] correlation matrix
+        """
+        n = self.n_assets
+        bn, _, d = z_row_flat.shape
+        b = bn // n
+        Z = z_row_flat.reshape(b, n, n, d)
+        Z_col = Z.transpose(1, 2).reshape(b * n, n, d)
+        Z = self.col_transformer(Z_col).reshape(b, n, n, d).transpose(1, 2)
+        return self._decode(Z)
 
     def _decode_var(
         self,
