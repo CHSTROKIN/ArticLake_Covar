@@ -28,6 +28,11 @@ class SparseAutoencoder(nn.Module):
             nn.ReLU(),
         )
         self.decoder = nn.Linear(d_hidden, d_in, bias=False)
+        # Pre-encoder / post-decoder bias (Anthropic-style). Subtracting a learned
+        # mean before encoding frees features from having to represent the constant
+        # offset, which is a major driver of dense activations. Lives in the raw
+        # input space, so decode(f) stays in raw Z space (causal ablation safe).
+        self.b_dec = nn.Parameter(torch.zeros(d_in))
         self.l1_coef = l1_coef
         self.d_in = d_in
         self.d_hidden = d_hidden
@@ -38,6 +43,14 @@ class SparseAutoencoder(nn.Module):
             norms = self.decoder.weight.data.norm(dim=0, keepdim=True).clamp(min=1e-8)
             self.decoder.weight.data.div_(norms)
 
+    def encode(self, x: torch.Tensor) -> torch.Tensor:
+        """Raw input → sparse feature activations [..., d_hidden]."""
+        return self.encoder(x - self.b_dec)
+
+    def decode(self, f: torch.Tensor) -> torch.Tensor:
+        """Sparse features → reconstruction in raw input space [..., d_in]."""
+        return self.decoder(f) + self.b_dec
+
     def forward(self, x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """
         Args:
@@ -46,10 +59,15 @@ class SparseAutoencoder(nn.Module):
             x_hat: reconstruction [..., d_in]
             f:     sparse features [..., d_hidden]
             loss:  scalar MSE + L1
+
+        L1 is summed over the feature dim and averaged over the batch (standard
+        SAE sparsity penalty). Averaging over the feature dim instead — as a naive
+        ``f.abs().mean()`` does — divides the penalty by d_hidden and makes it
+        effectively vanish, producing dense codes.
         """
-        f = self.encoder(x)
-        x_hat = self.decoder(f)
-        loss = F.mse_loss(x_hat, x) + self.l1_coef * f.abs().mean()
+        f = self.encode(x)
+        x_hat = self.decode(f)
+        loss = F.mse_loss(x_hat, x) + self.l1_coef * f.abs().sum(dim=-1).mean()
         return x_hat, f, loss
 
 
@@ -440,7 +458,7 @@ class SAEInterpreter:
                 for ki, k in enumerate(neuron_indices):
                     f_abl = f.clone()
                     f_abl[:, k] = 0.0
-                    z_hat = sae.decoder(f_abl)  # [B*N*N, D]
+                    z_hat = sae.decode(f_abl)  # [B*N*N, D] (raw Z space, incl. b_dec)
                     z_hat_flat = z_hat.reshape(b * n, n, d)
                     C_abl = model.complete_from_row_out(z_hat_flat).cpu().numpy()  # [B, N, N]
                     impacts[ki] += np.abs(C_base - C_abl).mean(axis=0)  # [N, N]
