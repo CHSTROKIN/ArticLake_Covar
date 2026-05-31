@@ -53,14 +53,23 @@ class BaseModel(nn.Module, ABC):
         Static feature scaling tailored for high-frequency financial data.
         x shape: [B, W, N, F] (Batch, Window, Assets, Features)
 
-        Feature layout (F = 3 + 4*(n_levels-1)):
-          [0]        mid-price log return         → × 1000
+        Feature layout (F = 6 + 4*(n_levels-1)), as produced by
+        DataProcessor.process_data:
+          [0]        mid-price return              → × 1000
           [1]        log(bestBidSize + 1)          → ÷ 20
-          [2]        log(bestOfferSize + 1)         → ÷ 20
-          [3+4*j+0]  bid_depth_{k}  (log/semi-elast) → × 1000
-          [3+4*j+1]  offer_depth_{k}               → × 1000
-          [3+4*j+2]  log(bidSize_{k} + 1)          → ÷ 20
-          [3+4*j+3]  log(offerSize_{k} + 1)        → ÷ 20
+          [2]        log(bestOfferSize + 1)        → ÷ 20
+          [3]        OFI                           → passthrough (already in [-1, 1])
+          [4]        relative bid-ask spread       → passthrough (calibrated O(1))
+          [5]        micro-price deviation         → passthrough (calibrated O(1))
+          [6+4*j+0]  log_bid_depth_{k}             → passthrough (calibrated O(1))
+          [6+4*j+1]  log_offer_depth_{k}           → passthrough (calibrated O(1))
+          [6+4*j+2]  log(bidSize_{k} + 1)          → ÷ 20
+          [6+4*j+3]  log(offerSize_{k} + 1)        → ÷ 20
+
+        The microstructure channels (3-5) and the per-level log-depth channels
+        are already normalised to ~O(1) in process_data (via FEATURE_*_SCALE),
+        so they are passed through here; only the return and the log-size
+        channels keep their historical ×1000 / ÷20 treatment.
         """
         x_norm = x.clone()
         if x_norm.dim() == 4:
@@ -71,12 +80,13 @@ class BaseModel(nn.Module, ABC):
                 x_norm[..., 1] = x[..., 1] / 20.0
             if n_f >= 3:
                 x_norm[..., 2] = x[..., 2] / 20.0
-            # Level features: [bid_depth ×1000, offer_depth ×1000, bid_size ÷20, offer_size ÷20]
-            for idx in range(3, n_f):
-                pos = (idx - 3) % 4
-                if pos < 2:
-                    x_norm[..., idx] = x[..., idx] * 1000.0
-                else:
+            # Channels 3-5 (OFI / relative spread / micro-price deviation) are
+            # passed through unchanged. Per-level blocks start at index 6 with
+            # layout [log_bid_depth, log_offer_depth, log_bid_size, log_offer_size]:
+            # depths pass through, only the two log-size channels get ÷20.
+            for idx in range(6, n_f):
+                pos = (idx - 6) % 4
+                if pos >= 2:
                     x_norm[..., idx] = x[..., idx] / 20.0
         # Backward compatibility: returns-only input (3D)
         elif x_norm.dim() == 3 or (x_norm.dim() == 4 and x_norm.shape[-1] == 1):
