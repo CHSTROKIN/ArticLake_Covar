@@ -146,6 +146,21 @@ from artic_lake.config.constants import (
     DEFAULT_WEIGHT_MODE,
     DEFAULT_MAX_LEVERAGE,
 )
+from artic_lake.data.reconstruction import build_reconstruction_matrix
+from artic_lake.data.constants import (
+    CH0_INPUT_SCALE
+)
+from artic_lake.data import (
+    ArrowDataFetcher,
+    DataProcessor,
+    create_time_split_dataloaders,
+    resolve_asset_map,
+    OUTRIGHT_ASSETS,
+    MIXED_ASSETS,
+)
+outright_assets = list(OUTRIGHT_ASSETS)
+mixed_assets = list(MIXED_ASSETS)
+M = build_reconstruction_matrix(mixed_assets, outright_assets)  
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -417,6 +432,12 @@ def build_active_models(args, n_assets, n_metals, n_tenors, window_size, device)
             n_features = 4
             if "time_encoder.weight_ih_l0" in state_dict:
                 n_features = state_dict["time_encoder.weight_ih_l0"].shape[1]
+            # if "time_encoder.weight_ih_l0" in state_dict:
+            #     total_input_size = state_dict["time_encoder.weight_ih_l0"].shape[1]
+            #     # 你的 patch_size 是 24，用总维度除以它还原出原始的 n_features (42)
+            #     # 如果你的其他模型也用了 patch_size，可以写一个通用的除法
+            #     patch_size = getattr(args, 'patch_size', 24) 
+            #     n_features = total_input_size // patch_size
 
             model = GraphTransformerJoint(
                 n_metals=n_metals,
@@ -763,6 +784,10 @@ def main(args):
             jvp_ckpt = torch.load(jvp_path, map_location=device)
             jvp_state = jvp_ckpt["model_state_dict"]
             jvp_n_features = jvp_state["time_encoder.weight_ih_l0"].shape[1]
+            # total_jvp_input = jvp_state["time_encoder.weight_ih_l0"].shape[1]
+            # patch_size = getattr(args, 'patch_size', 24) 
+            # jvp_n_features = total_jvp_input // patch_size
+            
             joint_variance_predictor = GraphTransformerJoint(
                 n_metals=n_metals,
                 n_tenors=n_tenors,
@@ -1018,10 +1043,14 @@ def main(args):
                     returns_window = x_i[0, :, :, 0].cpu().numpy()   # (window, n_assets)
                 else:
                     returns_window = x_i[0].cpu().numpy()              # (window, n_assets)
-                # nanstd handles NaN entries from not-yet-traded futures contracts
-                hist_vol = np.nanstd(returns_window, axis=0) / FEATURE_RETURN_SCALE
-                # Scale per-bar vol to target-period vol: σ_T = σ_bar * sqrt(T)
-                hist_vol = hist_vol * np.sqrt(args.target_size)
+                rw = x_i[0, :, :, 0].cpu().numpy() * CH0_INPUT_SCALE        # (window, n_mixed), bps
+                cov_mixed = np.cov(rw, rowvar=False)                        # per-bar 样本协方差 (mixed 空间)
+                cov_out   = M @ cov_mixed @ M.T                            # lift 到 outright 腿
+                hist_vol  = np.sqrt(np.clip(np.diag(cov_out), 1e-16, None)) # per-bar bps vol —— 已与 target V 同尺度
+                # # nanstd handles NaN entries from not-yet-traded futures contracts
+                # hist_vol = np.nanstd(returns_window, axis=0) * (FEATURE_RETURN_SCALE * 100)
+                # # Scale per-bar vol to target-period vol: σ_T = σ_bar * sqrt(T)
+                # hist_vol = hist_vol * np.sqrt(args.target_size)
                 # Assets with no window data (NaN or zero) get the max observed vol,
                 # so GMV assigns them near-zero weight instead of infinite weight
                 no_data_mask = ~np.isfinite(hist_vol) | (hist_vol < 1e-8)
