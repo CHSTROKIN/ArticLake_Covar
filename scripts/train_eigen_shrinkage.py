@@ -59,8 +59,20 @@ def make_wishart_pairs(
     T_range: tuple,
     spectrum_pool: np.ndarray,
     rng: np.random.Generator,
+    student_mix: float = 0.0,
+    student_df: float = 5.0,
+    cov_noise_sigma: float = 0.0,
 ) -> tuple:
     """Generate synthetic (input λ_sample, target ξ_oracle) pairs via Wishart noise.
+
+    Composable noise sources (all may be active simultaneously):
+      * Gaussian / Student-t mix — ``student_mix`` of each window's T returns are
+        drawn heavy-tailed (Student-t with ``student_df`` d.o.f.), the rest
+        Gaussian, both feeding the SAME sample covariance. The Student-t draws are
+        rescaled by sqrt((df-2)/df) so the population scale is preserved — only the
+        tails get heavier. Requires ``student_df > 2`` when ``student_mix > 0``.
+      * Covariance-matrix noise — an additive symmetric perturbation on the sample
+        covariance S (magnitude ``cov_noise_sigma`` × ‖S‖), then PSD-projected.
 
     Args:
         n: number of pairs.
@@ -69,6 +81,9 @@ def make_wishart_pairs(
         spectrum_pool: (M, n_assets) pool of plausible population spectra to draw
             and perturb (e.g. the empirical oracle spectra).
         rng: numpy Generator.
+        student_mix: fraction of returns drawn Student-t (0=all Gaussian, 1=all t).
+        student_df: degrees of freedom for the Student-t returns.
+        cov_noise_sigma: additive symmetric noise on S as a fraction of ‖S‖ (0=off).
     Returns:
         (inputs, targets) each (n, n_assets), eigenvalues sorted DESCENDING.
     """
@@ -86,11 +101,32 @@ def make_wishart_pairs(
         Q_pop = _random_orthogonal(n_assets, rng)
         Sigma_pop = (Q_pop * lam_pop) @ Q_pop.T
 
-        # Draw T Gaussian samples → sample covariance.
+        # Draw T samples → sample covariance.
         T = int(rng.integers(T_range[0], T_range[1] + 1))
         L = np.linalg.cholesky(Sigma_pop + 1e-12 * np.eye(n_assets))
-        Xs = rng.standard_normal((T, n_assets)) @ L.T
+
+        # Mixed Gaussian / Student-t returns (both noises feed the same window).
+        T_t = int(round(student_mix * T))            # heavy-tailed rows
+        T_g = T - T_t                                # gaussian rows
+        rows = []
+        if T_g > 0:
+            rows.append(rng.standard_normal((T_g, n_assets)) @ L.T)
+        if T_t > 0:
+            Z = rng.standard_normal((T_t, n_assets)) @ L.T
+            g = rng.chisquare(student_df, size=(T_t, 1)) / student_df
+            # rescale so Cov == Sigma_pop (only tails change, not scale)
+            rows.append(Z / np.sqrt(g) * np.sqrt((student_df - 2.0) / student_df))
+        Xs = np.concatenate(rows, axis=0)
         S = np.cov(Xs, rowvar=False, bias=True)
+
+        # Additive symmetric covariance-matrix noise + PSD projection.
+        if cov_noise_sigma > 0:
+            E = rng.standard_normal((n_assets, n_assets))
+            E = 0.5 * (E + E.T)
+            E /= (np.linalg.norm(E) + 1e-12)
+            S = S + cov_noise_sigma * np.linalg.norm(S) * E
+            w, V = np.linalg.eigh(S)
+            S = (V * np.maximum(w, 1e-12)) @ V.T
 
         lam_s, Q_s = np.linalg.eigh(S)               # ascending
         # Oracle projection onto SAMPLE eigenvectors: ξ_i = q_iᵀ Σ_pop q_i
@@ -175,6 +211,11 @@ def benchmark(data: dict, model: EigenShrinkageNet, device: str) -> dict:
 # ──────────────────────────────────────────────────────────────────────────────
 
 def main(args):
+    if not 0.0 <= args.student_mix <= 1.0:
+        raise ValueError("--student_mix must be in [0, 1].")
+    if args.student_mix > 0 and args.student_df <= 2:
+        raise ValueError("--student_df must be > 2 for a finite covariance.")
+
     torch.manual_seed(args.seed)
     rng = np.random.default_rng(args.seed)
     device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -206,9 +247,15 @@ def main(args):
     if args.aug_wishart_frac > 0:
         n_w = int(args.aug_wishart_frac * n_real)
         pool = _to_desc(data["xi_oracle"][train_mask])
-        wi, wt = make_wishart_pairs(n_w, n_eig, tuple(args.T_range), pool, rng)
+        wi, wt = make_wishart_pairs(
+            n_w, n_eig, tuple(args.T_range), pool, rng,
+            student_mix=args.student_mix, student_df=args.student_df,
+            cov_noise_sigma=args.cov_noise_sigma,
+        )
         inputs.append(wi); targets.append(wt)
-        logger.info(f"  + {n_w} Wishart pairs (T∈{tuple(args.T_range)})")
+        logger.info(f"  + {n_w} Wishart pairs (T∈{tuple(args.T_range)}, "
+                    f"student_mix={args.student_mix}, df={args.student_df}, "
+                    f"cov_noise={args.cov_noise_sigma})")
 
     X = torch.tensor(np.concatenate(inputs, axis=0), dtype=torch.float32, device=device)
     Yt = torch.tensor(np.concatenate(targets, axis=0), dtype=torch.float32, device=device)
@@ -265,18 +312,25 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Train learned eigenvalue shrinkage")
     parser.add_argument("--pairs", type=str, default=str(Path(DEFAULT_OUTPUT_DIR) / "cov_pairs.npz"))
     parser.add_argument("--mode", type=str, default="mlp", choices=["mlp", "lstm"])
-    parser.add_argument("--hidden", type=int, default=64)
+    parser.add_argument("--hidden", type=int, default=32)
     parser.add_argument("--epochs", type=int, default=100)
     parser.add_argument("--lr", type=float, default=1e-3)
     parser.add_argument("--batch_size", type=int, default=256)
     parser.add_argument("--preserve_trace", action="store_true", default=False)
-    parser.add_argument("--aug_wishart_frac", type=float, default=2.0,
+    parser.add_argument("--aug_wishart_frac", type=float, default=3.0,
                         help="Wishart synthetic pairs as a fraction of #real-train pairs.")
-    parser.add_argument("--aug_jitter_frac", type=float, default=1.0,
+    parser.add_argument("--aug_jitter_frac", type=float, default=2.0,
                         help="Jittered real pairs as a fraction of #real-train pairs.")
     parser.add_argument("--jitter_sigma", type=float, default=0.1)
     parser.add_argument("--T_range", type=int, nargs=2, default=[40, 400],
                         help="Sample-count range for Wishart synthetic generation.")
+    parser.add_argument("--student_mix", type=float, default=0.0,
+                        help="Fraction of each synthetic window's returns drawn Student-t "
+                             "(0=all Gaussian, 1=all Student-t).")
+    parser.add_argument("--student_df", type=float, default=5.0,
+                        help="Degrees of freedom for Student-t synthetic returns (must be > 2).")
+    parser.add_argument("--cov_noise_sigma", type=float, default=0.0,
+                        help="Additive symmetric noise on the sample covariance, as a fraction of ‖S‖ (0=off).")
     parser.add_argument("--checkpoint_dir", type=str, default=DEFAULT_CHECKPOINT_DIR)
     parser.add_argument("--seed", type=int, default=42)
 
