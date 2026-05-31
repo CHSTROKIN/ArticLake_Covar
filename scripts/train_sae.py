@@ -13,7 +13,7 @@ from tqdm import tqdm
 sys.path.insert(0, str(Path(__file__).parent))
 sys.path.insert(0, str(Path(__file__).parent.parent / "src"))
 
-from artic_lake.models import GraphTransformer
+from artic_lake.models import GraphTransformerJoint
 from artic_lake.data import ArrowDataFetcher, DataProcessor, create_time_split_dataloaders, OUTRIGHT_ASSETS, MIXED_ASSETS
 from artic_lake.data.cache_manager import CacheManager
 from artic_lake.interpretability.sparse_autoencoder import SparseAutoencoder, ZCollector
@@ -31,7 +31,7 @@ from artic_lake.config.constants import (
     DEFAULT_STRIDE,
     DEFAULT_BATCH_SIZE_BACKTEST,
     DEFAULT_SEED,
-    DEFAULT_CHECKPOINT_GRAPH_TRANSFORMER,
+    DEFAULT_CHECKPOINT_GRAPH_TRANSFORMER_JOINT,
     DEFAULT_SAE_CHECKPOINT_DIR,
 )
 from utils import set_seed
@@ -41,21 +41,32 @@ logger = logging.getLogger(__name__)
 
 
 def load_graph_transformer(checkpoint_path: str, n_metals: int, n_tenors: int,
-                            window_size: int, device: str) -> GraphTransformer:
-    logger.info(f"Loading GraphTransformer from {checkpoint_path}")
+                           window_size: int, device: str, d_model: int = 8,
+                           n_head: int = 4, target_size: int = 1) -> GraphTransformerJoint:
+    logger.info(f"Loading GraphTransformerJoint from {checkpoint_path}")
     ckpt = torch.load(checkpoint_path, map_location=device)
     state_dict = ckpt["model_state_dict"] if "model_state_dict" in ckpt else ckpt
 
+    # Infer architecture dims straight from the checkpoint so they always match.
+    #   time_encoder.weight_ih_l0: [4*d_model, n_features]
+    #   lag_pe:                    [1, 1, l_max, d_model]
     n_features = 3
     if "time_encoder.weight_ih_l0" in state_dict:
         n_features = state_dict["time_encoder.weight_ih_l0"].shape[1]
+    if "time_encoder.weight_hh_l0" in state_dict:
+        d_model = state_dict["time_encoder.weight_hh_l0"].shape[1]
+    l_max = 32
+    if "lag_pe" in state_dict:
+        l_max = state_dict["lag_pe"].shape[2]
 
-    model = GraphTransformer(
+    model = GraphTransformerJoint(
         n_metals=n_metals,
         n_tenors=n_tenors,
         window_size=window_size,
-        d_model=32,
-        n_head=4,
+        target_size=target_size,
+        d_model=d_model,
+        n_head=n_head,
+        l_max=l_max,
         n_features=n_features,
         device=device,
     )
@@ -103,6 +114,10 @@ def train_sae(z_data: np.ndarray, args, device: str) -> SparseAutoencoder:
                 f"l1_coef={args.l1_coef}, tokens={n_tokens}, epochs={args.sae_epochs}")
 
     sae = SparseAutoencoder(d_in=d, expansion=args.sae_expansion, l1_coef=args.l1_coef)
+    # Initialize the pre-encoder bias to the data mean so features start out
+    # encoding deviations from the mean rather than the mean itself.
+    with torch.no_grad():
+        sae.b_dec.copy_(z_flat.mean(dim=0))
     sae.to(device)
     optimizer = optim.Adam(sae.parameters(), lr=args.sae_lr)
 
@@ -116,7 +131,8 @@ def train_sae(z_data: np.ndarray, args, device: str) -> SparseAutoencoder:
         sae.train()
         epoch_loss = 0.0
         epoch_recon = 0.0
-        epoch_sparsity = 0.0
+        epoch_l0 = 0.0
+        epoch_freq = 0.0
         n_batches = 0
 
         for (z_batch,) in loader:
@@ -128,17 +144,24 @@ def train_sae(z_data: np.ndarray, args, device: str) -> SparseAutoencoder:
             sae.normalize_decoder()
 
             recon = torch.nn.functional.mse_loss(x_hat, z_batch).item()
-            l1 = f.abs().mean().item()
+            # L0 = avg number of features firing per token (the sparsity metric).
+            # freq = fraction of features active on a token (averaged) — should be small.
+            active = (f > 0).float()
+            l0 = active.sum(dim=-1).mean().item()
+            freq = active.mean().item()
             epoch_loss += loss.item()
             epoch_recon += recon
-            epoch_sparsity += l1
+            epoch_l0 += l0
+            epoch_freq += freq
             n_batches += 1
 
         avg_loss = epoch_loss / n_batches
         avg_recon = epoch_recon / n_batches
-        avg_l1 = epoch_sparsity / n_batches
+        avg_l0 = epoch_l0 / n_batches
+        avg_freq = epoch_freq / n_batches
         logger.info(f"Epoch {epoch+1}/{args.sae_epochs} | loss={avg_loss:.4f} "
-                    f"recon={avg_recon:.4f} l1={avg_l1:.4f}")
+                    f"recon={avg_recon:.6f} L0={avg_l0:.1f}/{sae.d_hidden} "
+                    f"act_freq={avg_freq:.4f}")
 
         if avg_loss < best_loss:
             best_loss = avg_loss
@@ -194,6 +217,9 @@ def main(args):
         n_tenors=args.n_tenors,
         window_size=args.window_size,
         device=device,
+        d_model=args.d_model,
+        n_head=args.n_head,
+        target_size=args.target_size,
     )
     d_model = model.d_model
 
@@ -236,6 +262,9 @@ if __name__ == "__main__":
     parser.add_argument("--n_tenors", type=int, default=DEFAULT_N_TENORS)
     parser.add_argument("--window_size", type=int, default=DEFAULT_WINDOW_SIZE)
     parser.add_argument("--target_size", type=int, default=102)
+    parser.add_argument("--d_model", type=int, default=8,
+                        help="GraphTransformerJoint hidden dim; auto-inferred from checkpoint when possible.")
+    parser.add_argument("--n_head", type=int, default=4)
     parser.add_argument("--stride", type=int, default=DEFAULT_STRIDE)
     parser.add_argument("--batch_size", type=int, default=DEFAULT_BATCH_SIZE_BACKTEST)
     parser.add_argument(
@@ -250,13 +279,13 @@ if __name__ == "__main__":
     parser.add_argument(
         "--checkpoint_graph_transformer",
         type=str,
-        default=DEFAULT_CHECKPOINT_GRAPH_TRANSFORMER,
+        default=DEFAULT_CHECKPOINT_GRAPH_TRANSFORMER_JOINT,
     )
 
     # SAE hyperparameters
     parser.add_argument("--sae_expansion", type=int, default=32)
     parser.add_argument("--l1_coef", type=float, default=1e-3)
-    parser.add_argument("--sae_epochs", type=int, default=64)
+    parser.add_argument("--sae_epochs", type=int, default=128)
     parser.add_argument("--sae_lr", type=float, default=1e-3)
     parser.add_argument("--sae_batch_size", type=int, default=2048)
     parser.add_argument("--max_collect_batches", type=int, default=2000,

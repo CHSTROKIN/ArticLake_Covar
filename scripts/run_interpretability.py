@@ -11,7 +11,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parent))
 sys.path.insert(0, str(Path(__file__).parent.parent / "src"))
 
-from artic_lake.models import GraphTransformer
+from artic_lake.models import GraphTransformerJoint
 from artic_lake.data import ArrowDataFetcher, DataProcessor, create_time_split_dataloaders, OUTRIGHT_ASSETS, MIXED_ASSETS
 from artic_lake.data.cache_manager import CacheManager
 from artic_lake.interpretability import (
@@ -36,7 +36,7 @@ from artic_lake.config.constants import (
     DEFAULT_STRIDE,
     DEFAULT_BATCH_SIZE_BACKTEST,
     DEFAULT_SEED,
-    DEFAULT_CHECKPOINT_GRAPH_TRANSFORMER,
+    DEFAULT_CHECKPOINT_GRAPH_TRANSFORMER_JOINT,
     DEFAULT_SAE_CHECKPOINT_DIR,
 )
 from utils import set_seed, get_min_variance_weights
@@ -46,21 +46,33 @@ logger = logging.getLogger(__name__)
 
 
 def load_graph_transformer(checkpoint_path: str, n_metals: int, n_tenors: int,
-                            window_size: int, device: str) -> GraphTransformer:
-    logger.info(f"Loading GraphTransformer from {checkpoint_path}")
+                           window_size: int, device: str, d_model: int = 8,
+                           n_head: int = 4, target_size: int = 1) -> GraphTransformerJoint:
+    logger.info(f"Loading GraphTransformerJoint from {checkpoint_path}")
     ckpt = torch.load(checkpoint_path, map_location=device)
     state_dict = ckpt["model_state_dict"] if "model_state_dict" in ckpt else ckpt
 
+    # Infer architecture dims straight from the checkpoint so they always match.
+    #   time_encoder.weight_ih_l0: [4*d_model, n_features]
+    #   time_encoder.weight_hh_l0: [4*d_model, d_model]
+    #   lag_pe:                    [1, 1, l_max, d_model]
     n_features = 3
     if "time_encoder.weight_ih_l0" in state_dict:
         n_features = state_dict["time_encoder.weight_ih_l0"].shape[1]
+    if "time_encoder.weight_hh_l0" in state_dict:
+        d_model = state_dict["time_encoder.weight_hh_l0"].shape[1]
+    l_max = 32
+    if "lag_pe" in state_dict:
+        l_max = state_dict["lag_pe"].shape[2]
 
-    model = GraphTransformer(
+    model = GraphTransformerJoint(
         n_metals=n_metals,
         n_tenors=n_tenors,
         window_size=window_size,
-        d_model=32,
-        n_head=4,
+        target_size=target_size,
+        d_model=d_model,
+        n_head=n_head,
+        l_max=l_max,
         n_features=n_features,
         device=device,
     )
@@ -293,21 +305,21 @@ if __name__ == "__main__":
     parser.add_argument(
         "--checkpoint",
         type=str,
-        default=DEFAULT_CHECKPOINT_GRAPH_TRANSFORMER,
-        help="Path to GraphTransformer checkpoint",
+        default=DEFAULT_CHECKPOINT_GRAPH_TRANSFORMER_JOINT,
+        help="Path to GraphTransformerJoint checkpoint",
     )
     parser.add_argument(
         "--modules",
         type=str,
         nargs="+",
-        default=["grad"],
+        default=["sae"],
         choices=["attention", "ablation", "sae", "grad"],
         help="Modules to run (space-separated)",
     )
     parser.add_argument(
         "--sae_checkpoint",
         type=str,
-        default="/rds/general/user/hq122/home/ArticLake_Covar/model_weights/sae/sae_expansion32_l10.001.pt",
+        default="/rds/general/user/hq122/home/ArticLake_Covar/model_weights/sae/sae_expansion32_l10.001.pt/sae_expansion32_l10.001.pt",
         help="Path to trained SAE checkpoint (required when 'sae' in --modules)",
     )
     parser.add_argument("--n_samples", type=int, default=500,
