@@ -121,6 +121,7 @@ def create_time_split_dataloaders(
         def stream_factory():
             from artic_lake.data.curated_assets import resolve_asset_map
 
+            # v5_spread_recon
             # v6_psd_aligned_vol: target_vol is now computed AFTER make_psd so
             # that V and Y are both derived from the same PSD-adjusted cov_out
             # (D_ret @ Y @ D_ret == cov_out exactly). Old v5 caches stored V
@@ -133,13 +134,14 @@ def create_time_split_dataloaders(
             # v7_psd_clip_lw: make_psd now applies clip + analytic Ledoit-Wolf
             # shrinkage toward μI (was bare eigenvalue clipping). Both Y and V
             # targets change, so prior caches must be regenerated.
+            # v8_psd_clip
             stream_key = cache_manager.make_stream_key(
                 data=fetcher.data_path, start=start, end=end,
                 mixed=",".join(sorted(mixed_assets)),
                 outright=",".join(sorted(outright_assets)),
                 bar=processor.bar_size,
                 win=processor.window_size, horiz=processor.target_horizon, stride=processor.stride,
-                n_levels=processor.n_levels, version="v7_psd_clip_lw"
+                n_levels=processor.n_levels, version="v8_psd_clip"
             )
             
             # v6_psd_aligned_vol

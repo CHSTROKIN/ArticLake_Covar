@@ -611,7 +611,7 @@ class DataProcessor:
             start_x = t - self.window_size
             n_feat = 6 + 4 * len(level_arrs)
             x_window = np.zeros((self.window_size, len(mixed_assets), n_feat), dtype=np.float32)
-            x_window[:, :, 0] = arr_mid[start_x:t] / (FEATURE_RETURN_SCALE * 100)
+            x_window[:, :, 0] = arr_mid[start_x:t] / (FEATURE_RETURN_SCALE * 100)# 以后要改 
             x_window[:, :, 1] = arr_bid[start_x:t] / FEATURE_SIZE_SCALE
             x_window[:, :, 2] = arr_off[start_x:t] / FEATURE_SIZE_SCALE
             x_window[:, :, 3] = arr_ofi[start_x:t]                       # already in [-1, 1]
@@ -653,7 +653,7 @@ class DataProcessor:
             # clip_lw: clip + Ledoit-Wolf shrinkage. Bare clip pins κ at 1e8 and
             # makes the GMV inverse load onto floored null directions (≈19x
             # leverage); clip_lw drops κ to ~1e2 and leverage to ~1.1x.
-            cov_out = HayashiYoshidaEstimator.make_psd(cov_out, method="clip_lw")
+            cov_out = HayashiYoshidaEstimator.make_psd(cov_out, method="clip")
             target_vol = np.sqrt(np.maximum(np.diag(cov_out), 1e-12))
             hy_corr = HayashiYoshidaEstimator.covariance_to_correlation(cov_out)
 
