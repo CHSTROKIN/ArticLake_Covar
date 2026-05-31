@@ -27,10 +27,22 @@ Each yielded sample matches ``StreamingCorrelationDataset`` exactly:
 
 Channel 0 of ``x`` follows the production convention
 ``ch0 = bps_return / (FEATURE_RETURN_SCALE * 100)`` so the model's
-``_compute_hist_std_raw`` recovers bps returns by multiplying back by 100. The
-remaining microstructure channels carry only low-variance noise (no signal), so
-the model learns to read the correlation/vol structure from ch0 — exactly the
-inductive bias it needs on real data.
+``_compute_hist_std_raw`` recovers bps returns by multiplying back by 100.
+
+The remaining microstructure channels are **not** independent noise: they are
+generated from the same return and from each other through the structural
+relationships that ``DataProcessor.compute_price_diffs`` encodes, and emitted in
+the *stored* units the dataloader yields (i.e. already divided by the
+``FEATURE_*_SCALE`` constants). Concretely:
+
+  * order-flow imbalance (ch3) is correlated with the contemporaneous return,
+  * bid/offer log-sizes (ch1/ch2) are split by OFI so OFI is exactly recoverable,
+  * relative spread (ch4) widens with volatility,
+  * micro-price deviation (ch5) = ½·rel_spread·OFI (≈ 1.25·ch3·ch4 in stored units),
+  * per-level depth/size scale with the spread and the total L1 depth.
+
+This way the model is pretrained on the *same* feature couplings it will see on
+real Arrow data, instead of on spurious random inputs.
 """
 
 from __future__ import annotations
@@ -44,12 +56,22 @@ from torch.utils.data import IterableDataset, DataLoader
 
 from artic_lake.data.curated_assets import OUTRIGHT_ASSETS, MIXED_ASSETS
 from artic_lake.data.reconstruction import build_reconstruction_matrix
-from artic_lake.data.constants import FEATURE_RETURN_SCALE
+from artic_lake.data.constants import (
+    FEATURE_RETURN_SCALE,
+    FEATURE_SIZE_SCALE,
+    FEATURE_SPREAD_SCALE,
+    FEATURE_MICRO_SCALE,
+)
 
 logger = logging.getLogger(__name__)
 
 # ch0 storage scale: processor writes arr_mid (bps return) / (FEATURE_RETURN_SCALE*100).
 _CH0_SCALE = FEATURE_RETURN_SCALE * 100.0
+# Stored micro_dev = micro_dev_raw / FEATURE_MICRO_SCALE, and rel_spread stored =
+# rel_spread_raw / FEATURE_SPREAD_SCALE. The first-order identity
+# micro_dev_raw = 0.5 * rel_spread_raw * OFI therefore becomes, in stored units,
+#   ch5 = (0.5 * FEATURE_SPREAD_SCALE / FEATURE_MICRO_SCALE) * ch4 * ch3.
+_MICRO_DEV_COEF = 0.5 * FEATURE_SPREAD_SCALE / FEATURE_MICRO_SCALE
 
 
 def _cov_to_corr(cov: np.ndarray) -> np.ndarray:
@@ -153,32 +175,90 @@ class SyntheticCovGenerator:
         return cov
 
     # ------------------------------------------------------------------
-    def _make_features(self, returns_bps: np.ndarray, rng: np.random.Generator) -> np.ndarray:
+    def _make_features(
+        self, returns_bps: np.ndarray, sigma: np.ndarray, rng: np.random.Generator
+    ) -> np.ndarray:
         """Assemble the (window, n_mixed, n_features) input tensor.
 
-        Only ch0 carries the return signal; the remaining microstructure channels
-        are low-variance noise matching the scale the model's normaliser expects.
+        Microstructure channels are generated coherently from the standardized
+        return ``z = return_bps / sigma`` and from each other, in the *stored* units
+        the dataloader yields (already divided by the ``FEATURE_*_SCALE`` constants),
+        so the model sees the same couplings as on real Arrow data:
+
+          ch0 return; ch3 OFI ~ return; ch1/ch2 sizes split by OFI; ch4 spread ~ vol;
+          ch5 micro_dev = 1.25·ch3·ch4; per-level depth/size scale with spread & depth.
         """
         w, n = returns_bps.shape
         f = self.n_features
         x = np.zeros((w, n, f), dtype=np.float32)
+
+        # Standardized return (drives the order flow); guard tiny sigma.
+        z = returns_bps / np.maximum(sigma[None, :], 1e-8)
+
         x[:, :, 0] = returns_bps / _CH0_SCALE
-        if f >= 2:  # log(bestBidSize + 1)  → ÷20 in normaliser
-            x[:, :, 1] = np.clip(rng.normal(5.0, 1.5, size=(w, n)), 0.0, 12.0)
-        if f >= 3:  # log(bestOfferSize + 1)
-            x[:, :, 2] = np.clip(rng.normal(5.0, 1.5, size=(w, n)), 0.0, 12.0)
-        if f >= 4:  # OFI in [-1, 1]
-            x[:, :, 3] = np.clip(rng.normal(0.0, 0.3, size=(w, n)), -1.0, 1.0)
-        if f >= 5:  # relative spread (passthrough, calibrated O(1))
-            x[:, :, 4] = rng.normal(0.0, 0.3, size=(w, n))
-        if f >= 6:  # micro-price deviation (passthrough)
-            x[:, :, 5] = rng.normal(0.0, 0.3, size=(w, n))
-        for idx in range(6, f):  # per-level: [depth, depth, log_size, log_size]
-            pos = (idx - 6) % 4
-            if pos < 2:
-                x[:, :, idx] = rng.normal(0.0, 0.3, size=(w, n))
-            else:
-                x[:, :, idx] = np.clip(rng.normal(5.0, 1.5, size=(w, n)), 0.0, 12.0)
+        if f < 4:
+            # No OFI channel requested — nothing else is structurally defined.
+            if f >= 2:
+                size = np.clip(rng.normal(150.0, 40.0, size=(w, n)), 1.0, None)
+                x[:, :, 1] = np.log(size + 1.0) / FEATURE_SIZE_SCALE
+            if f >= 3:
+                size = np.clip(rng.normal(150.0, 40.0, size=(w, n)), 1.0, None)
+                x[:, :, 2] = np.log(size + 1.0) / FEATURE_SIZE_SCALE
+            return x
+
+        # --- ch3: order-flow imbalance, correlated with the contemporaneous return.
+        # corr(ofi, z) ≈ c_ofi / sqrt(c_ofi^2 + sigma_ofi^2) ≈ 0.5, std ≈ 0.3.
+        c_ofi, sigma_ofi = 0.15, 0.25
+        ofi = np.clip(c_ofi * z + sigma_ofi * rng.standard_normal((w, n)), -0.98, 0.98)
+        x[:, :, 3] = ofi
+
+        # --- ch4: relative bid-ask spread (stored). Strictly positive, wider for
+        # high-vol assets and on large moves. Reference vol = mean base vol.
+        vol_ratio = sigma / max(float(self.base_vol.mean()), 1e-8)
+        spread_base = 0.25 * np.sqrt(np.clip(vol_ratio, 1e-3, None))[None, :]
+        spread = spread_base * (1.0 + 0.5 * np.abs(z)) * np.exp(0.2 * rng.standard_normal((w, n)))
+        spread = np.clip(spread, 1e-4, None)
+        if f >= 5:
+            x[:, :, 4] = spread
+
+        # --- ch1/ch2: bid/offer log-sizes. Total raw depth D is lognormal and
+        # thinner when the spread is wide; OFI splits it so ch3 is exactly
+        # recoverable as (bb-bo)/(bb+bo), matching compute_price_diffs.
+        spread_dev = (spread - spread.mean(axis=0, keepdims=True)) / (spread.std(axis=0, keepdims=True) + 1e-8)
+        log_D = 5.7 - 0.25 * spread_dev + 0.4 * rng.standard_normal((w, n))
+        D = np.exp(log_D)
+        bb = np.maximum(D * (1.0 + ofi) / 2.0, 0.0)
+        bo = np.maximum(D * (1.0 - ofi) / 2.0, 0.0)
+        x[:, :, 1] = np.log(bb + 1.0) / FEATURE_SIZE_SCALE
+        x[:, :, 2] = np.log(bo + 1.0) / FEATURE_SIZE_SCALE
+
+        # --- ch5: micro-price deviation = ½·rel_spread·OFI (stored: 1.25·ch4·ch3).
+        if f >= 6:
+            x[:, :, 5] = _MICRO_DEV_COEF * spread * ofi + 1e-3 * rng.standard_normal((w, n))
+
+        # --- per-level (k≥2): [log_bid_depth, log_offer_depth, log_bid_size, log_offer_size].
+        # Depth gaps widen with the spread and with level; sizes grow with depth and
+        # the total book, with a mild OFI-driven bid/offer asymmetry.
+        for j, idx0 in enumerate(range(6, f, 4)):
+            k = j + 2  # level number (2, 3, ...)
+            depth_base = spread * (k - 1) * 0.5  # tie price gaps to the spread state
+            bias = 0.1 * (k - 1) * ofi           # heavier side has tighter gaps
+            if idx0 + 0 < f:
+                x[:, :, idx0 + 0] = np.clip(
+                    depth_base * (1.0 - bias) * np.exp(0.2 * rng.standard_normal((w, n))), 0.0, None
+                )
+            if idx0 + 1 < f:
+                x[:, :, idx0 + 1] = np.clip(
+                    depth_base * (1.0 + bias) * np.exp(0.2 * rng.standard_normal((w, n))), 0.0, None
+                )
+            level_depth = D * (1.0 + 0.3 * (k - 1))
+            if idx0 + 2 < f:
+                bsz_k = np.maximum(level_depth * (1.0 + ofi) / 2.0, 0.0)
+                x[:, :, idx0 + 2] = np.log(bsz_k + 1.0) / FEATURE_SIZE_SCALE
+            if idx0 + 3 < f:
+                osz_k = np.maximum(level_depth * (1.0 - ofi) / 2.0, 0.0)
+                x[:, :, idx0 + 3] = np.log(osz_k + 1.0) / FEATURE_SIZE_SCALE
+
         return x
 
     def sample(self, phase: float, rng: np.random.Generator) -> Tuple[np.ndarray, ...]:
@@ -190,12 +270,13 @@ class SyntheticCovGenerator:
         z = rng.standard_normal(size=(self.window_size, self.n_mixed))
         returns_bps = z @ L.T
 
+        sigma = np.sqrt(np.clip(np.diag(cov_mix), 1e-12, None))
+
         # Observation noise on the *inputs* only — labels stay the true structure.
         if self.obs_noise > 0:
-            noise_std = self.obs_noise * np.sqrt(np.diag(cov_mix))
-            returns_bps = returns_bps + rng.standard_normal(returns_bps.shape) * noise_std
+            returns_bps = returns_bps + rng.standard_normal(returns_bps.shape) * (self.obs_noise * sigma)
 
-        x = self._make_features(returns_bps, rng)
+        x = self._make_features(returns_bps, sigma, rng)
 
         # True outright covariance via the linear reconstruction map.
         cov_out = self.M @ cov_mix @ self.M.T
