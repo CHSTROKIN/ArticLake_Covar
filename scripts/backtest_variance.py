@@ -13,7 +13,7 @@ import numpy as np
 import torch
 from pathlib import Path
 from tqdm import tqdm
-
+from artic_lake.data.reconstruction import build_reconstruction_matrix
 from utils import set_seed, plot_variance_diagnostics, plot_variance_diagnostics_all_modes
 
 from artic_lake.data.cache_manager import CacheManager
@@ -40,6 +40,20 @@ from artic_lake.config.constants import (
     DEFAULT_USE_JOINT_VARIANCE_PREDICTOR,
     DEFAULT_CHECKPOINT_JOINT_VARIANCE_PREDICTOR,
 )
+from artic_lake.data.constants import (
+    CH0_INPUT_SCALE
+)
+from artic_lake.data import (
+    ArrowDataFetcher,
+    DataProcessor,
+    create_time_split_dataloaders,
+    resolve_asset_map,
+    OUTRIGHT_ASSETS,
+    MIXED_ASSETS,
+)
+outright_assets = list(OUTRIGHT_ASSETS)
+mixed_assets = list(MIXED_ASSETS)
+M = build_reconstruction_matrix(mixed_assets, outright_assets)  
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -63,15 +77,12 @@ def _compute_pred_vol(
         return np.clip(true_vol.copy(), 1e-8, None)
 
     if mode == "historical":
-        if x_i.dim() == 4:
-            returns_window = x_i[0, :, :, 0].cpu().numpy()
-        else:
-            returns_window = x_i[0].cpu().numpy()
-        hist_vol = np.nanstd(returns_window, axis=0) / FEATURE_RETURN_SCALE
-        hist_vol = hist_vol * np.sqrt(target_size)
-        no_data_mask = ~np.isfinite(hist_vol) | (hist_vol < 1e-8)
-        if no_data_mask.any() and (~no_data_mask).any():
-            hist_vol[no_data_mask] = hist_vol[~no_data_mask].max()
+        # process_data 里 x[...,0] 除过 CH0_INPUT_SCALE，先乘回去还原成 bps 收益
+        rw = x_i[0, :, :, 0].cpu().numpy() * CH0_INPUT_SCALE        # (window, n_mixed), bps
+        cov_mixed = np.cov(rw, rowvar=False)                        # per-bar 样本协方差 (mixed 空间)
+        cov_out   = M @ cov_mixed @ M.T                            # lift 到 outright 腿
+        hist_vol  = np.sqrt(np.clip(np.diag(cov_out), 1e-16, None)) # per-bar bps vol —— 已与 target V 同尺度
+        # 不要 * sqrt(target_size)：target V 已经是 per-bar（process_data 除过 target_horizon）
         return np.clip(hist_vol, 1e-8, None)
 
     if mode == "variance_predictor":
@@ -197,6 +208,7 @@ def main(args):
                 n_metals=n_metals,
                 n_tenors=n_tenors,
                 window_size=args.window_size,
+                target_size=args.target_size,  # <--- 加上这一行
                 d_model=params.get("d_model", 64),
                 n_features=n_features,
                 device=device,
