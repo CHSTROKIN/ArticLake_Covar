@@ -54,6 +54,8 @@ from artic_lake.models import (
     GraphTransformerDual,
     GraphTransformerJoint,
     GraphTransformerJointAblationAverage,
+    EigenShrinkageNet,
+    apply_eigen_shrinkage,
 )
 from artic_lake.models.vhar import VHARBaseline
 from artic_lake.models.average import AverageOracleBaseline, HistoricalAverageBaseline, HistoricalBasicBaseline, PreviousDayHYBaseline, IdentityBaseline
@@ -132,6 +134,8 @@ from artic_lake.config.constants import (
     DEFAULT_USE_QIS_HY,
     DEFAULT_USE_VARIANCE_PREDICTOR,
     DEFAULT_CHECKPOINT_VARIANCE_PREDICTOR,
+    DEFAULT_USE_EIGEN_SHRINKAGE,
+    DEFAULT_CHECKPOINT_EIGEN_SHRINKAGE,
     DEFAULT_USE_GRAPH_TRANSFORMER_JOINT,
     DEFAULT_CHECKPOINT_GRAPH_TRANSFORMER_JOINT,
     DEFAULT_USE_GRAPH_TRANSFORMER_JOINT_ABLATION_AVERAGE,
@@ -807,6 +811,25 @@ def main(args):
                 "falling back to true realized vol."
             )
 
+    # Optionally load a learned eigenvalue-shrinkage net to post-process one
+    # model's predicted covariance (default target: GraphTransformerJoint).
+    eigen_shrinkage_model = None
+    if args.use_eigen_shrinkage:
+        es_path = args.checkpoint_eigen_shrinkage
+        if es_path and Path(es_path).exists():
+            logger.info(f"Loading EigenShrinkageNet from {es_path}...")
+            es_ckpt = torch.load(es_path, map_location=device)
+            es_cfg = {k: v for k, v in es_ckpt.get("config", {}).items() if k != "name"}
+            eigen_shrinkage_model = EigenShrinkageNet(**es_cfg).to(device)
+            eigen_shrinkage_model.load_state_dict(es_ckpt["model_state_dict"])
+            eigen_shrinkage_model.eval()
+            logger.info(f"EigenShrinkageNet loaded; post-processing '{args.eigen_shrinkage_model}'.")
+        else:
+            logger.warning(
+                f"Eigen-shrinkage checkpoint not found at '{es_path}', "
+                "skipping post-processing."
+            )
+
     if not models:
         raise ValueError(
             "No models could be loaded. Check your --use_* flags and checkpoint paths."
@@ -1197,6 +1220,17 @@ def main(args):
                             _D = D_pred
                         pred_cov_ret = _D @ pred_raw @ _D
                         pred_corr_for_err = pred_raw
+
+                    # Optional learned eigenvalue-shrinkage post-processing on the
+                    # selected model's predicted covariance (eigenvectors fixed).
+                    if eigen_shrinkage_model is not None and model_name == args.eigen_shrinkage_model:
+                        _S = torch.tensor(pred_cov_ret, dtype=torch.float32, device=device)
+                        with torch.no_grad():
+                            pred_cov_ret = apply_eigen_shrinkage(_S, eigen_shrinkage_model).cpu().numpy()
+                        # keep back-extracted correlation consistent with the cleaned covariance
+                        _std = np.sqrt(np.diag(pred_cov_ret).clip(min=1e-16))
+                        pred_corr_for_err = np.clip(pred_cov_ret / np.outer(_std, _std), -1.0, 1.0)
+                        np.fill_diagonal(pred_corr_for_err, 1.0)
 
                     # Correlation-space errors (comparable across all models)
                     metrics[model_name]["frob_err"].append(get_frob_err(pred_corr_for_err, true_corr_mat))
@@ -1838,6 +1872,24 @@ if __name__ == "__main__":
         action="store_true",
         default=DEFAULT_USE_VARIANCE_PREDICTOR,
         help="Load a trained VariancePredictor checkpoint (used when --vol_mode variance_predictor)",
+    )
+    parser.add_argument(
+        "--use_eigen_shrinkage",
+        action="store_true",
+        default=DEFAULT_USE_EIGEN_SHRINKAGE,
+        help="Apply learned eigenvalue shrinkage as post-processing on one model's predicted covariance.",
+    )
+    parser.add_argument(
+        "--checkpoint_eigen_shrinkage",
+        type=str,
+        default=DEFAULT_CHECKPOINT_EIGEN_SHRINKAGE,
+        help="Path to a trained EigenShrinkageNet checkpoint.",
+    )
+    parser.add_argument(
+        "--eigen_shrinkage_model",
+        type=str,
+        default="GraphTransformerJoint",
+        help="Name (models-dict key) of the model whose predicted covariance gets eigen-shrinkage post-processing.",
     )
     parser.add_argument(
         "--weight_mode",

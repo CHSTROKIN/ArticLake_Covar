@@ -20,7 +20,7 @@ MIN_VALID_TIME = "2020-01-01"
 # massive rescaling is needed (1.0 = no-op).
 FEATURE_RETURN_SCALE: float = 1.0
 FEATURE_SIZE_SCALE: float = 10.0
-
+CH0_INPUT_SCALE = FEATURE_RETURN_SCALE * 100
 # Basis-point scaling factor: percentage returns are multiplied by this
 # to avoid numerical underflow in neural networks and HY estimation.
 #   R_bps = (P_t - P_{t-1}) / P_{t-1} * 10000

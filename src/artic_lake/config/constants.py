@@ -1,6 +1,6 @@
 # Data Defaults
 DEFAULT_ARROW_PATH = "dataset/*.arrow"
-DEFAULT_ARROW_PATH_2 = "/rds/general/user/hq122/ephemeral/dataset_3"
+DEFAULT_ARROW_PATH_2 = "dataset_2/*.arrow"
 DEFAULT_BAR_SIZE_TRAIN = "5min"
 DEFAULT_BAR_SIZE_BACKTEST = "5min"
 DEFAULT_OUTPUT_DIR = "data_metals"
@@ -16,6 +16,12 @@ TRAIN_END = "2025-12-01"
 TRAIN_TEST_START = "2025-12-02"
 TRAIN_TEST_END = "2026-03-01"
 
+# TRAIN_START = "2022-01-31"
+# TRAIN_END = "2025-10-01"
+
+# TRAIN_TEST_START = "2022-10-03"
+# TRAIN_TEST_END = "2022-12-31"
+
 # Backtest Date Defaults
 
 BACKTEST_TRAIN_START = "2025-09-01"
@@ -23,12 +29,16 @@ BACKTEST_TRAIN_END = "2025-12-01"
 BACKTEST_TEST_START = "2025-12-02"
 BACKTEST_TEST_END = "2026-03-01"
 
+# BACKTEST_TRAIN_START = "2022-05-01"
+# BACKTEST_TRAIN_END = "202-10-01"
+# BACKTEST_TEST_START = "2022-10-03"
+# BACKTEST_TEST_END = "2022-12-31"
 
 # Model Defaults
 DEFAULT_MODEL = "GraphTransformerJoint" # GraphTransformerJointAblationAverage "SimpleNN", "Transformer", "GraphTransformer", "GraphFactorTransformer","GraphTransformerAbalation", "GraphTransformerAbalationAverage", "GraphAblationTransformerAxial", "GraphTransformerDual"
-DEFAULT_HEATMAP_MODEL = ["LS"]
+DEFAULT_HEATMAP_MODEL = []
 DEFAULT_N_METALS = 5
-DEFAULT_N_TENORS = 10
+DEFAULT_N_TENORS = 4
 DEFAULT_N_SPLITS = 10
 
 # Hyperparameters
@@ -52,11 +62,11 @@ DEFAULT_SAE_CHECKPOINT_DIR = "model_weights/sae/sae_expansion32_l10.001.pt"
 # =========================================================================
 DEFAULT_USE_GRAPH_TRANSFORMER = False
 DEFAULT_USE_GRAPH_TRANSFORMER_ABALATION = False
-DEFAULT_USE_GRAPH_TRANSFORMER_ABALATION_AVERAGE = False
+DEFAULT_USE_GRAPH_TRANSFORMER_ABALATION_AVERAGE = True
 DEFAULT_USE_GRAPH_TRANSFORMER_ABALATION_AXIAL = False
 DEFAULT_USE_GRAPH_FACTOR_TRANSFORMER = False
 DEFAULT_USE_GRAPH_TRANSFORMER_DUAL = False
-DEFAULT_USE_TRANSFORMER = False
+DEFAULT_USE_TRANSFORMER = True
 DEFAULT_USE_SIMPLE_NN = False
 DEFAULT_USE_NEURAL_COV = False
 DEFAULT_VOL_MODE = "historical" #joint_variance_predictor, variance_predictor, oracle, historical
@@ -73,9 +83,9 @@ DEFAULT_USE_LS = True
 DEFAULT_USE_QIS = True
 DEFAULT_USE_HIST_AVG_HY = True
 DEFAULT_USE_HIST_AVG_BASIC = True
-DEFAULT_USE_ORACLE_AVG = True
-DEFAULT_USE_PREV_DAY_HY = True
-DEFAULT_USE_IDENTITY = True
+DEFAULT_USE_ORACLE_AVG = False
+DEFAULT_USE_PREV_DAY_HY = False
+DEFAULT_USE_IDENTITY = False
 
 # =========================================================================
 # Backtest: Realized-Kernel (HY-style) Baseline Flags (all default False)
@@ -91,15 +101,17 @@ DEFAULT_USE_QIS_HY       = False
 # =========================================================================
 # Backtest: Neural Model Checkpoint Paths
 # =========================================================================
-DEFAULT_CHECKPOINT_GRAPH_TRANSFORMER = "/rds/general/user/hq122/home/ArticLake_Covar/model_weights/GraphTransformer_w2040_t102_s102_bar5min_m5t10_GMVPortfoliox1.0+FisherZHuberx2.0+EigenvalueBarrierx1.0_20260518_150347_best.pt"
+DEFAULT_CHECKPOINT_GRAPH_TRANSFORMER = "/rds/general/user/hq122/home/ArticLake_Covar/model_weights/GraphTransformer_w2040_t102_s102_bar5min_m5t4_GMVPortfoliox1.0+FisherZHuberx1.0+EigenvalueBarrierx10.0_20260528_203804_last.pt"
 DEFAULT_CHECKPOINT_GRAPH_FACTOR_TRANSFORMER = "/rds/general/user/hq122/home/ArticLake_Covar/model_weights/GraphFactorTransformer_w2040_t102_s102_bar5min_m5t10_Steinx1.0+GMVPortfoliox1.0+EigenvalueBarrierx0.1_20260503_015510_best.pt"
 DEFAULT_CHECKPOINT_GRAPH_TRANSFORMER_ABLATION = ""
-DEFAULT_CHECKPOINT_GRAPH_TRANSFORMER_ABLATION_AVERAGE = "/rds/general/user/hq122/home/ArticLake_Covar/model_weights/GraphTransformerAbalationAverage_w2040_t102_s102_bar5min_m5t10_GMVPortfoliox1.0+FisherZHuberx2.0+EigenvalueBarrierx1.0_20260518_184618_last.pt"
+# DEFAULT_CHECKPOINT_GRAPH_TRANSFORMER_ABLATION_AVERAGE = "/rds/general/user/hq122/home/ArticLake_Covar/model_weights/GraphTransformerAbalationAverage_w2040_t102_s102_bar5min_m5t10_GMVPortfoliox1.0+FisherZHuberx2.0+EigenvalueBarrierx1.0_20260518_184618_last.pt"
+DEFAULT_CHECKPOINT_GRAPH_TRANSFORMER_ABLATION_AVERAGE = "/rds/general/user/hq122/home/ArticLake_Covar/model_weights/GraphTransformerAbalationAverage_w2040_t102_s102_bar5min_m5t4_GMVPortfoliox1.0+FisherZHuberx1.0+EigenvalueBarrierx10.0_20260530_134612_last.pt"
 DEFAULT_CHECKPOINT_GRAPH_TRANSFORMER_ABLATION_AXIAL = "/rds/general/user/hq122/home/ArticLake_Covar/model_weights/GraphAblationTransformerAxial_w2040_t102_s102_bar5min_m5t10_GMVPortfoliox2.0+EigenvalueBarrierx0.25+WeightedOffDiagonalx1.0_20260504_135219_best.pt"
 DEFAULT_CHECKPOINT_GRAPH_TRANSFORMER_DUAL = "/rds/general/user/hq122/home/ArticLake_Covar/model_weights/GraphTransformerDual_w2040_t102_s102_bar5min_m5t10_GMVPortfoliox1.0+FisherZHuberx2.0+EigenvalueBarrierx1.0+DualMatrixx1.0_20260515_212808_last.pt"
 DEFAULT_CHECKPOINT_TRANSFORMER = "model_weights/transformer.pt"
 DEFAULT_CHECKPOINT_SIMPLE_NN = "model_weights/simple_nn.pt"
 DEFAULT_CHECKPOINT_NEURAL_COV = "model_weights/neural_cov.pt"
+
 
 # =========================================================================
 # Backtest: Classical Model Hyperparameters
@@ -117,24 +129,30 @@ DEFAULT_EWMA_ALPHA = 0.94
 # =========================================================================
 # Backtest: Variance Predictor
 # =========================================================================
-DEFAULT_USE_VARIANCE_PREDICTOR = False
-DEFAULT_CHECKPOINT_VARIANCE_PREDICTOR = "/rds/general/user/hq122/home/ArticLake_Covar/model_weights/VariancePredictor_w2040_t102_s102_bar5min_m5t10_None_20260524_182937_best.pt"
+DEFAULT_USE_VARIANCE_PREDICTOR = True
+DEFAULT_CHECKPOINT_VARIANCE_PREDICTOR = "model_weights/VariancePredictor_w2040_t102_s102_bar5min_m5t4_None_20260530_135012_best.pt"
+
+# =========================================================================
+# Backtest: learned eigenvalue shrinkage (post-processing on predicted cov)
+# =========================================================================
+DEFAULT_USE_EIGEN_SHRINKAGE = False
+DEFAULT_CHECKPOINT_EIGEN_SHRINKAGE = "model_weights/eigen_shrinkage_mlp.pt"
 
 # =========================================================================
 # Backtest: GraphTransformerJoint (joint correlation + variance model)
 # =========================================================================
-DEFAULT_USE_GRAPH_TRANSFORMER_JOINT        = False
-DEFAULT_CHECKPOINT_GRAPH_TRANSFORMER_JOINT = "/rds/general/user/hq122/home/ArticLake_Covar/model_weights/GraphTransformerJoint_w2040_t102_s102_bar5min_m5t10_FullCovGMVx5.0+FisherZHuberx5.0+EigenvalueBarrierx1.0+VolQLikex0.2+LogHuberLossx1.0_20260524_211412_last.pt"
-
+DEFAULT_USE_GRAPH_TRANSFORMER_JOINT        = True
+DEFAULT_CHECKPOINT_GRAPH_TRANSFORMER_JOINT = "/rds/general/user/hq122/home/ArticLake_Covar/model_weights/GraphTransformerJoint_w2040_t102_s102_bar5min_m5t4_FullCovGMVx50.0+FisherZHuberx10.0+EigenvalueBarrierx10.0+VolQLikex1.0+LogHuberLossx1.0_20260530_234216_best.pt"
+# DEFAULT_CHECKPOINT_GRAPH_TRANSFORMER_JOINT = "/rds/general/user/hq122/home/ArticLake_Covar/model_weights/GraphTransformerJoint_w2040_t102_s102_bar5min_m5t4_FullCovGMVx50.0+FisherZHuberx10.0+EigenvalueBarrierx1000.0+VolQLikex1.0+LogHuberLossx5.0_20260531_024325_best.pt"
 DEFAULT_USE_GRAPH_TRANSFORMER_JOINT_ABLATION_AVERAGE        = False
-DEFAULT_CHECKPOINT_GRAPH_TRANSFORMER_JOINT_ABLATION_AVERAGE = "/rds/general/user/hq122/home/ArticLake_Covar/model_weights/GraphTransformerJointAblationAverage_w2040_t102_s102_bar5min_m5t10_FullCovGMVx1.0+FisherZHuberx2.0+EigenvalueBarrierx1.0+VolLogMSEx1.0_20260523_024458_last.pt"
+DEFAULT_CHECKPOINT_GRAPH_TRANSFORMER_JOINT_ABLATION_AVERAGE = "/rds/general/user/hq122/home/ArticLake_Covar/model_weights/GraphTransformerJointAblationAverage_w2040_t102_s102_bar5min_m5t10_FullCovGMVx1.0+FisherZHuberx2.0+EigenvalueBarrierx1.0+VolLogMSEx1.0_20260523_024458_best.pt"
 
 # Joint Variance Predictor: uses GraphTransformerJoint's vol head as D_pred source
-DEFAULT_USE_JOINT_VARIANCE_PREDICTOR        = False
+DEFAULT_USE_JOINT_VARIANCE_PREDICTOR        = True
 DEFAULT_CHECKPOINT_JOINT_VARIANCE_PREDICTOR = DEFAULT_CHECKPOINT_GRAPH_TRANSFORMER_JOINT
 
 # =========================================================================
 # Backtest: Portfolio Weight Mode
 # =========================================================================
-DEFAULT_WEIGHT_MODE = "long_short" # "long_only", "short_only", "long_short", "unlimited"
+DEFAULT_WEIGHT_MODE = "long_only" # "long_only", "short_only", "long_short", "unlimited"
 DEFAULT_MAX_LEVERAGE = 5.0

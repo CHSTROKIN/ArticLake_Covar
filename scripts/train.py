@@ -333,9 +333,9 @@ def main(args):
             n_metals=n_metals,
             n_tenors=n_tenors,
             window_size=args.window_size,
-            d_model=64,
-            n_head=4,
-            rank=4,
+            # d_model=64,
+            # n_head=4,
+            # rank=4,
             n_features=n_features,
             device=device,
         )
@@ -373,9 +373,9 @@ def main(args):
             n_metals=n_metals,
             n_tenors=n_tenors,
             window_size=args.window_size,
-            d_model=64,
-            n_head=4,
-            l_max=60,
+            # d_model=64,
+            # n_head=4,
+            # l_max=60,
             n_features=n_features,
             device=device,
         )
@@ -630,14 +630,14 @@ if __name__ == "__main__":
     parser.add_argument("--loss_threshold", type=float, default=0.5, help="Threshold for WeightedOffDiagonal loss")
     parser.add_argument("--active_weight", type=float, default=10.0, help="Weight for active elements in WeightedOffDiagonal loss")
     parser.add_argument("--base_weight", type=float, default=1.0, help="Weight for inactive elements in WeightedOffDiagonal loss")
-    parser.add_argument("--losses", type=str, nargs="+", default=["GMVPortfolio", "FisherZHuber", "EigenvalueBarrier"],
+    parser.add_argument("--losses", type=str, nargs="+", default=["FullCovGMV", "FisherZHuber", "EigenvalueBarrier", "VolQLike", "LogHuberLoss"],
                         metavar="LOSS_NAME",
                         help="Space-separated list of loss names for multi-loss mode. "
                              "Valid: OffDiagonal FisherZHuber Stein WeightedOffDiagonal GMVPortfolio "
                              "EigenvalueBarrier FullCovGMV VolQLike VolLogMSE VolRMSE VolMAE LogHuberLoss."
                              "VolQLike/VolLogMSE/VolRMSE/VolMAE require GraphTransformerJoint (or JointAblationAverage). "
                              "Use with --loss_weights. Takes precedence over --loss.")
-    parser.add_argument("--loss_weights", type=float, nargs="+", default=[1.0, 1.0, 10.0],
+    parser.add_argument("--loss_weights", type=float, nargs="+", default=[50.0, 10.0, 10.0, 1.0, 1.0],
                         metavar="W",
                         help="Space-separated weights for each loss in --losses (same order). Defaults to 1.0 for each.")
 
