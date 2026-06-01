@@ -54,10 +54,15 @@ from artic_lake.models import (
     GraphTransformerDual,
     GraphTransformerJoint,
     GraphTransformerJointAblationAverage,
+    GraphTransformerJointAblationNoAxial,
     EigenShrinkageNet,
     apply_eigen_shrinkage,
 )
-from artic_lake.models.vhar import VHARBaseline
+from artic_lake.models.vhar import VHARBaseline, VHARQBaseline
+from artic_lake.models.harq_drd import HARQDRDBaseline
+from artic_lake.models.semi_har import SemiHARBaseline, SemiVHARBaseline
+from artic_lake.models.mheavy import MHEAVYBaseline
+from artic_lake.models.chol_mf import CholMFBaseline, HARDRDMFBaseline
 from artic_lake.models.average import AverageOracleBaseline, HistoricalAverageBaseline, HistoricalBasicBaseline, PreviousDayHYBaseline, IdentityBaseline
 from artic_lake.models.naive_baseline import MLEBaseline, LSBaseline, QISBaseline
 from artic_lake.models.hy_baselines import (
@@ -140,6 +145,8 @@ from artic_lake.config.constants import (
     DEFAULT_CHECKPOINT_GRAPH_TRANSFORMER_JOINT,
     DEFAULT_USE_GRAPH_TRANSFORMER_JOINT_ABLATION_AVERAGE,
     DEFAULT_CHECKPOINT_GRAPH_TRANSFORMER_JOINT_ABLATION_AVERAGE,
+    DEFAULT_USE_GRAPH_TRANSFORMER_JOINT_NO_AXIAL,
+    DEFAULT_CHECKPOINT_GRAPH_TRANSFORMER_JOINT_NO_AXIAL,
     DEFAULT_USE_JOINT_VARIANCE_PREDICTOR,
     DEFAULT_CHECKPOINT_JOINT_VARIANCE_PREDICTOR,
     DEFAULT_SAE_CHECKPOINT_DIR,
@@ -149,6 +156,13 @@ from artic_lake.config.constants import (
     DEFAULT_CHECKPOINT_GRAPH_TRANSFORMER_DUAL,
     DEFAULT_WEIGHT_MODE,
     DEFAULT_MAX_LEVERAGE,
+    DEFAULT_USE_VHARQ,
+    DEFAULT_USE_HARQ_DRD,
+    DEFAULT_USE_SEMI_HAR,
+    DEFAULT_USE_SEMI_VHAR,
+    DEFAULT_USE_MHEAVY,
+    DEFAULT_USE_CHOL_MF,
+    DEFAULT_USE_HAR_DRD_MF,
 )
 from artic_lake.data.reconstruction import build_reconstruction_matrix
 from artic_lake.data.constants import (
@@ -493,6 +507,38 @@ def build_active_models(args, n_assets, n_metals, n_tenors, window_size, device)
         else:
             logger.warning(f"GraphTransformerJointAblationAverage checkpoint not found at {checkpoint_path}, skipping.")
 
+    if args.use_graph_transformer_joint_no_axial:
+        checkpoint_path = args.checkpoint_graph_transformer_joint_no_axial
+        if checkpoint_path and Path(checkpoint_path).exists():
+            logger.info(f"Loading GraphTransformerJointAblationNoAxial from {checkpoint_path}...")
+            checkpoint = torch.load(checkpoint_path, map_location=device)
+            _validate_checkpoint_params(checkpoint_path, checkpoint, args, "GraphTransformerJointNoAxial", n_assets)
+            state_dict = (
+                checkpoint["model_state_dict"] if "model_state_dict" in checkpoint else checkpoint
+            )
+
+            n_features = 4
+            if "time_encoder.weight_ih_l0" in state_dict:
+                n_features = state_dict["time_encoder.weight_ih_l0"].shape[1]
+
+            model = GraphTransformerJointAblationNoAxial(
+                n_metals=n_metals,
+                n_tenors=n_tenors,
+                window_size=window_size,
+                d_model=64,
+                n_head=4,
+                l_max=60,
+                n_features=n_features,
+                device=device,
+            )
+            model.load_state_dict(state_dict)
+            model.to(device)
+            model.eval()
+            models["GraphTransformerJointNoAxial"] = model
+            logger.info("GraphTransformerJointAblationNoAxial loaded successfully.")
+        else:
+            logger.warning(f"GraphTransformerJointNoAxial checkpoint not found at {checkpoint_path}, skipping.")
+
     if args.use_transformer:
         checkpoint_path = args.checkpoint_transformer
         if checkpoint_path and Path(checkpoint_path).exists():
@@ -592,6 +638,62 @@ def build_active_models(args, n_assets, n_metals, n_tenors, window_size, device)
             long_win=args.vhar_long_win,
         )
         logger.info(f"VHAR baseline activated (short={args.vhar_short_win}, med={args.vhar_med_win}, long={args.vhar_long_win}).")
+
+    if args.use_vharq:
+        models["VHARQ"] = VHARQBaseline(
+            short_win=args.vhar_short_win,
+            med_win=args.vhar_med_win,
+            long_win=args.vhar_long_win,
+        )
+        logger.info(f"VHARQ baseline activated.")
+
+    if args.use_harq_drd:
+        models["HARQ-DRD"] = HARQDRDBaseline(
+            short_win=args.har_short_win,
+            med_win=args.har_med_win,
+            long_win=args.har_long_win,
+        )
+        logger.info(f"HARQ-DRD baseline activated.")
+
+    if args.use_semi_har:
+        models["Semi-HAR"] = SemiHARBaseline(
+            short_win=args.har_short_win,
+            med_win=args.har_med_win,
+            long_win=args.har_long_win,
+        )
+        logger.info(f"Semi-HAR baseline activated.")
+
+    if args.use_semi_vhar:
+        models["Semi-VHAR"] = SemiVHARBaseline(
+            short_win=args.vhar_short_win,
+            med_win=args.vhar_med_win,
+            long_win=args.vhar_long_win,
+        )
+        logger.info(f"Semi-VHAR baseline activated.")
+
+    if args.use_mheavy:
+        models["MHEAVY"] = MHEAVYBaseline(
+            short_win=args.vhar_short_win,
+            med_win=args.vhar_med_win,
+            long_win=args.vhar_long_win,
+        )
+        logger.info(f"MHEAVY baseline activated.")
+
+    if args.use_chol_mf:
+        models["CholMF"] = CholMFBaseline(
+            short_win=args.vhar_short_win,
+            med_win=args.vhar_med_win,
+            long_win=args.vhar_long_win,
+        )
+        logger.info(f"CholMF baseline activated.")
+
+    if args.use_har_drd_mf:
+        models["HAR-DRD-MF"] = HARDRDMFBaseline(
+            short_win=args.har_short_win,
+            med_win=args.har_med_win,
+            long_win=args.har_long_win,
+        )
+        logger.info(f"HAR-DRD-MF baseline activated.")
 
     if args.use_mle:
         models["MLE"] = MLEBaseline()
@@ -853,11 +955,13 @@ def main(args):
     _tr_cache_path = Path(cache_manager.cache_dir) / f"train_returns_{_tr_cache_key}.npz"
 
     _online_refinable = (HARDRDBaseline, VHARBaseline, DCCGARCHBaseline,
-                         HARDRDHYBaseline, VHARHYBaseline, DCCGARCHHYBaseline)
+                         HARDRDHYBaseline, VHARHYBaseline, DCCGARCHHYBaseline,
+                         SemiHARBaseline, SemiVHARBaseline, CholMFBaseline, HARDRDMFBaseline)
 
     needs_returns = any(
         isinstance(m, (DCCGARCHBaseline, HARDRDBaseline, VHARBaseline, HistoricalBasicBaseline,
-                       DCCGARCHHYBaseline, HARDRDHYBaseline, VHARHYBaseline))
+                       DCCGARCHHYBaseline, HARDRDHYBaseline, VHARHYBaseline,
+                       SemiHARBaseline, SemiVHARBaseline, CholMFBaseline, HARDRDMFBaseline))
         for m in models.values()
     )
     if (args.online_refit_interval > 0 or args.dcc_refit_interval > 0) and any(
@@ -947,10 +1051,25 @@ def main(args):
         elif isinstance(model, DCCGARCHHYBaseline) and train_returns is not None:
             model.fit(train_returns)
             logger.info("DCC-GARCH-HY fitted")
+        # New HAR-Q / Semi-HAR family (VHARQBaseline and HARQDRDBaseline inherit from
+        # VHARBaseline / HARDRDBaseline so they are already handled above via isinstance)
+        elif isinstance(model, SemiHARBaseline) and train_returns is not None:
+            model.fit(train_returns)
+            logger.info("Semi-HAR fitted")
+        elif isinstance(model, SemiVHARBaseline) and train_returns is not None:
+            model.fit(train_returns)
+            logger.info("Semi-VHAR fitted")
+        elif isinstance(model, CholMFBaseline) and train_returns is not None:
+            model.fit(train_returns)
+            logger.info("CholMF fitted")
+        elif isinstance(model, HARDRDMFBaseline) and train_returns is not None:
+            model.fit(train_returns)
+            logger.info("HAR-DRD-MF fitted")
     logger.info("Baseline fitting complete.")
 
     # Online re-fit buffer: expanding window of train + test returns seen so far
-    _har_vhar_types = (HARDRDBaseline, VHARBaseline, HARDRDHYBaseline, VHARHYBaseline)
+    _har_vhar_types = (HARDRDBaseline, VHARBaseline, HARDRDHYBaseline, VHARHYBaseline,
+                       SemiHARBaseline, SemiVHARBaseline, CholMFBaseline, HARDRDMFBaseline)
     _dcc_types = (DCCGARCHBaseline, DCCGARCHHYBaseline)
     _has_online_har = (
         args.enable_online_refit
@@ -962,10 +1081,16 @@ def main(args):
         and args.dcc_refit_interval > 0
         and any(isinstance(m, _dcc_types) for m in models.values())
     )
+    # Continuous bps returns buffer (same units as train_returns / targets). Used
+    # both for online re-fit AND as the deep-history source for the HAR/VHAR family
+    # when window_size < long_win, so it must exist even when re-fit is disabled.
+    _needs_returns_buffer = train_returns is not None and (
+        any(isinstance(m, _har_vhar_types) for m in models.values()) or _has_online_dcc
+    )
     online_returns_buffer = None
-    if (_has_online_har or _has_online_dcc) and train_returns is not None:
+    if _needs_returns_buffer:
         online_returns_buffer = train_returns.copy()
-        logger.info(f"Online re-fit enabled. Initial buffer shape: {online_returns_buffer.shape}")
+        logger.info(f"Returns buffer initialized (bps). Initial shape: {online_returns_buffer.shape}")
 
     sample_idx = 0
     ground_truth_corrs_list = []  # For paired heatmaps
@@ -1158,8 +1283,9 @@ def main(args):
 
             # --- Online re-fit: append new bars and re-fit statistical models ---
             if online_returns_buffer is not None:
-                # x_for_baselines feature is return * FEATURE_RETURN_SCALE; divide to recover returns
-                new_bars = x_for_baselines[0, -args.stride:, :].cpu().numpy() / FEATURE_RETURN_SCALE
+                # ch0 (x_for_baselines) is stored as bps_return / CH0_INPUT_SCALE;
+                # multiply by CH0_INPUT_SCALE to recover bps returns (train_returns units).
+                new_bars = x_for_baselines[0, -args.stride:, :].cpu().numpy() * CH0_INPUT_SCALE
                 online_returns_buffer = np.vstack([online_returns_buffer, new_bars])
 
                 if _has_online_har and sample_idx % args.online_refit_interval == 0:
@@ -1179,11 +1305,33 @@ def main(args):
                             except Exception as e:
                                 logger.warning(f"DCC online re-fit failed for {_mn} at step {sample_idx}: {e}")
 
+            # All econometric baselines are calibrated in bps (train_returns units);
+            # recover bps from ch0 (= bps / CH0_INPUT_SCALE) before feeding predict().
+            win_bps = (x_for_baselines[0] * CH0_INPUT_SCALE).cpu().numpy()  # (window, n_assets), bps
+
             # Run inference for all active models
             for model_name, model in models.items():
                 try:
                     # All models should have predict() method returning (batch, n_assets, n_assets)
-                    input_x = x_i if isinstance(model, torch.nn.Module) else x_for_baselines
+                    if isinstance(model, torch.nn.Module):
+                        input_x = x_i                       # neural: keep the trained input scale
+                    elif isinstance(model, _har_vhar_types):
+                        # Deep-history econometric: feed the most-recent long_win bars in bps.
+                        L = model.long_win
+                        if win_bps.shape[0] >= L:
+                            hist = win_bps[-L:]
+                        else:
+                            # window_size < long_win: prepend buffer history to reach long_win
+                            pad_n = L - win_bps.shape[0]
+                            if online_returns_buffer is not None and online_returns_buffer.shape[0] >= pad_n:
+                                pad = online_returns_buffer[-pad_n:]
+                            else:
+                                pad = np.zeros((pad_n, win_bps.shape[1]), dtype=win_bps.dtype)
+                            hist = np.vstack([pad, win_bps])
+                        input_x = torch.from_numpy(hist[None].astype(np.float32))
+                    else:
+                        # Window econometric (QIS/LS/MLE/EWMA/DCC/...): bps window.
+                        input_x = x_for_baselines * CH0_INPUT_SCALE
                     with torch.no_grad():
                         _t0 = time.perf_counter()
                         pred_output = model.predict(input_x)
@@ -1197,9 +1345,15 @@ def main(args):
 
                     is_cov_model = getattr(model, "output_type", "correlation") == "covariance"
                     if is_cov_model:
-                        # pred_raw is in (log_return * FEATURE_RETURN_SCALE)^2 per-bar units;
-                        # scale to (log_return)^2 per target-period units to match true_cov_ret
-                        scale = args.target_size / (FEATURE_RETURN_SCALE ** 2)
+                        # Scale per-bar variance to target-period units to match true_cov_ret.
+                        if isinstance(model, torch.nn.Module):
+                            # Neural cov output is in (return * FEATURE_RETURN_SCALE)^2 per-bar;
+                            # keep the SCALE-aware rescale for the trained-model path.
+                            scale = args.target_size / (FEATURE_RETURN_SCALE ** 2)
+                        else:
+                            # Econometric models now consume bps returns, so pred_raw is
+                            # already per-bar bps^2 — just lift to the target horizon.
+                            scale = args.target_size
                         pred_cov_ret = pred_raw * scale
                         # Back-extract correlation for cross-model comparable error metrics
                         pred_var = np.diag(pred_cov_ret).clip(min=1e-16)
@@ -1209,7 +1363,7 @@ def main(args):
                         pred_corr_for_err = np.clip(pred_corr_for_err, -1.0, 1.0)
                     else:
                         if (
-                            (isinstance(model, GraphTransformerJoint) or isinstance(model, GraphTransformerJointAblationAverage))
+                            (isinstance(model, GraphTransformerJoint) or isinstance(model, GraphTransformerJointAblationAverage) or isinstance(model, GraphTransformerJointAblationNoAxial))
                             and hasattr(model, "last_pred_var")
                             and model.last_pred_var is not None
                         ):
@@ -1645,6 +1799,18 @@ if __name__ == "__main__":
         help="Path to GraphTransformerJointAblationAverage checkpoint",
     )
     parser.add_argument(
+        "--use_graph_transformer_joint_no_axial",
+        action="store_true",
+        default=DEFAULT_USE_GRAPH_TRANSFORMER_JOINT_NO_AXIAL,
+        help="Enable GraphTransformerJointAblationNoAxial model (ablation: no axial transformers)",
+    )
+    parser.add_argument(
+        "--checkpoint_graph_transformer_joint_no_axial",
+        type=str,
+        default=DEFAULT_CHECKPOINT_GRAPH_TRANSFORMER_JOINT_NO_AXIAL,
+        help="Path to GraphTransformerJointAblationNoAxial checkpoint",
+    )
+    parser.add_argument(
         "--use_joint_variance_predictor",
         action="store_true",
         default=DEFAULT_USE_JOINT_VARIANCE_PREDICTOR,
@@ -1801,6 +1967,52 @@ if __name__ == "__main__":
         action="store_true",
         default=DEFAULT_USE_QIS_HY,
         help="Enable QIS-HY baseline (RMT eigenvalue clipping on Realized Kernel covariance)",
+    )
+
+    # =========================================================================
+    # HAR-Q / Semi-HAR Family Flags
+    # =========================================================================
+    parser.add_argument(
+        "--use_vharq",
+        action="store_true",
+        default=DEFAULT_USE_VHARQ,
+        help="Enable VHARQ baseline (VHAR + per-pair quarticity adjustment, Bollerslev et al. 2018)",
+    )
+    parser.add_argument(
+        "--use_harq_drd",
+        action="store_true",
+        default=DEFAULT_USE_HARQ_DRD,
+        help="Enable HARQ-DRD baseline (HAR-DRD + global quarticity scalar, Bollerslev et al. 2018)",
+    )
+    parser.add_argument(
+        "--use_semi_har",
+        action="store_true",
+        default=DEFAULT_USE_SEMI_HAR,
+        help="Enable Semi-HAR baseline (global OLS on semi-covariance decomposition, Bollerslev et al. 2020)",
+    )
+    parser.add_argument(
+        "--use_semi_vhar",
+        action="store_true",
+        default=DEFAULT_USE_SEMI_VHAR,
+        help="Enable Semi-VHAR baseline (per-pair element-wise semi-covariance HAR)",
+    )
+    parser.add_argument(
+        "--use_mheavy",
+        action="store_true",
+        default=DEFAULT_USE_MHEAVY,
+        help="Enable simplified MHEAVY baseline (HAR-RV variance + VHAR correlation, Noureldin et al. 2012)",
+    )
+    parser.add_argument(
+        "--use_chol_mf",
+        action="store_true",
+        default=DEFAULT_USE_CHOL_MF,
+        help="Enable CholMF baseline (Cholesky-PCA factor HAR model)",
+    )
+    parser.add_argument(
+        "--use_har_drd_mf",
+        action="store_true",
+        default=DEFAULT_USE_HAR_DRD_MF,
+        help="Enable HAR-DRD-MF baseline (semi-cov HAR-DRD + Cholesky matrix factor)",
     )
 
     # =========================================================================
