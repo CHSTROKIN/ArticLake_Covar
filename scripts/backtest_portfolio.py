@@ -79,6 +79,7 @@ from artic_lake.data.constants import FEATURE_RETURN_SCALE, RETURN_BPS_SCALE, bu
 from artic_lake.config.constants import (
     DEFAULT_ARROW_PATH,
     BACKTEST_ARROW_PATH,
+    BACKTEST_TEST_ARROW_PATH,
     DEFAULT_BAR_SIZE_BACKTEST,
     BACKTEST_TRAIN_START,
     BACKTEST_TRAIN_END,
@@ -785,7 +786,10 @@ def main(args):
         train_arrow_path = str(Path(train_arrow_path) / "*.arrow")
         logger.info(f"train_arrow_path resolved to: {train_arrow_path}")
 
-    test_arrow_path = train_arrow_path
+    test_arrow_path = args.test_arrow_path
+    if Path(test_arrow_path).is_dir():
+        test_arrow_path = str(Path(test_arrow_path) / "*.arrow")
+        logger.info(f"test_arrow_path resolved to: {test_arrow_path}")
 
     fetcher = ArrowDataFetcher(
         data_path=train_arrow_path, max_tenors=args.n_tenors, n_levels=args.n_levels
@@ -1726,6 +1730,16 @@ if __name__ == "__main__":
             "Glob pattern or directory for Arrow data files. "
             "Pass a directory (e.g. dataset_2) to auto-expand to dataset_2/*.arrow. "
             f"Alternative dataset pattern: {DEFAULT_ARROW_PATH_2}"
+        ),
+    )
+    parser.add_argument(
+        "--test_arrow_path",
+        type=str,
+        default=BACKTEST_TEST_ARROW_PATH,
+        help=(
+            "Glob pattern or directory for the TEST dataloader's Arrow files. "
+            "Set to a different folder than --arrow_path to source the test split "
+            "from a separate dataset. Defaults to the train arrow path."
         ),
     )
     parser.add_argument("--bar_size", type=str, default=DEFAULT_BAR_SIZE_BACKTEST)
