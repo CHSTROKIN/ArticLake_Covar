@@ -261,16 +261,69 @@ class HayashiYoshidaEstimator:
         return float(np.clip(numerator / frob_diff_sq, 0.0, 1.0))
 
     @staticmethod
+    def _nearest_psd_projection(
+        mat: np.ndarray,
+        rel_epsilon: float = 1e-8,
+        max_iter: int = 100,
+        tol: float = 1e-8,
+    ) -> np.ndarray:
+        """Higham (2002) alternating-projections nearest-PSD matrix, preserving
+        the input diagonal via Dykstra's correction.
+
+        Iterate: (1) project onto the PSD cone by clipping eigenvalues at
+        max_eig * rel_epsilon (tiny positive -> stays invertible); (2) project
+        onto the fixed-diagonal set by resetting the diagonal to the input's.
+        The Dykstra term ``dS`` keeps the iteration converging to the Frobenius
+        projection onto the intersection. Linear convergence, O(N^3)/iter.
+
+        The fixed diagonal is floored at a tiny positive value: a PSD matrix must
+        have a nonnegative diagonal, so pinning it to a negative variance would
+        make the {PSD} ∩ {fixed-diagonal} intersection empty and the result
+        non-PSD. For valid covariances (diag >= 0) the floor is a no-op.
+        """
+        mat = (mat + mat.T) / 2.0
+        diag = np.diag(mat)
+        scale = max(float(np.abs(diag).max()), 1e-16)
+        target_diag = np.maximum(diag, scale * rel_epsilon)
+        Y = mat.copy()
+        dS = np.zeros_like(mat)
+        for _ in range(max_iter):
+            R = Y - dS                              # Dykstra-corrected input
+            w, V = np.linalg.eigh((R + R.T) / 2.0)
+            max_eig = max(float(w.max()), 1e-16)
+            w = np.maximum(w, max_eig * rel_epsilon)
+            X = V @ np.diag(w) @ V.T                # PSD-cone projection
+            dS = X - R                              # update correction
+            Y_new = X.copy()
+            np.fill_diagonal(Y_new, target_diag)    # fixed-diagonal projection
+            denom = np.linalg.norm(Y, ord="fro")
+            rel_change = np.linalg.norm(Y_new - Y, ord="fro") / max(denom, 1e-16)
+            Y = Y_new
+            if rel_change < tol:
+                break
+        return Y
+
+    @staticmethod
     def make_psd(cov_mat: np.ndarray, rel_epsilon: float = 1e-8, method: str = "clip") -> np.ndarray:
         """Project a symmetric matrix onto the PSD cone.
 
-        method="clip"    : floor eigenvalues at max_eig * rel_epsilon. This pins
-                           the condition number κ at 1/rel_epsilon, which leaves
-                           the downstream GMV inverse numerically unstable
-                           (the optimiser loads onto the floored null directions).
-        method="clip_lw" : clip, then apply analytic Ledoit-Wolf shrinkage toward
-                           μI. Guarantees PSD *and* controls κ; α adapts per
-                           matrix to how ill-conditioned the clipped result is.
+        method="clip"       : floor eigenvalues at max_eig * rel_epsilon. This
+                              pins the condition number κ at 1/rel_epsilon, which
+                              leaves the downstream GMV inverse numerically
+                              unstable (the optimiser loads onto the floored null
+                              directions).
+        method="clip_lw"    : clip, then apply analytic Ledoit-Wolf shrinkage
+                              toward μI. Guarantees PSD *and* controls κ; α adapts
+                              per matrix to how ill-conditioned the clipped result
+                              is.
+        method="nearest"    : Higham alternating-projections (Dykstra) nearest-PSD
+                              matrix. Unlike clip, it restores the input diagonal
+                              (variances) each iteration, returning the
+                              Frobenius-nearest PSD matrix with the original
+                              variances preserved.
+        method="ls_nearest" : linear (Ledoit-Wolf) shrinkage toward μI first, then
+                              the "nearest" projection on the shrunk matrix. The
+                              diagonal is pinned to the *shrunk* variances.
         """
         cov_mat = (cov_mat + cov_mat.T) / 2.0
         eigenvalues, eigenvectors = np.linalg.eigh(cov_mat)
@@ -286,6 +339,14 @@ class HayashiYoshidaEstimator:
             alpha = HayashiYoshidaEstimator._lw_analytic_alpha(psd_cov)
             mu = np.trace(psd_cov) / n
             return (1.0 - alpha) * psd_cov + alpha * mu * np.eye(n)
+        if method == "nearest":
+            return HayashiYoshidaEstimator._nearest_psd_projection(cov_mat, rel_epsilon)
+        if method == "ls_nearest":
+            n = cov_mat.shape[0]
+            alpha = HayashiYoshidaEstimator._lw_analytic_alpha(cov_mat)
+            mu = np.trace(cov_mat) / n
+            shrunk = (1.0 - alpha) * cov_mat + alpha * mu * np.eye(n)
+            return HayashiYoshidaEstimator._nearest_psd_projection(shrunk, rel_epsilon)
         raise ValueError(f"unknown make_psd method: {method!r}")
         
 

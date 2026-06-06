@@ -470,8 +470,8 @@ def build_active_models(args, n_assets, n_metals, n_tenors, window_size, device)
             model.load_state_dict(state_dict)
             model.to(device)
             model.eval()
-            models["GraphTransformerJoint"] = model
-            logger.info("GraphTransformerJoint loaded successfully.")
+            models["PairwiseAxialTransformers"] = model
+            logger.info("PairwiseAxialTransformers loaded successfully.")
         else:
             logger.warning(f"GraphTransformerJoint checkpoint not found at {checkpoint_path}, skipping.")
 
@@ -502,8 +502,8 @@ def build_active_models(args, n_assets, n_metals, n_tenors, window_size, device)
             model.load_state_dict(state_dict)
             model.to(device)
             model.eval()
-            models["GraphTransformerJointAblationAverage"] = model
-            logger.info("GraphTransformerJointAblationAverage loaded successfully.")
+            models["PAT-AblationAverage"] = model
+            logger.info("PAT-AblationAverage loaded successfully.")
         else:
             logger.warning(f"GraphTransformerJointAblationAverage checkpoint not found at {checkpoint_path}, skipping.")
 
@@ -534,8 +534,8 @@ def build_active_models(args, n_assets, n_metals, n_tenors, window_size, device)
             model.load_state_dict(state_dict)
             model.to(device)
             model.eval()
-            models["GraphTransformerJointNoAxial"] = model
-            logger.info("GraphTransformerJointAblationNoAxial loaded successfully.")
+            models["PAT-NoAxial"] = model
+            logger.info("PAT-NoAxial loaded successfully.")
         else:
             logger.warning(f"GraphTransformerJointNoAxial checkpoint not found at {checkpoint_path}, skipping.")
 
@@ -784,13 +784,7 @@ def main(args):
         train_arrow_path = str(Path(train_arrow_path) / "*.arrow")
         logger.info(f"train_arrow_path resolved to: {train_arrow_path}")
 
-    # Test uses dataset_2/ when test period pre-dates 2023
-    test_year = int(args.test_start.split("-")[0])
-    if test_year < 2023:
-        test_arrow_path = "dataset_2/*.arrow"
-        logger.info(f"test_start={args.test_start} is before 2023 — using dataset_2 for test set")
-    else:
-        test_arrow_path = train_arrow_path
+    test_arrow_path = train_arrow_path
 
     fetcher = ArrowDataFetcher(
         data_path=train_arrow_path, max_tenors=args.n_tenors, n_levels=args.n_levels
@@ -1108,7 +1102,7 @@ def main(args):
     for model_name in models.keys():
         metrics[model_name] = {
             "vars": [], "rets": [], "weights": [],
-            "frob_err": [], "rmse_err": [], "cov_rmse_err": [],
+            "frob_err": [], "rmse_err": [], "cov_frob_err": [], "cov_rmse_err": [],
             "predicted_covs": [], "predicted_corrs": [],
         }
 
@@ -1345,15 +1339,18 @@ def main(args):
 
                     is_cov_model = getattr(model, "output_type", "correlation") == "covariance"
                     if is_cov_model:
-                        # Scale per-bar variance to target-period units to match true_cov_ret.
+                        # Keep cov-model output PER-BAR bps^2 so it matches
+                        # true_cov_ret (processor divides the HY cov by
+                        # target_horizon) and the correlation-model path (per-bar
+                        # D_pred). Do NOT lift by target_size here — that put cov
+                        # models ~target_horizon× above the truth and inflated
+                        # cov_frob_err / cov_rmse_err by the same factor.
                         if isinstance(model, torch.nn.Module):
-                            # Neural cov output is in (return * FEATURE_RETURN_SCALE)^2 per-bar;
-                            # keep the SCALE-aware rescale for the trained-model path.
-                            scale = args.target_size / (FEATURE_RETURN_SCALE ** 2)
+                            # Neural cov output is in (return * FEATURE_RETURN_SCALE)^2 per-bar.
+                            scale = 1.0 / (FEATURE_RETURN_SCALE ** 2)
                         else:
-                            # Econometric models now consume bps returns, so pred_raw is
-                            # already per-bar bps^2 — just lift to the target horizon.
-                            scale = args.target_size
+                            # Econometric models consume bps returns → pred_raw already per-bar bps^2.
+                            scale = 1.0
                         pred_cov_ret = pred_raw * scale
                         # Back-extract correlation for cross-model comparable error metrics
                         pred_var = np.diag(pred_cov_ret).clip(min=1e-16)
@@ -1362,16 +1359,11 @@ def main(args):
                         np.fill_diagonal(pred_corr_for_err, 1.0)
                         pred_corr_for_err = np.clip(pred_corr_for_err, -1.0, 1.0)
                     else:
-                        if (
-                            (isinstance(model, GraphTransformerJoint) or isinstance(model, GraphTransformerJointAblationAverage) or isinstance(model, GraphTransformerJointAblationNoAxial))
-                            and hasattr(model, "last_pred_var")
-                            and model.last_pred_var is not None
-                        ):
-                            _joint_vol = model.last_pred_var.cpu().numpy()[0]
-                            _joint_vol = np.clip(_joint_vol, a_min=1e-8, a_max=None)
-                            _D = np.diag(_joint_vol)
-                        else:
-                            _D = D_pred
+                        # Pure correlation models (no own variance head): build
+                        # covariance from the external D_pred (vol_mode source).
+                        # The joint PAT models are now output_type="covariance"
+                        # and handled above with their OWN variance head.
+                        _D = D_pred
                         pred_cov_ret = _D @ pred_raw @ _D
                         pred_corr_for_err = pred_raw
 
@@ -1389,10 +1381,9 @@ def main(args):
                     # Correlation-space errors (comparable across all models)
                     metrics[model_name]["frob_err"].append(get_frob_err(pred_corr_for_err, true_corr_mat))
                     metrics[model_name]["rmse_err"].append(get_rmse_err(pred_corr_for_err, true_corr_mat))
-                    # Covariance-space RMSE (all elements including diagonal)
-                    metrics[model_name]["cov_rmse_err"].append(
-                        np.sqrt(np.mean((pred_cov_ret - true_cov_ret) ** 2))
-                    )
+                    # Covariance-space errors (Frobenius + off-diagonal RMSE)
+                    metrics[model_name]["cov_frob_err"].append(get_frob_err(pred_cov_ret, true_cov_ret))
+                    metrics[model_name]["cov_rmse_err"].append(get_rmse_err(pred_cov_ret, true_cov_ret))
 
                     # Save predictions for any model requested via --heatmap_models
                     if model_name in heatmap_model_set:
@@ -1455,15 +1446,15 @@ def main(args):
     # Determine all strategies (ground truth, all models, equal weight)
     all_strategies = ["ground_truth"] + sorted(list(models.keys())) + ["equal_weight"]
 
-    # ── Table 1: Portfolio metrics + correlation-space errors ────────────────
-    print("\n" + "=" * 100)
-    print("BACKTEST RESULTS — Table 1: Portfolio Metrics & Correlation-Space Errors")
-    print("=" * 100)
+    # ── Table 1: Portfolio metrics + covariance-space errors ─────────────────
+    print("\n" + "=" * 115)
+    print("BACKTEST RESULTS — Table 1: Portfolio Metrics & Covariance-Space Errors")
+    print("=" * 115)
     print(
         f"{'Strategy':<24} | {'Mean Var (Risk)':<20} | {'Mean Return':<20} "
-        f"| {'Avg Frob Err':<14} | {'Avg RMSE Err':<14}"
+        f"| {'Avg Cov Frob':<14} | {'Avg Cov RMSE':<14} | {'Output Type':<12}"
     )
-    print("-" * 100)
+    print("-" * 115)
 
     for strategy in all_strategies:
         if strategy not in metrics:
@@ -1473,41 +1464,14 @@ def main(args):
         mean_ret = np.nanmean(metrics[strategy]["rets"])
 
         frob_str = (
-            f"{np.nanmean(metrics[strategy]['frob_err']):.6f}"
-            if metrics[strategy].get("frob_err") else "N/A"
+            f"{np.nanmean(metrics[strategy]['cov_frob_err']):.6f}"
+            if metrics[strategy].get("cov_frob_err") else "N/A"
         )
         rmse_str = (
-            f"{np.nanmean(metrics[strategy]['rmse_err']):.6f}"
-            if metrics[strategy].get("rmse_err") else "N/A"
+            f"{np.nanmean(metrics[strategy]['cov_rmse_err']):.6f}"
+            if metrics[strategy].get("cov_rmse_err") else "N/A"
         )
 
-        label = strategy
-        if strategy == "OracleAvg":
-            label = f"{strategy} (upper bound)"
-        elif strategy in ("HistAvgHY", "HistAvgBasic"):
-            label = f"{strategy} (legal baseline)"
-
-        print(
-            f"{label:<24} | {mean_var:<20.6e} | {mean_ret:<20.6e} "
-            f"| {frob_str:<14} | {rmse_str:<14}"
-        )
-
-    print("=" * 100)
-
-    # ── Table 2: Covariance-space RMSE ───────────────────────────────────────
-    print("\n" + "=" * 70)
-    print("BACKTEST RESULTS — Table 2: Covariance-Space RMSE")
-    print("  (corr models: D_pred @ corr @ D_pred vs true_cov_ret)")
-    print("  (cov  models: direct prediction vs true_cov_ret)")
-    print("=" * 70)
-    print(f"{'Strategy':<24} | {'Cov-RMSE':<14} | {'Output Type':<12}")
-    print("-" * 70)
-
-    for strategy in all_strategies:
-        if strategy not in metrics or not metrics[strategy].get("cov_rmse_err"):
-            continue
-
-        cov_rmse_str = f"{np.nanmean(metrics[strategy]['cov_rmse_err']):.6e}"
         model_obj = models.get(strategy)
         out_type = getattr(model_obj, "output_type", "correlation") if model_obj else "—"
 
@@ -1517,7 +1481,34 @@ def main(args):
         elif strategy in ("HistAvgHY", "HistAvgBasic"):
             label = f"{strategy} (legal baseline)"
 
-        print(f"{label:<24} | {cov_rmse_str:<14} | {out_type:<12}")
+        print(
+            f"{label:<24} | {mean_var:<20.6e} | {mean_ret:<20.6e} "
+            f"| {frob_str:<14} | {rmse_str:<14} | {out_type:<12}"
+        )
+
+    print("=" * 115)
+
+    # ── Table 2: Correlation-space errors ────────────────────────────────────
+    print("\n" + "=" * 70)
+    print("BACKTEST RESULTS — Table 2: Correlation-Space Errors")
+    print("=" * 70)
+    print(f"{'Strategy':<24} | {'Avg Frob Err':<14} | {'Avg RMSE Err (off-diag)':<24}")
+    print("-" * 70)
+
+    for strategy in all_strategies:
+        if strategy not in metrics or not metrics[strategy].get("frob_err"):
+            continue
+
+        frob_str = f"{np.nanmean(metrics[strategy]['frob_err']):.6f}"
+        rmse_str = f"{np.nanmean(metrics[strategy]['rmse_err']):.6f}"
+
+        label = strategy
+        if strategy == "OracleAvg":
+            label = f"{strategy} (upper bound)"
+        elif strategy in ("HistAvgHY", "HistAvgBasic"):
+            label = f"{strategy} (legal baseline)"
+
+        print(f"{label:<24} | {frob_str:<14} | {rmse_str:<24}")
 
     print("=" * 70)
 
@@ -2100,7 +2091,7 @@ if __name__ == "__main__":
     parser.add_argument(
         "--eigen_shrinkage_model",
         type=str,
-        default="GraphTransformerJoint",
+        default="PairwiseAxialTransformers",
         help="Name (models-dict key) of the model whose predicted covariance gets eigen-shrinkage post-processing.",
     )
     parser.add_argument(

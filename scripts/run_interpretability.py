@@ -184,30 +184,75 @@ def main(args):
             sae.to(device)
             sae.eval()
 
-            # Collect Z, market observables, and target Y in a single pass
+            # Collect Z activations + market observables + target Y in a single pass.
+            # Feature layout (see data/processor.py):
+            #   0: mid_price return  (stored / 100  → ×100 = true %-return)
+            #   1: bestBidSize       (stored / 10)
+            #   2: bestOfferSize     (stored / 10)
+            #   3: OFI               (already in [-1, 1])
+            #   4: rel_spread        (stored / 3e-2 → ×3e-2 = true spread)
+            #   5: micro_dev         (stored / 1.2e-2)
+            #   6+: order-book depth levels
+            _RETURN_SCALE = 100.0       # x[...,0] * _RETURN_SCALE = % return
+            _SPREAD_SCALE = 3e-2        # x[...,4] * _SPREAD_SCALE = relative spread
+
             collector = ZCollector(model, n_assets=n_assets, d_model=model.d_model)
             model.eval()
-            obs_vols, obs_spreads, obs_corrs = [], [], []
+            obs = {k: [] for k in [
+                "realized_vol",        # cross-asset mean realized vol (true scale)
+                "ofi_mean",            # mean order-flow imbalance (directional pressure)
+                "rel_spread_mean",     # mean relative bid-ask spread (liquidity)
+                "book_imbalance",      # (bid_sz - offer_sz)/(bid_sz + offer_sz) (buy/sell pressure)
+                "corr_dispersion",     # std of off-diagonal target corr (market differentiation)
+                "micro_dev_abs_mean",  # mean |micro-price deviation| (price discovery)
+            ]}
             _eye = torch.eye(n_assets, dtype=torch.bool)
             y_accum = None
+
             with torch.no_grad():
                 count = 0
                 for batch in interp_loader:
                     if count >= args.n_samples:
                         break
-                    x = batch[0].to(device)
-                    y = batch[1]  # [B, N, N] target correlations
+                    x = batch[0].to(device)   # [B, T, N, F]
+                    y = batch[1]               # [B, N, N]
+                    b = x.shape[0]
 
                     model(x)
 
-                    obs_vols.extend(x[:, :, :, 0].std(dim=1).mean(dim=-1).tolist())
-                    if x.shape[-1] >= 3:
-                        obs_spreads.extend(
-                            (x[:, :, :, 2] - x[:, :, :, 1]).abs().mean(dim=(1, 2)).tolist()
+                    ret = x[:, :, :, 0] * _RETURN_SCALE          # [B, T, N] true %-returns
+                    obs["realized_vol"].extend(
+                        ret.std(dim=1).mean(dim=-1).tolist()      # scalar per sample
+                    )
+                    if x.shape[-1] > 3:
+                        obs["ofi_mean"].extend(
+                            x[:, :, :, 3].mean(dim=(1, 2)).tolist()
+                        )
+                        spread = x[:, -1, :, 4] * _SPREAD_SCALE  # last bar, [B, N]
+                        obs["rel_spread_mean"].extend(spread.mean(dim=-1).tolist())
+                    else:
+                        obs["ofi_mean"].extend([0.0] * b)
+                        obs["rel_spread_mean"].extend([0.0] * b)
+
+                    if x.shape[-1] > 2:
+                        bid_sz = x[:, -1, :, 1].abs() + 1e-8     # [B, N]
+                        off_sz = x[:, -1, :, 2].abs() + 1e-8
+                        obs["book_imbalance"].extend(
+                            ((bid_sz - off_sz) / (bid_sz + off_sz)).mean(dim=-1).tolist()
                         )
                     else:
-                        obs_spreads.extend([0.0] * x.shape[0])
-                    obs_corrs.extend(y[:, ~_eye].mean(dim=-1).tolist())
+                        obs["book_imbalance"].extend([0.0] * b)
+
+                    if x.shape[-1] > 5:
+                        obs["micro_dev_abs_mean"].extend(
+                            x[:, -1, :, 5].abs().mean(dim=-1).tolist()
+                        )
+                    else:
+                        obs["micro_dev_abs_mean"].extend([0.0] * b)
+
+                    # Correlation dispersion: how much assets diverge from each other
+                    off_diag = y[:, ~_eye]                        # [B, N*(N-1)]
+                    obs["corr_dispersion"].extend(off_diag.std(dim=-1).tolist())
 
                     y_np = y.numpy()
                     y_accum = y_np.mean(axis=0) if y_accum is None else y_accum + y_np.mean(axis=0)
@@ -216,11 +261,7 @@ def main(args):
             collector.remove()
             z_data = collector.get_data()  # [M, N, N, D]
             mean_y = y_accum / count if count > 0 else None
-            observables = {
-                "realized_vol_mean": np.array(obs_vols),
-                "bid_ask_imbalance": np.array(obs_spreads),
-                "cross_asset_corr_mean": np.array(obs_corrs),
-            }
+            observables = {k: np.array(v) for k, v in obs.items()}
 
             sae_dir = out_dir / "sae"
             sae_dir.mkdir(parents=True, exist_ok=True)
@@ -252,17 +293,34 @@ def main(args):
             # Causal ablation — which neurons causally shift C when silenced?
             logger.info("SAE: running causal neuron ablation for top-20 neurons...")
             top20 = [int(i) for i in np.argsort(freq)[-20:][::-1]]
-            impacts, mean_c_base = interp.neuron_causal_impact(
+            impacts, mean_c_base, mean_c_after = interp.neuron_causal_impact(
                 sae, model, z_data, neuron_indices=top20,
                 batch_size=args.batch_size, device=device,
             )
             interp.plot_neuron_causal_impact(
                 impacts, top20, available_assets, sae_dir,
-                mean_y=mean_y, mean_c_base=mean_c_base,
+                mean_y=mean_y, mean_c_base=mean_c_base, mean_c_after=mean_c_after,
             )
             best_ki = int(np.argmax(impacts.sum(axis=(1, 2))))
             logger.info(f"SAE: most causally impactful neuron = #{top20[best_ki]} "
                         f"(total |ΔC|={impacts[best_ki].sum():.4f})")
+
+            # Group silencing — silence a user-specified set of neurons together and
+            # compare hy_true_y / pred_y / y_after / delta_y side by side.
+            if args.silence_neurons:
+                silence = [int(k) for k in args.silence_neurons]
+                logger.info(f"SAE: silencing neuron group {silence} simultaneously...")
+                s_base, s_after, s_delta = interp.silence_neurons(
+                    sae, model, z_data, neuron_indices=silence,
+                    batch_size=args.batch_size, device=device,
+                )
+                save_path = interp.plot_silenced_neurons(
+                    silence, available_assets, sae_dir,
+                    mean_y=mean_y, mean_c_base=s_base,
+                    mean_c_after=s_after, mean_delta=s_delta,
+                )
+                logger.info(f"SAE: silenced-group comparison saved to {save_path} "
+                            f"(mean |delta_y|={np.abs(s_delta).mean():.4f})")
 
     # =========================================================================
     # Module 4: Gradient Attribution
@@ -319,8 +377,16 @@ if __name__ == "__main__":
     parser.add_argument(
         "--sae_checkpoint",
         type=str,
-        default="/rds/general/user/hq122/home/ArticLake_Covar/model_weights/sae/sae_expansion32_l10.001.pt/sae_expansion32_l10.001.pt",
+        default="/rds/general/user/hq122/home/ArticLake_Covar/model_weights/sae/sae_expansion32_l10.001.pt/sae_expansion16_l10.01.pt",
         help="Path to trained SAE checkpoint (required when 'sae' in --modules)",
+    )
+    parser.add_argument(
+        "--silence_neurons",
+        type=int,
+        nargs="+",
+        default=[86, 637],
+        help="SAE neuron indices to silence together (group ablation). Produces a "
+             "4-panel hy_true_y / pred_y / y_after / delta_y comparison.",
     )
     parser.add_argument("--n_samples", type=int, default=500,
                         help="Number of batches to process per module")
