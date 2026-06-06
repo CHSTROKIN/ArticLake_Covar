@@ -362,11 +362,14 @@ def plot_error_metrics(metrics, active_models, out_dir, args):
 
     if args.plot_errors:
         fig_err, axes_err = plt.subplots(2, 1, figsize=(12, 10))
-        
+
+        colors, styles = _make_strategy_styles(active_models)
         for strat in active_models:
             if strat in metrics and "frob_err" in metrics[strat] and len(metrics[strat]["frob_err"]) > 0:
-                axes_err[0].plot(metrics[strat]["frob_err"], label=strat, alpha=0.8)
-                axes_err[1].plot(metrics[strat]["rmse_err"], label=strat, alpha=0.8)
+                axes_err[0].plot(metrics[strat]["frob_err"], label=strat, alpha=0.8,
+                                 color=colors[strat], linestyle=styles[strat])
+                axes_err[1].plot(metrics[strat]["rmse_err"], label=strat, alpha=0.8,
+                                 color=colors[strat], linestyle=styles[strat])
 
         axes_err[0].set_title("Covariance Prediction Frobenius Error Over Time")
         axes_err[0].set_ylabel("Frobenius Norm")
@@ -387,16 +390,48 @@ def plot_error_metrics(metrics, active_models, out_dir, args):
         plt.close(fig_err)
 
 
-def _make_strategy_colors(strategies):
-    """Return a dict mapping strategy name → color using tab10 palette."""
+def _distinct_palette(n):
+    """Return n visually distinct RGBA colors.
+
+    Combines tab20 + tab20b + tab20c (60 strong, well-separated colors). If more
+    than 60 are needed, falls back to evenly-spaced samples of nipy_spectral so
+    the colors stay maximally spread for the actual count.
+    """
     import matplotlib.pyplot as plt
-    fixed = {"ground_truth": "green", "equal_weight": "red"}
-    dynamic = [s for s in strategies if s not in fixed]
-    cmap = plt.get_cmap("tab10")
-    color_map = {**fixed}
+    base = []
+    for name in ("tab20", "tab20b", "tab20c"):
+        cmap = plt.get_cmap(name)
+        base.extend(cmap(i) for i in range(cmap.N))
+    if n > len(base):
+        spec = plt.get_cmap("nipy_spectral")
+        return [spec(i / max(n - 1, 1)) for i in range(n)]
+    return base[:n]
+
+
+def _make_strategy_styles(strategies):
+    """Return (color_map, style_map) for clearly distinguishable lines.
+
+    Each dynamic strategy gets a distinct color from a 60-color palette plus a
+    rotating linestyle, so even strategies whose colors land close together
+    remain separable by their dash pattern. ground_truth/equal_weight keep
+    their conventional green/red solid lines.
+    """
+    fixed_colors = {"ground_truth": "green", "equal_weight": "red"}
+    fixed_styles = {"ground_truth": "-", "equal_weight": "-"}
+    dynamic = [s for s in strategies if s not in fixed_colors]
+    palette = _distinct_palette(len(dynamic))
+    linestyles = ["-", "--", "-.", ":"]
+    color_map = {**fixed_colors}
+    style_map = {**fixed_styles}
     for i, s in enumerate(dynamic):
-        color_map[s] = cmap(i % 10)
-    return color_map
+        color_map[s] = palette[i]
+        style_map[s] = linestyles[i % len(linestyles)]
+    return color_map, style_map
+
+
+def _make_strategy_colors(strategies):
+    """Backward-compatible wrapper returning only the color map."""
+    return _make_strategy_styles(strategies)[0]
 
 
 def plot_returns_and_variance(metrics, active_models, out_dir, args, n_test_samples):
@@ -411,30 +446,39 @@ def plot_returns_and_variance(metrics, active_models, out_dir, args, n_test_samp
     valid_strategies = [k for k in all_strategies
                         if k in metrics and isinstance(metrics[k], dict)
                         and "rets" in metrics[k] and len(metrics[k]["rets"]) > 0]
-    colors = _make_strategy_colors(valid_strategies)
+    colors, styles = _make_strategy_styles(valid_strategies)
 
     fig, axes = plt.subplots(2, 1, figsize=(12, 10))
 
     for strategy in valid_strategies:
         rets = np.array(metrics[strategy]["rets"])
-        cum_rets = np.cumprod(1 + rets) - 1
-        axes[0].plot(cum_rets, label=strategy, color=colors[strategy])
+        # rets are per-step portfolio returns in bps; accumulate additively so
+        # the curve stays in bps (geometric cumprod would treat 5 bps as +500%).
+        cum_rets = np.cumsum(rets)
+        axes[0].plot(cum_rets, label=strategy, color=colors[strategy],
+                     linestyle=styles[strategy])
 
-    axes[0].set_title("Cumulative Portfolio Returns Out-of-Sample")
-    axes[0].set_ylabel("Cumulative Return")
+    axes[0].set_title("Cumulative Portfolio P&L Out-of-Sample")
+    axes[0].set_ylabel("Cumulative Return (bps)")
     axes[0].set_xlabel("Test Steps")
-    axes[0].legend()
     axes[0].grid(True, alpha=0.3)
 
     for strategy in valid_strategies:
         axes[1].plot(metrics[strategy]["vars"], label=strategy,
-                     color=colors[strategy], alpha=0.7)
+                     color=colors[strategy], linestyle=styles[strategy], alpha=0.7)
 
     axes[1].set_title("Portfolio Variance (Risk) Out-of-Sample")
-    axes[1].set_ylabel("Variance")
+    axes[1].set_ylabel("Variance (bps²)")
     axes[1].set_xlabel("Test Steps")
-    axes[1].legend()
     axes[1].grid(True, alpha=0.3)
+
+    # Pin both legends to the same explicit, out-of-axes location so the two
+    # panels stay visually consistent. The default loc="best" let matplotlib
+    # choose independently per axis, dropping the P&L legend into the middle of
+    # the curves while the variance legend sat in a clean corner.
+    for ax in axes:
+        ax.legend(loc="center left", bbox_to_anchor=(1.01, 0.5), fontsize=8,
+                  framealpha=0.9)
 
     plt.tight_layout()
     plot_path = out_dir / "backtest_results.png"
@@ -502,50 +546,88 @@ def plot_extra_analytics(metrics, active_models, out_dir, args, n_test_samples):
         logger.warning("No valid strategies with return data; skipping extra analytics.")
         return
 
-    colors = _make_strategy_colors(valid_strategies)
+    colors, styles = _make_strategy_styles(valid_strategies)
+    _markers = ["o", "s", "^", "D", "v", "P", "X", "*", "<", ">"]
 
     fig_extra, axes_extra = plt.subplots(3, 1, figsize=(12, 16))
 
     # Panel 1: Risk-Return scatter
-    for strategy in valid_strategies:
+    # Strategies cluster tightly in (risk, return) space, so no inline text is
+    # drawn on the plot — each strategy is a single dot with a distinct
+    # color+marker and is identified solely via the legend on the right.
+    for i, strategy in enumerate(valid_strategies):
         mean_var = np.mean(metrics[strategy]["vars"])
         mean_ret = np.mean(metrics[strategy]["rets"])
         axes_extra[0].scatter(mean_var, mean_ret, label=strategy,
-                              color=colors[strategy], s=100)
-        axes_extra[0].text(mean_var, mean_ret * 1.05, f" {strategy}",
-                           fontsize=10, verticalalignment="bottom")
+                              color=colors[strategy], marker=_markers[i % len(_markers)], s=100)
+
     axes_extra[0].set_title("Risk-Return Trade-off")
-    axes_extra[0].set_xlabel("Mean Variance (Risk)")
-    axes_extra[0].set_ylabel("Mean Return")
+    axes_extra[0].set_xlabel("Mean Variance (Risk, bps²)")
+    axes_extra[0].set_ylabel("Mean Return (bps)")
     axes_extra[0].grid(True, alpha=0.3)
+    axes_extra[0].legend(loc="center left", bbox_to_anchor=(1.01, 0.5),
+                         fontsize=8, framealpha=0.9)
 
     # Panel 2: Drawdowns
+    # rets are per-step bps returns; build an additive bps equity curve and
+    # measure drawdown as bps below the running peak. (Geometric cumprod would
+    # explode since 5 bps is stored as 5.0, not 0.0005; a relative drawdown is
+    # also ill-defined once the equity curve crosses zero.)
     for strategy in valid_strategies:
         rets = np.array(metrics[strategy]["rets"])
-        wealth = np.cumprod(1 + rets)
-        peak = np.maximum.accumulate(wealth)
-        drawdown = (wealth - peak) / peak
-        axes_extra[1].plot(drawdown, label=strategy, color=colors[strategy], alpha=0.7)
+        equity = np.cumsum(rets)
+        peak = np.maximum.accumulate(equity)
+        drawdown = equity - peak
+        axes_extra[1].plot(drawdown, label=strategy, color=colors[strategy],
+                           linestyle=styles[strategy], alpha=0.7)
     axes_extra[1].set_title("Portfolio Drawdowns Over Time")
-    axes_extra[1].set_ylabel("Drawdown")
+    axes_extra[1].set_ylabel("Drawdown (bps)")
     axes_extra[1].set_xlabel("Test Steps")
-    axes_extra[1].legend()
+    axes_extra[1].legend(loc="center left", bbox_to_anchor=(1.01, 0.5),
+                         fontsize=8, framealpha=0.9)
     axes_extra[1].grid(True, alpha=0.3)
 
-    # Panel 3: Rolling Sharpe — use any valid strategy to derive window size
+    # Panel 3: Rolling per-step Sharpe ratio = rolling mean(ret) / rolling std(ret).
+    #
+    # The window is a fixed `sharpe_window` (default 50), NOT the old adaptive
+    # min(50, n_rets//2+1) magic value. Unlike the cumulative drawdown panel
+    # (defined from step 0), a rolling statistic needs a warm-up; requiring a
+    # full 50-point window would blank out the first 49 steps and leave this
+    # panel misaligned with the panels above. We instead use an expanding
+    # warm-up via `min_periods`: early steps use however many points are
+    # available (>= min_periods) and the estimate converges to the true
+    # `sharpe_window`-step value once enough data accrues. This is why drawdown
+    # spans every step while a *windowed* Sharpe legitimately starts a few
+    # steps in.
     n_rets = len(metrics[valid_strategies[0]]["rets"])
-    rolling_window = min(50, n_rets // 2 + 1)
-    if rolling_window > 2:
+    sharpe_window = int(getattr(args, "sharpe_window", 50))
+    sharpe_window = max(2, min(sharpe_window, n_rets))
+    # Don't trust a Sharpe built from a tiny sample: require a sensible floor of
+    # observations (~window/5, at least 5) before drawing the first point.
+    min_periods = max(5, sharpe_window // 5)
+    min_periods = min(min_periods, sharpe_window)
+
+    if n_rets >= min_periods:
+        steps = np.arange(n_rets)
         for strategy in valid_strategies:
-            rets = np.array(metrics[strategy]["rets"])
-            rolling_rets = pd.Series(rets).rolling(window=rolling_window).mean().values
-            rolling_std = pd.Series(rets).rolling(window=rolling_window).std().values
-            rolling_sharpe = np.where(rolling_std > 1e-8, rolling_rets / rolling_std, np.nan)
-            axes_extra[2].plot(rolling_sharpe, label=strategy, color=colors[strategy], alpha=0.7)
-        axes_extra[2].set_title(f"Rolling Sharpe Ratio ({rolling_window} steps)")
-        axes_extra[2].set_ylabel("Sharpe Ratio")
+            rets = pd.Series(np.asarray(metrics[strategy]["rets"], dtype=float))
+            roll = rets.rolling(window=sharpe_window, min_periods=min_periods)
+            roll_mean = roll.mean()
+            roll_std = roll.std()
+            rolling_sharpe = (roll_mean / roll_std).where(roll_std > 1e-8).to_numpy()
+            axes_extra[2].plot(steps, rolling_sharpe, label=strategy, color=colors[strategy],
+                               linestyle=styles[strategy], alpha=0.7)
+        axes_extra[2].set_title(
+            f"Rolling Sharpe Ratio (per step, window={sharpe_window}, "
+            f"warm-up min_periods={min_periods})"
+        )
+        axes_extra[2].set_ylabel("Sharpe Ratio (per step)")
         axes_extra[2].set_xlabel("Test Steps")
-        axes_extra[2].legend()
+        # Pin x-limits to the full test range so this panel aligns with the
+        # drawdown panel above instead of starting wherever the window warms up.
+        axes_extra[2].set_xlim(0, max(1, n_rets - 1))
+        axes_extra[2].legend(loc="center left", bbox_to_anchor=(1.01, 0.5),
+                             fontsize=8, framealpha=0.9)
         axes_extra[2].grid(True, alpha=0.3)
     else:
         axes_extra[2].text(0.5, 0.5, "Not enough data for rolling Sharpe",
