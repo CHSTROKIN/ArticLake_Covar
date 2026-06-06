@@ -64,15 +64,53 @@ class VHARBaseline:
     def _inverse_fisher_z(self, Z: np.ndarray) -> np.ndarray:
         return np.tanh(Z)
 
+    @staticmethod
+    def _stabilize_log_var(
+        pred_log_v: np.ndarray,
+        log_v_s: np.ndarray,
+        log_v_m: np.ndarray,
+        log_v_l: np.ndarray,
+        shrink: float = 0.5,
+    ) -> np.ndarray:
+        """Shrink the forecast log-variance toward realized vol and clip it.
+
+        HAR-DRD builds its variance diagonal from the realized window std, which
+        keeps the *relative* variances across assets stable — the quantity GMV
+        is most sensitive to. VHAR's raw ``exp(OLS log-var)`` can distort that
+        ordering, so we (1) blend the forecast with the long-window realized
+        log-variance and (2) clip into the realized feature band to stop
+        ``exp()`` extrapolation from exploding.
+        """
+        pred = (1.0 - shrink) * pred_log_v + shrink * log_v_l
+        feats = np.stack([log_v_s, log_v_m, log_v_l], axis=0)
+        lo = feats.min(axis=0) - 2.0
+        hi = feats.max(axis=0) + 2.0
+        return np.clip(pred, lo, hi)
+
+    @staticmethod
+    def _cap_slope_sum(w: np.ndarray, cap: float = 0.999) -> np.ndarray:
+        """Renormalise the autoregressive slopes so they sum to <= cap.
+
+        Mirrors HAR-DRD's weight-sum cap (har_drd.py:106). Without this an OLS
+        slope sum > 1 makes the log-variance / Fisher-Z extrapolation explosive
+        out-of-sample (exp / tanh saturation), which is the main driver of the
+        ill-conditioned covariance VHAR feeds to the GMV optimiser. The
+        intercept (w[0]) is left untouched.
+        """
+        slope_sum = float(np.sum(w[1:]))
+        if slope_sum > cap:
+            w = w.copy()
+            w[1:] = w[1:] / slope_sum * cap
+        return w
+
     def _fit_regression(self, X: np.ndarray, y: np.ndarray) -> np.ndarray:
         """Fits OLS with intercept, fallback to NNLS if slopes are heavily negative."""
         try:
             w, _, _, _ = np.linalg.lstsq(X, y, rcond=None)
-            if np.all(w[1:] >= -0.05):
-                return w
-            # Fallback to NNLS (note: NNLS forces intercept >= 0 too, which is a compromise)
-            w_nnls, _ = nnls(X, y)
-            return w_nnls
+            if not np.all(w[1:] >= -0.05):
+                # Fallback to NNLS (note: NNLS forces intercept >= 0 too, which is a compromise)
+                w, _ = nnls(X, y)
+            return self._cap_slope_sum(w)
         except Exception:
             return np.array([0.0, 0.6, 0.3, 0.1])
 
@@ -137,10 +175,24 @@ class VHARBaseline:
         return self
 
     @staticmethod
-    def _project_to_valid_corr(R: np.ndarray, eps: float = 1e-8) -> np.ndarray:
+    def _project_to_valid_corr(R: np.ndarray, rel_eps: float = 1e-3, shrink: float = 0.1) -> np.ndarray:
+        """Project to a valid, well-conditioned correlation matrix.
+
+        Unlike a tiny absolute eigenvalue floor (1e-8), which leaves the
+        matrix near-singular and explodes the GMV inverse, this:
+          1. shrinks toward the identity (``shrink``) to bound conditioning,
+          2. floors eigenvalues *relative* to the largest one (``rel_eps``),
+        mirroring the implicit good conditioning of HAR-DRD's convex-combination
+        correlation.  Both are essential because VHAR builds each pair
+        independently in Fisher-Z space, which is not PSD by construction.
+        """
         R = (R + R.T) / 2.0
+        # Shrink toward identity to cap the condition number.
+        if shrink > 0.0:
+            R = (1.0 - shrink) * R + shrink * np.eye(R.shape[0])
         vals, vecs = np.linalg.eigh(R)
-        vals = np.maximum(vals, eps)
+        floor = max(rel_eps * float(vals.max()), 1e-8)
+        vals = np.maximum(vals, floor)
         R_psd = (vecs * vals) @ vecs.T
         d = np.sqrt(np.diag(R_psd))
         d[d < 1e-12] = 1e-12
@@ -195,11 +247,13 @@ class VHARBaseline:
                     pred_z_corr[k, j] = val
 
             # Inverse transforms
+            pred_log_v = self._stabilize_log_var(pred_log_v, log_v_s, log_v_m, log_v_l)
             pred_v = np.exp(pred_log_v)
             pred_R = self._inverse_fisher_z(pred_z_corr)
+            pred_R = np.clip(pred_R, -0.99, 0.99)  # curb tanh saturation pre-projection
             np.fill_diagonal(pred_R, 1.0)
-            
-            # Project to valid PSD correlation
+
+            # Project to valid, well-conditioned correlation
             R_pred_psd = self._project_to_valid_corr(pred_R)
 
             # Assemble Covariance Matrix (D * R * D)
@@ -292,6 +346,7 @@ class VHARQBaseline(VHARBaseline):
                     w, _, _, _ = np.linalg.lstsq(X_corr, targets_z[:, i, j], rcond=None)
                 except np.linalg.LinAlgError:
                     w = np.array([0.0, 0.6, 0.3, 0.1, 0.0])
+                w = self._cap_slope_sum(w)
                 self.corr_weights[i, j] = w
                 self.corr_weights[j, i] = w
 
@@ -341,8 +396,10 @@ class VHARQBaseline(VHARBaseline):
                     pred_z_corr[j, k] = val
                     pred_z_corr[k, j] = val
 
+            pred_log_v = self._stabilize_log_var(pred_log_v, log_v_s, log_v_m, log_v_l)
             pred_v = np.exp(pred_log_v)
             pred_R = self._inverse_fisher_z(pred_z_corr)
+            pred_R = np.clip(pred_R, -0.99, 0.99)  # curb tanh saturation pre-projection
             np.fill_diagonal(pred_R, 1.0)
             R_pred_psd = self._project_to_valid_corr(pred_R)
             D = np.diag(np.sqrt(pred_v))
