@@ -14,7 +14,7 @@ class GraphTransformerAbalationAverage(BaseModel):
         n_metals: int,
         n_tenors: int,
         window_size: int,
-        d_model: int = 64,
+        d_model: int = 8,
         n_head: int = 4,
         rank: int = 4,
         l_max: int = 128,
@@ -50,10 +50,10 @@ class GraphTransformerAbalationAverage(BaseModel):
             nn.Linear(self.d_model, self.d_model),
             nn.GELU()
         )
-
+        ffn_dim = self.d_model * 2
         # 3. Pairwise Axial Transformers
         encoder_layer = nn.TransformerEncoderLayer(
-            d_model=self.d_model, nhead=self.n_head, batch_first=True, norm_first=True
+            d_model=self.d_model, nhead=self.n_head, dim_feedforward=ffn_dim, batch_first=True, norm_first=True
         )
         self.row_transformer = nn.TransformerEncoder(encoder_layer, num_layers=1)
         self.col_transformer = nn.TransformerEncoder(encoder_layer, num_layers=1)

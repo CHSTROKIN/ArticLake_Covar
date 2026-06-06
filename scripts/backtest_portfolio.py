@@ -78,6 +78,7 @@ from artic_lake.models.variance_predictor import VariancePredictor
 from artic_lake.data.constants import FEATURE_RETURN_SCALE, RETURN_BPS_SCALE, build_anchor_map
 from artic_lake.config.constants import (
     DEFAULT_ARROW_PATH,
+    BACKTEST_ARROW_PATH,
     DEFAULT_BAR_SIZE_BACKTEST,
     BACKTEST_TRAIN_START,
     BACKTEST_TRAIN_END,
@@ -1102,18 +1103,52 @@ def main(args):
     for model_name in models.keys():
         metrics[model_name] = {
             "vars": [], "rets": [], "weights": [],
-            "frob_err": [], "rmse_err": [], "cov_frob_err": [], "cov_rmse_err": [],
+            "frob_err": [], "rmse_err": [], "mae_err": [],
+            "cov_frob_err": [], "cov_rmse_err": [], "cov_mae_err": [], "cov_qlike": [],
             "predicted_covs": [], "predicted_corrs": [],
         }
 
     timing = {model_name: [] for model_name in models.keys()}
 
     def get_frob_err(pred_c, true_c):
+        # Frobenius norm of the prediction error vs. the target matrix.
         return np.linalg.norm(pred_c - true_c, ord="fro")
 
     def get_rmse_err(pred_c, true_c):
         mask = ~np.eye(pred_c.shape[0], dtype=bool)
         return np.sqrt(np.mean((pred_c[mask] - true_c[mask]) ** 2))
+
+    def get_mae_err(pred_c, true_c):
+        # Mean Absolute Error over off-diagonal entries vs. the target.
+        # Uses the same off-diagonal mask as get_rmse_err so the two are
+        # directly comparable (guaranteeing RMSE >= MAE on the same elements).
+        mask = ~np.eye(pred_c.shape[0], dtype=bool)
+        return np.mean(np.abs(pred_c[mask] - true_c[mask]))
+
+    def get_qlike(pred_c, true_c):
+        """Multivariate QLIKE (Quasi-Likelihood) loss.
+
+        L(H, Sigma) = tr(H^-1 Sigma) - log|H^-1 Sigma| - N, where H is the
+        forecast (pred_c) and Sigma the realized target (true_c). It is >= 0 and
+        equals 0 iff H == Sigma. Both matrices are symmetrized and regularized
+        with a trace-scaled jitter so near-singular realized covariances do not
+        blow the loss up to +/-inf.
+        """
+        n = pred_c.shape[0]
+        H = 0.5 * (pred_c + pred_c.T)
+        S = 0.5 * (true_c + true_c.T)
+        jitter_h = 1e-10 * (np.trace(H) / n + 1e-16)
+        jitter_s = 1e-10 * (np.trace(S) / n + 1e-16)
+        H = H + jitter_h * np.eye(n)
+        S = S + jitter_s * np.eye(n)
+        try:
+            X = np.linalg.solve(H, S)              # H^-1 Sigma
+            trace_term = np.trace(X)
+            _, logdet_h = np.linalg.slogdet(H)
+            _, logdet_s = np.linalg.slogdet(S)
+            return float(trace_term - (logdet_s - logdet_h) - n)
+        except np.linalg.LinAlgError:
+            return np.nan
 
     sample_idx = 0
 
@@ -1381,9 +1416,12 @@ def main(args):
                     # Correlation-space errors (comparable across all models)
                     metrics[model_name]["frob_err"].append(get_frob_err(pred_corr_for_err, true_corr_mat))
                     metrics[model_name]["rmse_err"].append(get_rmse_err(pred_corr_for_err, true_corr_mat))
-                    # Covariance-space errors (Frobenius + off-diagonal RMSE)
+                    metrics[model_name]["mae_err"].append(get_mae_err(pred_corr_for_err, true_corr_mat))
+                    # # Covariance-space errors (Frobenius + off-diagonal RMSE + MAE + QLIKE)
                     metrics[model_name]["cov_frob_err"].append(get_frob_err(pred_cov_ret, true_cov_ret))
                     metrics[model_name]["cov_rmse_err"].append(get_rmse_err(pred_cov_ret, true_cov_ret))
+                    metrics[model_name]["cov_mae_err"].append(get_mae_err(pred_cov_ret, true_cov_ret))
+                    metrics[model_name]["cov_qlike"].append(get_qlike(pred_cov_ret, true_cov_ret))
 
                     # Save predictions for any model requested via --heatmap_models
                     if model_name in heatmap_model_set:
@@ -1447,14 +1485,15 @@ def main(args):
     all_strategies = ["ground_truth"] + sorted(list(models.keys())) + ["equal_weight"]
 
     # ── Table 1: Portfolio metrics + covariance-space errors ─────────────────
-    print("\n" + "=" * 115)
+    print("\n" + "=" * 150)
     print("BACKTEST RESULTS — Table 1: Portfolio Metrics & Covariance-Space Errors")
-    print("=" * 115)
+    print("=" * 150)
     print(
         f"{'Strategy':<24} | {'Mean Var (Risk)':<20} | {'Mean Return':<20} "
-        f"| {'Avg Cov Frob':<14} | {'Avg Cov RMSE':<14} | {'Output Type':<12}"
+        f"| {'Avg Cov Frob':<14} | {'Avg Cov RMSE':<14} | {'Avg Cov MAE':<14} "
+        f"| {'Avg Cov QLIKE':<14} | {'Output Type':<12}"
     )
-    print("-" * 115)
+    print("-" * 150)
 
     for strategy in all_strategies:
         if strategy not in metrics:
@@ -1471,6 +1510,14 @@ def main(args):
             f"{np.nanmean(metrics[strategy]['cov_rmse_err']):.6f}"
             if metrics[strategy].get("cov_rmse_err") else "N/A"
         )
+        mae_str = (
+            f"{np.nanmean(metrics[strategy]['cov_mae_err']):.6f}"
+            if metrics[strategy].get("cov_mae_err") else "N/A"
+        )
+        qlike_str = (
+            f"{np.nanmean(metrics[strategy]['cov_qlike']):.6f}"
+            if metrics[strategy].get("cov_qlike") else "N/A"
+        )
 
         model_obj = models.get(strategy)
         out_type = getattr(model_obj, "output_type", "correlation") if model_obj else "—"
@@ -1483,17 +1530,21 @@ def main(args):
 
         print(
             f"{label:<24} | {mean_var:<20.6e} | {mean_ret:<20.6e} "
-            f"| {frob_str:<14} | {rmse_str:<14} | {out_type:<12}"
+            f"| {frob_str:<14} | {rmse_str:<14} | {mae_str:<14} "
+            f"| {qlike_str:<14} | {out_type:<12}"
         )
 
-    print("=" * 115)
+    print("=" * 150)
 
     # ── Table 2: Correlation-space errors ────────────────────────────────────
-    print("\n" + "=" * 70)
+    print("\n" + "=" * 90)
     print("BACKTEST RESULTS — Table 2: Correlation-Space Errors")
-    print("=" * 70)
-    print(f"{'Strategy':<24} | {'Avg Frob Err':<14} | {'Avg RMSE Err (off-diag)':<24}")
-    print("-" * 70)
+    print("=" * 90)
+    print(
+        f"{'Strategy':<24} | {'Avg Frob Err':<14} | {'Avg RMSE Err (off-diag)':<24} "
+        f"| {'Avg MAE Err':<14}"
+    )
+    print("-" * 90)
 
     for strategy in all_strategies:
         if strategy not in metrics or not metrics[strategy].get("frob_err"):
@@ -1501,6 +1552,7 @@ def main(args):
 
         frob_str = f"{np.nanmean(metrics[strategy]['frob_err']):.6f}"
         rmse_str = f"{np.nanmean(metrics[strategy]['rmse_err']):.6f}"
+        mae_str = f"{np.nanmean(metrics[strategy]['mae_err']):.6f}"
 
         label = strategy
         if strategy == "OracleAvg":
@@ -1508,9 +1560,9 @@ def main(args):
         elif strategy in ("HistAvgHY", "HistAvgBasic"):
             label = f"{strategy} (legal baseline)"
 
-        print(f"{label:<24} | {frob_str:<14} | {rmse_str:<24}")
+        print(f"{label:<24} | {frob_str:<14} | {rmse_str:<24} | {mae_str:<14}")
 
-    print("=" * 70)
+    print("=" * 90)
 
     # ── Table 3: Variance Predictor Evaluation ───────────────────────────────
     vp = vt = None  # set inside if-block; used again after out_dir is defined
@@ -1669,7 +1721,7 @@ if __name__ == "__main__":
     parser.add_argument(
         "--arrow_path",
         type=str,
-        default=DEFAULT_ARROW_PATH,
+        default=BACKTEST_ARROW_PATH,
         help=(
             "Glob pattern or directory for Arrow data files. "
             "Pass a directory (e.g. dataset_2) to auto-expand to dataset_2/*.arrow. "

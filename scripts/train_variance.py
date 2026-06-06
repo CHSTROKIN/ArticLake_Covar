@@ -238,6 +238,7 @@ def main(args):
         n_metals=n_metals,
         n_tenors=n_tenors,
         window_size=args.window_size,
+        target_size=args.target_size,  # <--- 加上这一行
         d_model=args.d_model,
         n_features=n_features,
         device=device,

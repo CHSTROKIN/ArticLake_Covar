@@ -31,6 +31,7 @@ from artic_lake.models import (
     GraphTransformerDual,
     GraphTransformerJoint,
     GraphTransformerJointAblationAverage,
+    GraphTransformerJointAblationNoAxial,
 )
 from artic_lake.training import Trainer, compare_with_baseline
 from artic_lake.training.losses import OffDiagonalLoss, FisherZHuberLoss, SteinLoss, LogHuberLoss
@@ -373,9 +374,29 @@ def main(args):
             n_metals=n_metals,
             n_tenors=n_tenors,
             window_size=args.window_size,
-            # d_model=64,
-            # n_head=4,
-            # l_max=60,
+            d_model=64,
+            n_head=4,
+            l_max=60,
+            n_features=n_features,
+            device=device,
+        )
+    elif args.model == "GraphTransformerJointNoAxial":
+        n_metals = args.n_metals
+        n_tenors = args.n_tenors
+        if n_metals * n_tenors != n_assets:
+            logger.warning(
+                f"args.n_metals ({n_metals}) * args.n_tenors ({n_tenors}) != n_assets ({n_assets}). Overriding to n_metals={n_assets}, n_tenors=1."
+            )
+            n_metals = n_assets
+            n_tenors = 1
+
+        model = GraphTransformerJointAblationNoAxial(
+            n_metals=n_metals,
+            n_tenors=n_tenors,
+            window_size=args.window_size,
+            d_model=64,
+            n_head=4,
+            l_max=60,
             n_features=n_features,
             device=device,
         )
@@ -607,7 +628,8 @@ if __name__ == "__main__":
         default=DEFAULT_MODEL,
         choices=["SimpleNN", "Transformer", "GraphTransformer", "GraphFactorTransformer",
                  "GraphTransformerAbalation", "GraphTransformerAbalationAverage", "GraphAblationTransformerAxial",
-                 "GraphTransformerDual", "GraphTransformerJoint", "GraphTransformerJointAblationAverage"],
+                 "GraphTransformerDual", "GraphTransformerJoint", "GraphTransformerJointAblationAverage",
+                 "GraphTransformerJointNoAxial"],
     )
     parser.add_argument("--n_metals", type=int, default=DEFAULT_N_METALS)
     parser.add_argument("--n_tenors", type=int, default=DEFAULT_N_TENORS)
@@ -637,7 +659,7 @@ if __name__ == "__main__":
                              "EigenvalueBarrier FullCovGMV VolQLike VolLogMSE VolRMSE VolMAE LogHuberLoss."
                              "VolQLike/VolLogMSE/VolRMSE/VolMAE require GraphTransformerJoint (or JointAblationAverage). "
                              "Use with --loss_weights. Takes precedence over --loss.")
-    parser.add_argument("--loss_weights", type=float, nargs="+", default=[50.0, 10.0, 10.0, 1.0, 1.0],
+    parser.add_argument("--loss_weights", type=float, nargs="+", default=[50.0, 10.0, 10.0, 1.0, 5.0],
                         metavar="W",
                         help="Space-separated weights for each loss in --losses (same order). Defaults to 1.0 for each.")
 
