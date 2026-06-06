@@ -428,7 +428,10 @@ class SAEInterpreter:
             batch_size: samples to process per chunk
             device: torch device string
         Returns:
-            impacts: [len(neuron_indices), N, N] mean |ΔC| per neuron per asset pair
+            impacts:      [len(neuron_indices), N, N] mean |ΔC| per neuron per asset pair
+            c_base_accum: [N, N] mean baseline prediction (pred_y), no ablation
+            c_after_accum:[len(neuron_indices), N, N] mean prediction after silencing
+                          each neuron (y_after)
         """
         sae.eval()
         model.eval()
@@ -437,6 +440,7 @@ class SAEInterpreter:
         n_neurons = len(neuron_indices)
         impacts = np.zeros((n_neurons, n, n), dtype=np.float32)
         c_base_accum = np.zeros((n, n), dtype=np.float32)
+        c_after_accum = np.zeros((n_neurons, n, n), dtype=np.float32)
         n_batches = 0
 
         with torch.no_grad():
@@ -462,12 +466,143 @@ class SAEInterpreter:
                     z_hat_flat = z_hat.reshape(b * n, n, d)
                     C_abl = model.complete_from_row_out(z_hat_flat).cpu().numpy()  # [B, N, N]
                     impacts[ki] += np.abs(C_base - C_abl).mean(axis=0)  # [N, N]
+                    c_after_accum[ki] += C_abl.mean(axis=0)             # [N, N]
 
         if n_batches > 0:
             impacts /= n_batches
             c_base_accum /= n_batches
+            c_after_accum /= n_batches
 
-        return impacts, c_base_accum
+        return impacts, c_base_accum, c_after_accum
+
+    def silence_neurons(
+        self,
+        sae: "SparseAutoencoder",
+        model,
+        z_row_data: np.ndarray,
+        neuron_indices: List[int],
+        batch_size: int = 32,
+        device: str = "cpu",
+    ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Silence a *group* of SAE neurons simultaneously and measure the effect on C.
+
+        Unlike ``neuron_causal_impact`` (which ablates one neuron at a time), every
+        neuron in ``neuron_indices`` is set to 0 within the same forward pass. This
+        answers "what does the prediction look like once these neurons are removed?"
+        rather than "how much does each neuron matter on its own?".
+
+        Args:
+            sae: trained SparseAutoencoder
+            model: GraphTransformer with complete_from_row_out()
+            z_row_data: [M, N, N, D] captured Z activations (row_transformer output)
+            neuron_indices: neuron indices to silence together
+            batch_size: samples to process per chunk
+            device: torch device string
+        Returns:
+            mean_c_base:  [N, N] mean baseline prediction (pred_y)
+            mean_c_after: [N, N] mean prediction after silencing the group (y_after)
+            mean_delta:   [N, N] mean signed change  y_after − pred_y  (delta_y)
+        """
+        sae.eval()
+        model.eval()
+        m, n1, n2, d = z_row_data.shape
+        n = n1
+        neurons = [int(k) for k in neuron_indices]
+        c_base_accum = np.zeros((n, n), dtype=np.float32)
+        c_after_accum = np.zeros((n, n), dtype=np.float32)
+        delta_accum = np.zeros((n, n), dtype=np.float32)
+        n_batches = 0
+
+        with torch.no_grad():
+            for start in range(0, m, batch_size):
+                z_batch_np = z_row_data[start: start + batch_size]  # [B, N, N, D]
+                b = z_batch_np.shape[0]
+                z_batch = torch.tensor(z_batch_np, dtype=torch.float32, device=device)
+
+                # Baseline prediction (pred_y)
+                z_row_flat = z_batch.reshape(b * n, n, d)
+                C_base = model.complete_from_row_out(z_row_flat).cpu().numpy()  # [B, N, N]
+
+                # Silence the whole group at once, decode, re-run (y_after)
+                z_flat = z_batch.reshape(b * n * n, d)
+                _, f, _ = sae(z_flat)
+                f_abl = f.clone()
+                f_abl[:, neurons] = 0.0
+                z_hat = sae.decode(f_abl)
+                z_hat_flat = z_hat.reshape(b * n, n, d)
+                C_after = model.complete_from_row_out(z_hat_flat).cpu().numpy()  # [B, N, N]
+
+                c_base_accum += C_base.mean(axis=0)
+                c_after_accum += C_after.mean(axis=0)
+                delta_accum += (C_after - C_base).mean(axis=0)
+                n_batches += 1
+
+        if n_batches > 0:
+            c_base_accum /= n_batches
+            c_after_accum /= n_batches
+            delta_accum /= n_batches
+
+        return c_base_accum, c_after_accum, delta_accum
+
+    def plot_silenced_neurons(
+        self,
+        neuron_indices: List[int],
+        asset_names: List[str],
+        out_dir: Path,
+        mean_y: np.ndarray,
+        mean_c_base: np.ndarray,
+        mean_c_after: np.ndarray,
+        mean_delta: Optional[np.ndarray] = None,
+    ) -> Path:
+        """Four-panel comparison for a group of silenced neurons.
+
+        Panels, in order: [hy_true_y | pred_y | y_after | delta_y].
+
+        Args:
+            neuron_indices: neurons that were silenced together (for title / filename)
+            asset_names:  [N] asset labels
+            out_dir:      output directory
+            mean_y:       [N, N] mean target correlation (hy_true_y)
+            mean_c_base:  [N, N] mean baseline prediction (pred_y)
+            mean_c_after: [N, N] mean prediction after silencing (y_after)
+            mean_delta:   [N, N] signed change y_after − pred_y (delta_y); computed
+                          from the two predictions when omitted
+        """
+        out_dir = Path(out_dir)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        n = mean_c_base.shape[0]
+        names = asset_names[:n]
+        if mean_delta is None:
+            mean_delta = mean_c_after - mean_c_base
+        dmax = float(np.abs(mean_delta).max()) or 1e-8
+
+        def _label_ax(ax, mat, cmap, vmin, vmax, title, cbar_label):
+            im = ax.imshow(mat, cmap=cmap, vmin=vmin, vmax=vmax, aspect="auto")
+            plt.colorbar(im, ax=ax, label=cbar_label, fraction=0.046, pad=0.04)
+            ax.set_xticks(range(n))
+            ax.set_yticks(range(n))
+            ax.set_xticklabels(names, rotation=45, ha="right", fontsize=5)
+            ax.set_yticklabels(names, fontsize=5)
+            ax.set_title(title, fontsize=8)
+
+        fig, axes = plt.subplots(1, 4, figsize=(max(24, n * 2.1), max(6, n * 0.55)))
+        _label_ax(axes[0], mean_y, "RdBu", -1, 1,
+                  "hy_true_y (mean true corr)", "Correlation")
+        _label_ax(axes[1], mean_c_base, "RdBu", -1, 1,
+                  "pred_y (baseline prediction)", "Correlation")
+        _label_ax(axes[2], mean_c_after, "RdBu", -1, 1,
+                  "y_after (after silencing)", "Correlation")
+        _label_ax(axes[3], mean_delta, "RdBu", -dmax, dmax,
+                  "delta_y (y_after − pred_y)", "ΔY")
+
+        silenced = ", ".join(f"#{k}" for k in neuron_indices)
+        fig.suptitle(f"Silenced neurons [{silenced}] — effect on predicted C", fontsize=10)
+        plt.tight_layout()
+        tag = "_".join(str(k) for k in neuron_indices)
+        save_path = out_dir / f"silenced_neurons_{tag}.png"
+        fig.savefig(save_path, dpi=150, bbox_inches="tight")
+        plt.close(fig)
+        return save_path
 
     def plot_neuron_causal_impact(
         self,
@@ -477,25 +612,30 @@ class SAEInterpreter:
         out_dir: Path,
         mean_y: Optional[np.ndarray] = None,
         mean_c_base: Optional[np.ndarray] = None,
+        mean_c_after: Optional[np.ndarray] = None,
     ) -> None:
         """Save per-neuron causal impact heatmaps and a ranking bar chart.
 
-        If mean_y and mean_c_base are provided, each heatmap shows three panels:
-        [Target Y | Baseline C | |ΔC|] for direct comparison.
+        If mean_y, mean_c_base and mean_c_after are provided, each heatmap shows
+        four panels in order [True Y | Pred Y | Y after | ΔY] for direct comparison.
 
         Args:
             impacts:      [n_neurons, N, N] from neuron_causal_impact()
             neuron_indices: neuron IDs (for file names / labels)
             asset_names:  [N] asset labels
             out_dir:      output directory
-            mean_y:       [N, N] mean target correlation (optional)
-            mean_c_base:  [N, N] mean model prediction without ablation (optional)
+            mean_y:       [N, N] mean target correlation, hy_true_y (optional)
+            mean_c_base:  [N, N] mean model prediction without ablation, pred_y (optional)
+            mean_c_after: [n_neurons, N, N] mean prediction after silencing each
+                          neuron, y_after (optional)
         """
         out_dir = Path(out_dir)
         out_dir.mkdir(parents=True, exist_ok=True)
         n = impacts.shape[1]
         names = asset_names[:n]
-        show_comparison = (mean_y is not None) and (mean_c_base is not None)
+        show_comparison = (
+            mean_y is not None and mean_c_base is not None and mean_c_after is not None
+        )
 
         def _label_ax(ax, mat, cmap, vmin, vmax, title, cbar_label):
             im = ax.imshow(mat, cmap=cmap, vmin=vmin, vmax=vmax, aspect="auto")
@@ -508,13 +648,17 @@ class SAEInterpreter:
 
         for ki, k in enumerate(neuron_indices):
             if show_comparison:
-                fig, axes = plt.subplots(1, 3, figsize=(max(18, n * 1.6), max(6, n * 0.55)))
+                delta = mean_c_after[ki] - mean_c_base          # signed ΔY = y_after - pred_y
+                dmax = float(np.abs(delta).max()) or 1e-8
+                fig, axes = plt.subplots(1, 4, figsize=(max(24, n * 2.1), max(6, n * 0.55)))
                 _label_ax(axes[0], mean_y, "RdBu", -1, 1,
-                          "Target Y (mean true corr)", "Correlation")
+                          "hy_true_y (mean true corr)", "Correlation")
                 _label_ax(axes[1], mean_c_base, "RdBu", -1, 1,
-                          "Baseline C (model prediction)", "Correlation")
-                _label_ax(axes[2], impacts[ki], "hot", 0, None,
-                          f"Neuron #{k}: |ΔC| from ablation", "Mean |ΔC|")
+                          "pred_y (baseline prediction)", "Correlation")
+                _label_ax(axes[2], mean_c_after[ki], "RdBu", -1, 1,
+                          f"y_after (silenced #{k})", "Correlation")
+                _label_ax(axes[3], delta, "RdBu", -dmax, dmax,
+                          f"delta_y (y_after − pred_y)", "ΔY")
                 fig.suptitle(f"Neuron #{k} Causal Impact Analysis", fontsize=10)
             else:
                 fig, ax = plt.subplots(figsize=(max(6, n * 0.55), max(5, n * 0.5)))
