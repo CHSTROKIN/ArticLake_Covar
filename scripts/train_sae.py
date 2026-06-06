@@ -283,9 +283,9 @@ if __name__ == "__main__":
     )
 
     # SAE hyperparameters
-    parser.add_argument("--sae_expansion", type=int, default=32)
-    parser.add_argument("--l1_coef", type=float, default=1e-3)
-    parser.add_argument("--sae_epochs", type=int, default=128)
+    parser.add_argument("--sae_expansion", type=int, default=16)
+    parser.add_argument("--l1_coef", type=float, default=1e-2)
+    parser.add_argument("--sae_epochs", type=int, default=256)
     parser.add_argument("--sae_lr", type=float, default=1e-3)
     parser.add_argument("--sae_batch_size", type=int, default=2048)
     parser.add_argument("--max_collect_batches", type=int, default=2000,
