@@ -4,6 +4,7 @@ import argparse
 import logging
 import random
 import time
+from typing import Optional
 import numpy as np
 import pandas as pd
 import torch
@@ -34,6 +35,7 @@ from artic_lake.data.cache_manager import CacheManager
 from artic_lake.data import (
     ArrowDataFetcher,
     DataProcessor,
+    HayashiYoshidaEstimator,
     create_time_split_dataloaders,
     resolve_asset_map,
     OUTRIGHT_ASSETS,
@@ -773,6 +775,225 @@ def build_active_models(args, n_assets, n_metals, n_tenors, window_size, device)
 
     return models
 
+
+def build_or_load_hy_rcov_series(
+    fetcher, processor, args, mixed_assets, outright_assets, M, cache_manager,
+    start_date: str, end_date: str, label: str,
+) -> np.ndarray:
+    """Compute non-overlapping HY realized-covariance series (one matrix per target_horizon bars).
+
+    Each entry is lifted to outright space, per-bar normalised, and PSD-clipped
+    identically to the dataset target so units match true_cov_ret in the backtest.
+
+    Processes data file-by-file and checkpoints after each file so that an interrupted
+    run can resume without restarting from scratch. Existing full caches are used as-is
+    (backward compatible).
+
+    Returns:
+        rcovs: np.ndarray of shape (K, n_outright, n_outright), per-bar bps².
+    """
+    _hy_anchor_map = build_anchor_map(mixed_assets)
+    key = cache_manager.make_stream_key(
+        data=fetcher.data_path,
+        start=start_date,
+        end=end_date,
+        bar=args.bar_size,
+        base=args.target_size,
+        mixed=",".join(sorted(mixed_assets)),
+        outright=",".join(sorted(outright_assets)),
+        version="hy_rcov_v1",
+    )
+    cache_path = Path(cache_manager.cache_dir) / f"hy_rcov_{label}_{key}.npz"
+    partial_path = Path(cache_manager.cache_dir) / f"hy_rcov_{label}_{key}.partial.npz"
+
+    # Full cache exists → use it (backward compatible with pre-existing caches)
+    if cache_path.exists():
+        logger.info(f"Loading HY rcov series ({label}) from cache: {cache_path}")
+        data = np.load(cache_path)
+        rcovs = data["rcovs"]
+        logger.info(f"Loaded HY rcov series ({label}): shape={rcovs.shape}")
+        return rcovs
+
+    n_out = len(outright_assets)
+    bar_dur_ns = int(pd.Timedelta(args.bar_size).value)
+
+    # Get sorted file list so we can checkpoint per file
+    file_paths = sorted(fetcher._filter_files_by_date(start_date, end_date))
+    if not file_paths:
+        logger.warning(f"No files found for HY series ({label}).")
+        return np.empty((0, n_out, n_out), dtype=np.float64)
+
+    # Load partial checkpoint if present
+    completed_rcovs: list = []
+    pending_bar_times = np.array([], dtype="datetime64[ns]")
+    pending_tick_times = np.array([], dtype=np.int64)
+    pending_tick_assets = np.array([], dtype=object)
+    pending_tick_prices = np.array([], dtype=np.float64)
+    start_file_idx = 0
+
+    if partial_path.exists():
+        try:
+            ckpt = np.load(partial_path, allow_pickle=True)
+            completed_rcovs = list(ckpt["rcovs"])
+            pending_bar_times = ckpt["pending_bar_times"]
+            pending_tick_times = ckpt["pending_tick_times"]
+            pending_tick_assets = ckpt["pending_tick_assets"]
+            pending_tick_prices = ckpt["pending_tick_prices"]
+            start_file_idx = int(ckpt["next_file_idx"])
+            logger.info(
+                f"Resuming HY rcov ({label}): {len(completed_rcovs)} windows done, "
+                f"continuing from file {start_file_idx}/{len(file_paths)}"
+            )
+        except Exception as exc:
+            logger.warning(f"Partial checkpoint corrupt ({exc}); restarting from scratch.")
+            completed_rcovs = []
+            pending_bar_times = np.array([], dtype="datetime64[ns]")
+            pending_tick_times = np.array([], dtype=np.int64)
+            pending_tick_assets = np.array([], dtype=object)
+            pending_tick_prices = np.array([], dtype=np.float64)
+            start_file_idx = 0
+
+    logger.info(f"Building HY rcov series ({label}) for {start_date} → {end_date} ...")
+
+    for file_i, file_path in enumerate(tqdm(file_paths[start_file_idx:], desc=f"HY rcov {label}")):
+        abs_file_idx = start_file_idx + file_i
+
+        # Collect bar times and ticks from this single file
+        file_bar_times_list: list = []
+        file_tick_times_list: list = []
+        file_tick_assets_list: list = []
+        file_tick_prices_list: list = []
+
+        file_fetcher = ArrowDataFetcher(
+            data_path=file_path,
+            max_tenors=fetcher.max_tenors,
+            n_levels=getattr(fetcher, "n_levels", 10),
+        )
+        for raw_chunk in file_fetcher.iter_raw_data(start_date=start_date, end_date=end_date):
+            ref_time = pd.Timestamp(raw_chunk["time"].iloc[0])
+            asset_map = resolve_asset_map(ref_time)
+            price_df, tick_df = processor._raw_to_bars_and_ticks(
+                raw_chunk, mixed_assets, asset_map=asset_map
+            )
+            if price_df.empty:
+                continue
+            price_df = processor.clean_data(price_df, mixed_assets)
+            file_bar_times_list.append(price_df.index.values)
+            file_tick_times_list.append(tick_df.index.values.astype(np.int64))
+            file_tick_assets_list.append(tick_df["asset_name"].values)
+            file_tick_prices_list.append(tick_df["mid_price"].values)
+
+        # Merge file data with the pending carry-over from the previous file
+        if file_bar_times_list:
+            file_bar_times = np.concatenate(file_bar_times_list)
+            file_tick_times = np.concatenate(file_tick_times_list)
+            file_tick_assets = np.concatenate(file_tick_assets_list)
+            file_tick_prices = np.concatenate(file_tick_prices_list)
+
+            all_bar_times = (
+                np.concatenate([pending_bar_times, file_bar_times])
+                if len(pending_bar_times) > 0 else file_bar_times
+            )
+            if len(pending_tick_times) > 0:
+                all_tick_times = np.concatenate([pending_tick_times, file_tick_times])
+                all_tick_assets = np.concatenate([pending_tick_assets, file_tick_assets])
+                all_tick_prices = np.concatenate([pending_tick_prices, file_tick_prices])
+                sort_idx = np.argsort(all_tick_times, kind="stable")
+                all_tick_times = all_tick_times[sort_idx]
+                all_tick_assets = all_tick_assets[sort_idx]
+                all_tick_prices = all_tick_prices[sort_idx]
+            else:
+                all_tick_times = file_tick_times
+                all_tick_assets = file_tick_assets
+                all_tick_prices = file_tick_prices
+        else:
+            # Holiday / no data: carry pending state forward unchanged
+            all_bar_times = pending_bar_times
+            all_tick_times = pending_tick_times
+            all_tick_assets = pending_tick_assets
+            all_tick_prices = pending_tick_prices
+
+        # Compute any newly complete windows from the combined bar sequence
+        n_complete_local = len(all_bar_times) // args.target_size
+        n_already = len(completed_rcovs)
+        for i in range(n_complete_local):
+            bar_start_ns = int(pd.Timestamp(all_bar_times[i * args.target_size]).value)
+            if (i + 1) * args.target_size < len(all_bar_times):
+                bar_end_ns = int(pd.Timestamp(all_bar_times[(i + 1) * args.target_size]).value)
+            else:
+                bar_end_ns = int(pd.Timestamp(all_bar_times[-1]).value) + bar_dur_ns
+
+            lo = int(np.searchsorted(all_tick_times, bar_start_ns, side="left"))
+            hi = int(np.searchsorted(all_tick_times, bar_end_ns,   side="left"))
+
+            if hi <= lo:
+                completed_rcovs.append(np.eye(n_out) * 1e-10)
+                continue
+
+            try:
+                cov_mix = HayashiYoshidaEstimator.compute_covariance(
+                    all_tick_times[lo:hi],
+                    all_tick_assets[lo:hi],
+                    all_tick_prices[lo:hi],
+                    assets=mixed_assets,
+                    anchor_map=_hy_anchor_map,
+                )
+                cov_out = M @ cov_mix @ M.T / args.target_size
+                cov_out = HayashiYoshidaEstimator.make_psd(cov_out, method="clip")
+            except Exception as exc:
+                logger.warning(f"HY estimation failed for window {n_already + i}: {exc}. Using identity.")
+                cov_out = np.eye(n_out) * 1e-10
+            completed_rcovs.append(cov_out)
+
+        # Update pending state: bars and ticks after the last consumed window
+        consumed_bars = n_complete_local * args.target_size
+        pending_bar_times = all_bar_times[consumed_bars:]
+        if len(pending_bar_times) > 0:
+            lo_pend = int(np.searchsorted(
+                all_tick_times,
+                int(pd.Timestamp(pending_bar_times[0]).value),
+                side="left",
+            ))
+            pending_tick_times = all_tick_times[lo_pend:]
+            pending_tick_assets = all_tick_assets[lo_pend:]
+            pending_tick_prices = all_tick_prices[lo_pend:]
+        else:
+            pending_tick_times = np.array([], dtype=np.int64)
+            pending_tick_assets = np.array([], dtype=object)
+            pending_tick_prices = np.array([], dtype=np.float64)
+
+        # Checkpoint after each file so an interrupted run can resume
+        partial_path.parent.mkdir(parents=True, exist_ok=True)
+        np.savez(
+            partial_path,
+            rcovs=(
+                np.array(completed_rcovs, dtype=np.float64)
+                if completed_rcovs else np.empty((0, n_out, n_out), dtype=np.float64)
+            ),
+            pending_bar_times=pending_bar_times,
+            pending_tick_times=pending_tick_times,
+            pending_tick_assets=pending_tick_assets,
+            pending_tick_prices=pending_tick_prices,
+            next_file_idx=np.int64(abs_file_idx + 1),
+        )
+
+    if not completed_rcovs:
+        logger.warning(f"No bar data found for HY series ({label}). Returning empty array.")
+        return np.empty((0, n_out, n_out), dtype=np.float64)
+
+    rcovs_arr = np.array(completed_rcovs, dtype=np.float64)
+    logger.info(f"HY rcov series ({label}): K={len(rcovs_arr)} base periods, shape={rcovs_arr.shape}")
+    cache_path.parent.mkdir(parents=True, exist_ok=True)
+    np.savez(cache_path, rcovs=rcovs_arr)
+    logger.info(f"HY rcov series ({label}) cached: {cache_path}")
+
+    # Remove partial checkpoint now that the final cache is written
+    if partial_path.exists():
+        partial_path.unlink()
+
+    return rcovs_arr
+
+
 def main(args):
     set_seed(args.seed)
     device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -1020,8 +1241,43 @@ def main(args):
 
     if train_returns is None and needs_returns:
         raise Exception("Train return is empty")
+
+    # Build/load HY realized-covariance series for HY model variants
+    _hy_series_types = (HARDRDHYBaseline, VHARHYBaseline)
+    needs_hy_series = any(isinstance(m, _hy_series_types) for m in models.values())
+    hy_train_rcovs: Optional[np.ndarray] = None
+    hy_test_rcovs:  Optional[np.ndarray] = None
+    if needs_hy_series:
+        _hy_test_fetcher = test_fetcher if test_arrow_path != train_arrow_path else fetcher
+        hy_train_rcovs = build_or_load_hy_rcov_series(
+            fetcher, processor, args, mixed_assets, outright_assets, M, cache_manager,
+            start_date=args.train_start, end_date=args.train_end, label="train",
+        )
+        hy_test_rcovs = build_or_load_hy_rcov_series(
+            _hy_test_fetcher, processor, args, mixed_assets, outright_assets, M, cache_manager,
+            start_date=args.test_start, end_date=args.test_end, label="test",
+        )
+        logger.info(
+            f"HY rcov series ready: train K={len(hy_train_rcovs)}, test K={len(hy_test_rcovs)}"
+        )
+
     for model_name, model in models.items():
-        if isinstance(model, DCCGARCHBaseline) and train_returns is not None:
+        # HY subclass checks must come before parent-class checks (isinstance matches parents too)
+        if isinstance(model, HARDRDHYBaseline):
+            if hy_train_rcovs is not None and len(hy_train_rcovs) > 0:
+                model.fit_rcov(hy_train_rcovs, args.target_size)
+                logger.info("HAR-DRD-HY fitted on tick-level HY series")
+            elif train_returns is not None:
+                model.fit(train_returns)
+                logger.info("HAR-DRD-HY fitted (fallback: bar returns)")
+        elif isinstance(model, VHARHYBaseline):
+            if hy_train_rcovs is not None and len(hy_train_rcovs) > 0:
+                model.fit_rcov(hy_train_rcovs, args.target_size)
+                logger.info("VHAR-HY fitted on tick-level HY series")
+            elif train_returns is not None:
+                model.fit(train_returns)
+                logger.info("VHAR-HY fitted (fallback: bar returns)")
+        elif isinstance(model, DCCGARCHBaseline) and train_returns is not None:
             model.fit(train_returns)
             logger.info("DCC-GARCH fitted")
         elif isinstance(model, HARDRDBaseline) and train_returns is not None:
@@ -1040,13 +1296,7 @@ def main(args):
         elif isinstance(model, AverageOracleBaseline):
             model.fit_oracle(test_loader)
             logger.info("AVERAGE ORACLE fitted")
-        # HY variants — same data requirements as their parents
-        elif isinstance(model, HARDRDHYBaseline) and train_returns is not None:
-            model.fit(train_returns)
-            logger.info("HAR-DRD-HY fitted")
-        elif isinstance(model, VHARHYBaseline) and train_returns is not None:
-            model.fit(train_returns)
-            logger.info("VHAR-HY fitted")
+        # DCCGARCHHYBaseline inherits DCCGARCHBaseline → already caught above
         elif isinstance(model, DCCGARCHHYBaseline) and train_returns is not None:
             model.fit(train_returns)
             logger.info("DCC-GARCH-HY fitted")
@@ -1345,38 +1595,59 @@ def main(args):
             # Run inference for all active models
             for model_name, model in models.items():
                 try:
-                    # All models should have predict() method returning (batch, n_assets, n_assets)
-                    if isinstance(model, torch.nn.Module):
-                        input_x = x_i                       # neural: keep the trained input scale
-                    elif isinstance(model, _har_vhar_types):
-                        # Deep-history econometric: feed the most-recent long_win bars in bps.
-                        L = model.long_win
-                        if win_bps.shape[0] >= L:
-                            hist = win_bps[-L:]
+                    # HY series path: bypass bar-returns predict for HY-rcov model variants
+                    _is_hy_rcov = (
+                        isinstance(model, _hy_series_types)
+                        and hy_train_rcovs is not None
+                        and len(hy_train_rcovs) > 0
+                        and hy_test_rcovs is not None
+                    )
+                    if _is_hy_rcov:
+                        k_done = (sample_idx * args.stride) // args.target_size
+                        k_long_hy = model.long_win // args.target_size + 1
+                        test_sl = hy_test_rcovs[:k_done]
+                        if k_done > 0:
+                            combined = np.concatenate(
+                                [hy_train_rcovs[-k_long_hy:], test_sl], axis=0
+                            )[-k_long_hy:]
                         else:
-                            # window_size < long_win: prepend buffer history to reach long_win
-                            pad_n = L - win_bps.shape[0]
-                            if online_returns_buffer is not None and online_returns_buffer.shape[0] >= pad_n:
-                                pad = online_returns_buffer[-pad_n:]
-                            else:
-                                pad = np.zeros((pad_n, win_bps.shape[1]), dtype=win_bps.dtype)
-                            hist = np.vstack([pad, win_bps])
-                        input_x = torch.from_numpy(hist[None].astype(np.float32))
-                    else:
-                        # Window econometric (QIS/LS/MLE/EWMA/DCC/...): bps window.
-                        input_x = x_for_baselines * CH0_INPUT_SCALE
-                    with torch.no_grad():
+                            combined = hy_train_rcovs[-k_long_hy:]
                         _t0 = time.perf_counter()
-                        pred_output = model.predict(input_x)
-                        if device == "cuda":
-                            torch.cuda.synchronize()
+                        pred_raw = model.predict_rcov(combined, args.target_size)
                         timing[model_name].append((time.perf_counter() - _t0) * 1000)
-                        if isinstance(pred_output, torch.Tensor):
-                            pred_raw = pred_output.cpu().numpy()[0]
+                    else:
+                        # All models should have predict() method returning (batch, n_assets, n_assets)
+                        if isinstance(model, torch.nn.Module):
+                            input_x = x_i                       # neural: keep the trained input scale
+                        elif isinstance(model, _har_vhar_types):
+                            # Deep-history econometric: feed the most-recent long_win bars in bps.
+                            L = model.long_win
+                            if win_bps.shape[0] >= L:
+                                hist = win_bps[-L:]
+                            else:
+                                # window_size < long_win: prepend buffer history to reach long_win
+                                pad_n = L - win_bps.shape[0]
+                                if online_returns_buffer is not None and online_returns_buffer.shape[0] >= pad_n:
+                                    pad = online_returns_buffer[-pad_n:]
+                                else:
+                                    pad = np.zeros((pad_n, win_bps.shape[1]), dtype=win_bps.dtype)
+                                hist = np.vstack([pad, win_bps])
+                            input_x = torch.from_numpy(hist[None].astype(np.float32))
                         else:
-                            pred_raw = pred_output[0]
+                            # Window econometric (QIS/LS/MLE/EWMA/DCC/...): bps window.
+                            input_x = x_for_baselines * CH0_INPUT_SCALE
+                        with torch.no_grad():
+                            _t0 = time.perf_counter()
+                            pred_output = model.predict(input_x)
+                            if device == "cuda":
+                                torch.cuda.synchronize()
+                            timing[model_name].append((time.perf_counter() - _t0) * 1000)
+                            if isinstance(pred_output, torch.Tensor):
+                                pred_raw = pred_output.cpu().numpy()[0]
+                            else:
+                                pred_raw = pred_output[0]
 
-                    is_cov_model = getattr(model, "output_type", "correlation") == "covariance"
+                    is_cov_model = _is_hy_rcov or getattr(model, "output_type", "correlation") == "covariance"
                     if is_cov_model:
                         # Keep cov-model output PER-BAR bps^2 so it matches
                         # true_cov_ret (processor divides the HY cov by

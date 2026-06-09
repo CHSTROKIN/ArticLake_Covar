@@ -1,11 +1,10 @@
 # Data Defaults
-DEFAULT_ARROW_PATH = "/rds/general/user/hq122/ephemeral/dataset_3/*.arrow" #/rds/general/user/hq122/ephemeral/dataset_3/*.arrow
+DEFAULT_ARROW_PATH = "/rds/general/user/hq122/ephemeral/dataset_4/*.arrow" #/rds/general/user/hq122/ephemeral/dataset_3/*.arrow
 DEFAULT_ARROW_PATH_2 = "dataset/*.arrow"
-# Backtest: arrow source for the TEST dataloader (set to a different folder than
-# BACKTEST_ARROW_PATH to draw the test split from a separate arrow_fetcher).
-# Defaults to BACKTEST_ARROW_PATH so behavior is unchanged unless overridden.
-BACKTEST_ARROW_PATH = "dataset/*.arrow"
-BACKTEST_TEST_ARROW_PATH = "dataset/*.arrow"
+
+
+BACKTEST_ARROW_PATH = "/rds/general/user/hq122/ephemeral/dataset_4/*.arrow"
+BACKTEST_TEST_ARROW_PATH = "/rds/general/user/hq122/ephemeral/dataset_3/*.arrow"
 
 DEFAULT_BAR_SIZE_TRAIN = "5min"
 DEFAULT_BAR_SIZE_BACKTEST = "5min"
@@ -22,16 +21,24 @@ DEFAULT_N_LEVEL = 10
 # TRAIN_TEST_END = "2026-03-01"
 
 # Training Date Defaults 2022
-TRAIN_START = "2022-02-01"
-TRAIN_END = "2022-10-01"
-TRAIN_TEST_START = "2022-10-03"
-TRAIN_TEST_END = "2022-12-31"
+# TRAIN_START = "2022-02-01"
+# TRAIN_END = "2022-10-01"
+# TRAIN_TEST_START = "2022-10-03"
+# TRAIN_TEST_END = "2022-12-31"
+
+# Training Date Defaults 2021
+TRAIN_START = "2021-01-01"
+TRAIN_END = "2021-11-01"
+TRAIN_TEST_START = "2021-11-02"
+TRAIN_TEST_END = "2021-12-31"
+
+#############################
 
 # Backtest Date Defaults 2025
-BACKTEST_TRAIN_START = "2025-09-01"
-BACKTEST_TRAIN_END = "2025-12-01"
-BACKTEST_TEST_START = "2025-12-02"
-BACKTEST_TEST_END = "2026-03-01"
+# BACKTEST_TRAIN_START = "2025-09-01"
+# BACKTEST_TRAIN_END = "2025-12-01"
+# BACKTEST_TEST_START = "2025-12-02"
+# BACKTEST_TEST_END = "2026-03-01"
 
 # Backtest Date Defaults 2022
 # BACKTEST_TRAIN_START = "2022-02-01"
@@ -40,10 +47,10 @@ BACKTEST_TEST_END = "2026-03-01"
 # BACKTEST_TEST_END = "2022-12-31"
 
 # Backtest Date Defaults total
-# BACKTEST_TRAIN_START = "2022-02-01"
-# BACKTEST_TRAIN_END = "2022-10-01"
-# BACKTEST_TEST_START = "2025-03-29"
-# BACKTEST_TEST_END = "2025-12-01"
+BACKTEST_TRAIN_START = "2021-01-01"
+BACKTEST_TRAIN_END = "2021-11-01"
+BACKTEST_TEST_START = "2022-01-01"
+BACKTEST_TEST_END = "2022-12-31"
 
 
 # Model Defaults
@@ -102,10 +109,10 @@ DEFAULT_USE_IDENTITY = False
 # =========================================================================
 # Backtest: Realized-Kernel (HY-style) Baseline Flags (all default False)
 # =========================================================================
-DEFAULT_USE_HAR_DRD_HY   = True
-DEFAULT_USE_VHAR_HY      = True
-DEFAULT_USE_DCC_GARCH_HY = True
-DEFAULT_USE_EWMA_HY      = True
+DEFAULT_USE_HAR_DRD_HY   = False
+DEFAULT_USE_VHAR_HY      = False
+DEFAULT_USE_DCC_GARCH_HY = False
+DEFAULT_USE_EWMA_HY      = False
 DEFAULT_USE_MLE_HY       = False
 DEFAULT_USE_LS_HY        = False
 DEFAULT_USE_QIS_HY       = False

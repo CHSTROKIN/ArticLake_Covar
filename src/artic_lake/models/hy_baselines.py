@@ -139,6 +139,21 @@ def realized_kernel_corr(
 # HAR-DRD with Realized Kernel
 # ---------------------------------------------------------------------------
 
+def _rcov_mean_corr(rcovs: np.ndarray) -> np.ndarray:
+    """Return correlation matrix of the mean covariance over (K, n, n) slice."""
+    c = rcovs.mean(axis=0)
+    d = np.sqrt(np.maximum(np.diag(c), 1e-12))
+    D_inv = np.diag(1.0 / d)
+    r = D_inv @ c @ D_inv
+    np.fill_diagonal(r, 1.0)
+    return np.clip(r, -0.9999, 0.9999)
+
+
+def _rcov_mean_vol(rcovs: np.ndarray) -> np.ndarray:
+    """Return per-bar variance (diagonal) of the mean covariance over (K, n, n) slice."""
+    return np.maximum(np.diag(rcovs.mean(axis=0)), 1e-16)
+
+
 class HARDRDHYBaseline(HARDRDBaseline):
     """HAR-DRD using Realized Kernel correlation instead of np.corrcoef.
 
@@ -247,6 +262,81 @@ class HARDRDHYBaseline(HARDRDBaseline):
 
         return torch.from_numpy(np.array(preds, dtype=np.float32))
 
+    def fit_rcov(self, rcov_series: np.ndarray, rcov_base: int) -> "HARDRDHYBaseline":
+        """Fit on (K, n, n) HY realized-covariance series (per-bar bps²).
+
+        Args:
+            rcov_series: Non-overlapping HY covariances, one per rcov_base bars.
+            rcov_base:   Number of bars each entry covers (= target_horizon).
+        """
+        K, n, _ = rcov_series.shape
+        k_s = max(1, self.short_win // rcov_base)
+        k_m = max(1, self.med_win   // rcov_base)
+        k_l = max(1, self.long_win  // rcov_base)
+        self._rcov_base = rcov_base
+        logger.info(f"Fitting HAR-DRD-HY (rcov) on K={K} base periods, k_s={k_s}, k_m={k_m}, k_l={k_l}.")
+
+        self.R_bar = _rcov_mean_corr(rcov_series)
+
+        if K < k_l + k_s + 2:
+            logger.warning("HY series too short for HAR-DRD-HY fitting — using fallback weights.")
+            self._fitted = True
+            return self
+
+        Y, X_s, X_m, X_l = [], [], [], []
+        step = max(1, k_s // 2)
+        for t in range(k_l, K - k_s, step):
+            R_target = _rcov_mean_corr(rcov_series[t : t + k_s])
+            R_short  = _rcov_mean_corr(rcov_series[t - k_s : t])
+            R_med    = _rcov_mean_corr(rcov_series[t - k_m : t])
+            R_long   = _rcov_mean_corr(rcov_series[t - k_l : t])
+            idx = np.triu_indices(n, k=1)
+            if len(idx[0]) == 0:
+                continue
+            Y.extend(R_target[idx]); X_s.extend(R_short[idx])
+            X_m.extend(R_med[idx]);  X_l.extend(R_long[idx])
+
+        if Y:
+            Y_arr = np.array(Y)
+            X_arr = np.column_stack((X_s, X_m, X_l))
+            try:
+                res, _ = nnls(X_arr, Y_arr)
+                total = float(res.sum())
+                if total > 0.999:
+                    res = res / total * 0.999
+                self.w_s, self.w_m, self.w_l = float(res[0]), float(res[1]), float(res[2])
+                self.w_bar = max(0.0, 1.0 - float(res.sum()))
+                logger.info(f"HAR-DRD-HY (rcov) fitted: w_s={self.w_s:.3f}, w_m={self.w_m:.3f}, "
+                            f"w_l={self.w_l:.3f}, w_bar={self.w_bar:.3f}")
+            except Exception as e:
+                logger.warning(f"HAR-DRD-HY rcov NNLS failed ({e}) — using fallback weights.")
+
+        self._fitted = True
+        return self
+
+    def predict_rcov(self, rcov_slice: np.ndarray, rcov_base: int) -> np.ndarray:
+        """Predict next-period covariance from trailing (K, n, n) HY slice. Returns (n, n)."""
+        base = rcov_base
+        k_s = max(1, self.short_win // base)
+        k_m = max(1, self.med_win   // base)
+        k_l = max(1, self.long_win  // base)
+        K = rcov_slice.shape[0]
+        n = rcov_slice.shape[1]
+
+        R_s = _rcov_mean_corr(rcov_slice[max(0, K - k_s):])
+        R_m = _rcov_mean_corr(rcov_slice[max(0, K - k_m):])
+        R_l = _rcov_mean_corr(rcov_slice[max(0, K - k_l):])
+        R_bar = self.R_bar if (self._fitted and self.R_bar is not None
+                               and self.R_bar.shape[0] == n) else np.eye(n)
+
+        R_pred = self.w_bar * R_bar + self.w_s * R_s + self.w_m * R_m + self.w_l * R_l
+        R_pred = np.clip((R_pred + R_pred.T) * 0.5, -0.9999, 0.9999)
+        np.fill_diagonal(R_pred, 1.0)
+
+        var = np.maximum(np.diag(rcov_slice[-1]), 1e-16)
+        D = np.diag(np.sqrt(var))
+        return D @ R_pred @ D
+
     def __repr__(self) -> str:
         status = "fitted" if self._fitted else "not fitted"
         return (
@@ -323,6 +413,118 @@ class VHARHYBaseline(VHARBaseline):
             preds.append(D @ R_pred @ D)
 
         return torch.from_numpy(np.array(preds, dtype=np.float32))
+
+    def fit_rcov(self, rcov_series: np.ndarray, rcov_base: int) -> "VHARHYBaseline":
+        """Fit on (K, n, n) HY realized-covariance series (per-bar bps²)."""
+        K, n, _ = rcov_series.shape
+        k_s = max(1, self.short_win // rcov_base)
+        k_m = max(1, self.med_win   // rcov_base)
+        k_l = max(1, self.long_win  // rcov_base)
+        self._rcov_base = rcov_base
+        logger.info(f"Fitting VHAR-HY (rcov) on K={K} base periods, k_s={k_s}, k_m={k_m}, k_l={k_l}.")
+
+        if K < k_l + k_s + 2:
+            logger.warning("HY series too short for VHAR-HY fitting — using fallback weights.")
+            self.vol_weights  = np.tile([0.0, 0.6, 0.3, 0.1], (n, 1))
+            self.corr_weights = np.tile([0.0, 0.6, 0.3, 0.1], (n, n, 1))
+            self._fitted = True
+            return self
+
+        targets_v, targets_z = [], []
+        X_v_s, X_v_m, X_v_l = [], [], []
+        X_z_s, X_z_m, X_z_l = [], [], []
+
+        step = max(1, k_s // 2)
+        for t in range(k_l, K - k_s, step):
+            v_t = _rcov_mean_vol(rcov_series[t : t + k_s])
+            r_t = _rcov_mean_corr(rcov_series[t : t + k_s])
+            targets_v.append(np.log(np.maximum(v_t, 1e-12)))
+            targets_z.append(self._fisher_z_transform(r_t))
+
+            v_s = _rcov_mean_vol(rcov_series[t - k_s : t])
+            v_m = _rcov_mean_vol(rcov_series[t - k_m : t])
+            v_l = _rcov_mean_vol(rcov_series[t - k_l : t])
+            r_s = _rcov_mean_corr(rcov_series[t - k_s : t])
+            r_m = _rcov_mean_corr(rcov_series[t - k_m : t])
+            r_l = _rcov_mean_corr(rcov_series[t - k_l : t])
+
+            X_v_s.append(np.log(np.maximum(v_s, 1e-12)))
+            X_v_m.append(np.log(np.maximum(v_m, 1e-12)))
+            X_v_l.append(np.log(np.maximum(v_l, 1e-12)))
+            X_z_s.append(self._fisher_z_transform(r_s))
+            X_z_m.append(self._fisher_z_transform(r_m))
+            X_z_l.append(self._fisher_z_transform(r_l))
+
+        T_s = len(targets_v)
+        ones = np.ones((T_s, 1))
+        targets_v  = np.array(targets_v);  targets_z  = np.array(targets_z)
+        X_v_s = np.array(X_v_s); X_v_m = np.array(X_v_m); X_v_l = np.array(X_v_l)
+        X_z_s = np.array(X_z_s); X_z_m = np.array(X_z_m); X_z_l = np.array(X_z_l)
+
+        self.vol_weights = np.zeros((n, 4))
+        for i in range(n):
+            X_vol = np.column_stack((ones, X_v_s[:, i], X_v_m[:, i], X_v_l[:, i]))
+            self.vol_weights[i] = self._fit_regression(X_vol, targets_v[:, i])
+
+        self.corr_weights = np.zeros((n, n, 4))
+        self.R_bar = _rcov_mean_corr(rcov_series)
+        for i in range(n):
+            for j in range(i + 1, n):
+                X_corr = np.column_stack((ones, X_z_s[:, i, j], X_z_m[:, i, j], X_z_l[:, i, j]))
+                w = self._fit_regression(X_corr, targets_z[:, i, j])
+                self.corr_weights[i, j] = w
+                self.corr_weights[j, i] = w
+
+        logger.info("VHAR-HY (rcov) fitting complete.")
+        self._fitted = True
+        return self
+
+    def predict_rcov(self, rcov_slice: np.ndarray, rcov_base: int) -> np.ndarray:
+        """Predict next-period covariance from trailing (K, n, n) HY slice. Returns (n, n)."""
+        base = rcov_base
+        k_s = max(1, self.short_win // base)
+        k_m = max(1, self.med_win   // base)
+        k_l = max(1, self.long_win  // base)
+        K = rcov_slice.shape[0]
+        n = rcov_slice.shape[1]
+
+        if not self._fitted or self.vol_weights is None or self.vol_weights.shape[0] != n:
+            self.vol_weights  = np.tile([0.0, 0.6, 0.3, 0.1], (n, 1))
+            self.corr_weights = np.tile([0.0, 0.6, 0.3, 0.1], (n, n, 1))
+
+        v_s = _rcov_mean_vol(rcov_slice[max(0, K - k_s):])
+        v_m = _rcov_mean_vol(rcov_slice[max(0, K - k_m):])
+        v_l = _rcov_mean_vol(rcov_slice[max(0, K - k_l):])
+        r_s = _rcov_mean_corr(rcov_slice[max(0, K - k_s):])
+        r_m = _rcov_mean_corr(rcov_slice[max(0, K - k_m):])
+        r_l = _rcov_mean_corr(rcov_slice[max(0, K - k_l):])
+
+        log_v_s = np.log(np.maximum(v_s, 1e-12))
+        log_v_m = np.log(np.maximum(v_m, 1e-12))
+        log_v_l = np.log(np.maximum(v_l, 1e-12))
+        z_s = self._fisher_z_transform(r_s)
+        z_m = self._fisher_z_transform(r_m)
+        z_l = self._fisher_z_transform(r_l)
+
+        pred_log_v = np.zeros(n)
+        for i in range(n):
+            pred_log_v[i] = np.dot(self.vol_weights[i], [1.0, log_v_s[i], log_v_m[i], log_v_l[i]])
+
+        pred_z_corr = np.zeros((n, n))
+        for i in range(n):
+            for j in range(i + 1, n):
+                val = np.dot(self.corr_weights[i, j], [1.0, z_s[i, j], z_m[i, j], z_l[i, j]])
+                pred_z_corr[i, j] = val
+                pred_z_corr[j, i] = val
+
+        pred_log_v = self._stabilize_log_var(pred_log_v, log_v_s, log_v_m, log_v_l)
+        pred_v = np.exp(pred_log_v)
+        pred_R = self._inverse_fisher_z(pred_z_corr)
+        pred_R = np.clip(pred_R, -0.99, 0.99)
+        np.fill_diagonal(pred_R, 1.0)
+        R_pred_psd = self._project_to_valid_corr(pred_R)
+        D = np.diag(np.sqrt(pred_v))
+        return D @ R_pred_psd @ D
 
     def __repr__(self) -> str:
         status = "fitted" if self._fitted else "not fitted"
