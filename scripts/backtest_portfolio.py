@@ -2,6 +2,7 @@
 
 import argparse
 import logging
+import pickle
 import random
 import time
 from typing import Optional
@@ -1200,36 +1201,90 @@ def main(args):
             loaded_from_cache = True
 
         if not loaded_from_cache:
-            logger.info("Extracting training returns for baseline fitting...")
-            # Ingest the MIXED universe (3M outrights + MAR-3M/DEC-3M spreads have
-            # dense ticks); reconstruct outright bar prices via P_MAR = P_3M + S
-            # before differencing so baselines see the same outright units as the
-            # model targets.
             from artic_lake.data.reconstruction import reconstruct_outright_prices
-            train_price_chunks = []
+            _tr_partial_path = _tr_cache_path.with_name(
+                _tr_cache_path.name.replace(".npz", ".partial.npz")
+            )
+            _TR_CKPT_EVERY = 100   # save partial checkpoint every N processed chunks
+
+            # Load partial checkpoint if present (timestamp-based fast-forward, same
+            # strategy as CacheManager.iter_cached — avoids per-file ArrowDataFetcher
+            # overhead that made the previous implementation ~100x slower).
+            acc_times: list = []
+            acc_prices: list = []
+            _tr_last_time: "pd.Timestamp | None" = None
+            _tr_chunk_count = 0
+
+            if _tr_partial_path.exists():
+                try:
+                    ckpt = np.load(_tr_partial_path, allow_pickle=True)
+                    acc_times   = [pd.Timestamp(t) for t in ckpt["times"].tolist()]
+                    acc_prices  = [ckpt["prices"]]
+                    _tr_last_time = pd.Timestamp(str(ckpt["last_time"]))
+                    logger.info(
+                        f"Resuming train_returns: {len(acc_times)} bars accumulated, "
+                        f"fast-forwarding past {_tr_last_time}"
+                    )
+                except Exception as _exc:
+                    logger.warning(f"Partial train_returns checkpoint corrupt ({_exc}); restarting.")
+                    acc_times, acc_prices, _tr_last_time = [], [], None
+
+            logger.info("Extracting training returns for baseline fitting...")
             for raw_chunk in tqdm(fetcher.iter_raw_data(
                 start_date=args.train_start, end_date=args.train_end
             )):
+                # Fast-forward: skip chunks already processed — no pandas work needed.
+                if _tr_last_time is not None:
+                    chunk_end = pd.Timestamp(raw_chunk["time"].iloc[-1])
+                    if chunk_end <= _tr_last_time:
+                        continue
+
                 ref_time = pd.Timestamp(raw_chunk["time"].iloc[0])
                 asset_map = resolve_asset_map(ref_time)
-                price_df, _ = processor._raw_to_bars_and_ticks(raw_chunk, mixed_assets, asset_map=asset_map)
+                price_df, _ = processor._raw_to_bars_and_ticks(
+                    raw_chunk, mixed_assets, asset_map=asset_map
+                )
                 if not price_df.empty:
                     clean_df = processor.clean_data(price_df, mixed_assets)
-                    if isinstance(clean_df.columns, pd.MultiIndex):
-                        train_price_chunks.append(clean_df["mid_price"])
-                    else:
-                        train_price_chunks.append(clean_df)
+                    chunk = (
+                        clean_df["mid_price"]
+                        if isinstance(clean_df.columns, pd.MultiIndex)
+                        else clean_df
+                    )
+                    acc_times.extend(chunk.index.tolist())
+                    acc_prices.append(chunk[mixed_assets].values)
+                    _tr_last_time = chunk.index[-1]
 
-            if train_price_chunks:
-                mixed_prices = pd.concat(train_price_chunks)
+                _tr_chunk_count += 1
+                if _tr_chunk_count % _TR_CKPT_EVERY == 0 and acc_times:
+                    _tr_partial_path.parent.mkdir(parents=True, exist_ok=True)
+                    _tr_partial_tmp = _tr_partial_path.with_suffix(".tmp.npz")
+                    try:
+                        np.savez(
+                            _tr_partial_tmp,
+                            times=np.array([str(t) for t in acc_times]),
+                            prices=np.concatenate(acc_prices),
+                            last_time=str(_tr_last_time),
+                        )
+                        _tr_partial_tmp.replace(_tr_partial_path)
+                    except Exception as _exc:
+                        logger.warning(f"Failed to save train_returns partial checkpoint: {_exc}")
+
+            # Compute returns from the fully accumulated price matrix.
+            if acc_times and acc_prices:
+                all_prices   = np.concatenate(acc_prices)
+                all_times    = pd.DatetimeIndex(acc_times)
+                mixed_prices = pd.DataFrame(all_prices, index=all_times, columns=mixed_assets)
                 mixed_prices = mixed_prices[~mixed_prices.index.duplicated()].sort_index()
 
-                mixed_arr = mixed_prices[mixed_assets].values
+                mixed_arr    = mixed_prices[mixed_assets].values
                 outright_arr = reconstruct_outright_prices(mixed_arr, mixed_assets, outright_assets)
                 mi = pd.MultiIndex.from_product([["mid_price"], outright_assets])
                 train_prices = pd.DataFrame(outright_arr, index=mixed_prices.index, columns=mi)
 
-                train_ret_df = processor.compute_price_diffs(train_prices, anchor_map=build_anchor_map(outright_assets))
+                train_ret_df = processor.compute_price_diffs(
+                    train_prices, anchor_map=build_anchor_map(outright_assets)
+                )
                 if isinstance(train_ret_df.columns, pd.MultiIndex):
                     train_ret_df = train_ret_df["mid_price"]
                 train_returns = train_ret_df.values
@@ -1238,6 +1293,9 @@ def main(args):
                 _tr_cache_path.parent.mkdir(parents=True, exist_ok=True)
                 np.savez(_tr_cache_path, train_returns=train_returns)
                 logger.info(f"train_returns saved to cache: {_tr_cache_path}")
+
+                if _tr_partial_path.exists():
+                    _tr_partial_path.unlink()
 
     if train_returns is None and needs_returns:
         raise Exception("Train return is empty")
@@ -1411,7 +1469,70 @@ def main(args):
     _anchor_map = build_anchor_map(available_assets)
     _anchor_idx = np.array([available_assets.index(_anchor_map.get(a, a)) for a in available_assets])
 
-    for batch_x, batch_y, batch_v, batch_ps, batch_pe in tqdm(test_loader):
+    # --- Backtest progress checkpoint ---
+    # Key is derived from parameters that affect computation; cosmetic flags are excluded.
+    _ckpt_key = cache_manager.make_stream_key(
+        test_data=str(args.test_arrow_path),
+        test_start=args.test_start,
+        test_end=args.test_end,
+        bar=args.bar_size,
+        target=str(args.target_size),
+        stride=str(args.stride),
+        window=str(args.window_size),
+        weight_mode=args.weight_mode,
+        vol_mode=args.vol_mode,
+        models=",".join(sorted(models.keys())),
+        version="backtest_ckpt_v1",
+    )
+    _ckpt_dir = Path(cache_manager.cache_dir)
+    _ckpt_complete_path = _ckpt_dir / f"backtest_complete_{_ckpt_key}.pkl"
+    _ckpt_partial_path  = _ckpt_dir / f"backtest_partial_{_ckpt_key}.pkl"
+    _ckpt_interval = getattr(args, "backtest_checkpoint_interval", 50)
+    _backtest_complete = False
+    _resume_from = 0
+
+    # Try complete cache first (previous full run).
+    if _ckpt_interval >= 0 and _ckpt_complete_path.exists():
+        try:
+            with open(_ckpt_complete_path, "rb") as _f:
+                _ckpt_data = pickle.load(_f)
+            metrics                 = _ckpt_data["metrics"]
+            ground_truth_corrs_list = _ckpt_data["ground_truth_corrs_list"]
+            vol_pred_list           = _ckpt_data["vol_pred_list"]
+            vol_true_list           = _ckpt_data["vol_true_list"]
+            timing                  = _ckpt_data["timing"]
+            sample_idx              = _ckpt_data["sample_idx"]
+            _backtest_complete = True
+            logger.info(
+                f"Loaded complete backtest results from cache ({sample_idx} samples): "
+                f"{_ckpt_complete_path}"
+            )
+        except Exception as _exc:
+            logger.warning(f"Complete backtest cache corrupt ({_exc}); re-running.")
+
+    # Fall back to partial checkpoint (interrupted run).
+    if not _backtest_complete and _ckpt_interval >= 0 and _ckpt_partial_path.exists():
+        try:
+            with open(_ckpt_partial_path, "rb") as _f:
+                _ckpt_data = pickle.load(_f)
+            metrics                 = _ckpt_data["metrics"]
+            ground_truth_corrs_list = _ckpt_data["ground_truth_corrs_list"]
+            vol_pred_list           = _ckpt_data["vol_pred_list"]
+            vol_true_list           = _ckpt_data["vol_true_list"]
+            timing                  = _ckpt_data["timing"]
+            online_returns_buffer   = _ckpt_data.get("online_returns_buffer", online_returns_buffer)
+            _resume_from            = _ckpt_data["sample_idx"]
+            logger.info(f"Resuming backtest from sample {_resume_from}: {_ckpt_partial_path}")
+            if _resume_from > 0 and any(hasattr(_m, "update") for _m in models.values()):
+                logger.info(
+                    f"Stateful models detected — replaying {_resume_from} update() calls "
+                    "during fast-forward (no model inference)."
+                )
+        except Exception as _exc:
+            logger.warning(f"Partial backtest checkpoint corrupt ({_exc}); restarting from scratch.")
+            _resume_from = 0
+
+    for batch_x, batch_y, batch_v, batch_ps, batch_pe in ([] if _backtest_complete else tqdm(test_loader)):
         # batch_x: (B, window, n_assets) or (B, window, n_assets, n_features)
         # batch_y: (B, n_assets, n_assets) - HY correlation from target period
         # batch_v: (B, n_assets) - log-return / semi-elasticity vol from target period
@@ -1419,6 +1540,15 @@ def main(args):
         # batch_pe: (B, n_assets) - mid-price at target period end
 
         for i in range(batch_x.shape[0]):
+            # Fast-forward already-processed samples: replay stateful updates only.
+            if sample_idx < _resume_from:
+                _skip_corr = batch_y[i].cpu().numpy()
+                for _m in models.values():
+                    if hasattr(_m, "update"):
+                        _m.update(_skip_corr)
+                sample_idx += 1
+                continue
+
             x_i = batch_x[i].unsqueeze(0).to(device)   # (1, window, ...)
             y_i = batch_y[i]                             # (n_assets, n_assets)
             v_i = batch_v[i]                             # (n_assets,)
@@ -1730,7 +1860,49 @@ def main(args):
                     metrics[strategy]["rets"].append(rets_res[strategy])
                     metrics[strategy]["weights"].append(weights_res[strategy])
 
+            # Periodic partial checkpoint (atomic write).
+            if _ckpt_interval > 0 and (sample_idx + 1) % _ckpt_interval == 0:
+                _ckpt_dir.mkdir(parents=True, exist_ok=True)
+                _ckpt_tmp = _ckpt_dir / f"backtest_partial_{_ckpt_key}_tmp.pkl"
+                try:
+                    with open(_ckpt_tmp, "wb") as _f:
+                        pickle.dump({
+                            "sample_idx":              sample_idx + 1,
+                            "metrics":                 metrics,
+                            "ground_truth_corrs_list": ground_truth_corrs_list,
+                            "vol_pred_list":           vol_pred_list,
+                            "vol_true_list":           vol_true_list,
+                            "timing":                  timing,
+                            "online_returns_buffer":   online_returns_buffer,
+                        }, _f, protocol=4)
+                    _ckpt_tmp.replace(_ckpt_partial_path)
+                    logger.info(f"Backtest checkpoint saved at sample {sample_idx + 1}.")
+                except Exception as _exc:
+                    logger.warning(f"Failed to save backtest checkpoint: {_exc}")
+
             sample_idx += 1
+
+    # Save complete backtest results so the next identical run skips the loop entirely.
+    if not _backtest_complete and _ckpt_interval >= 0:
+        _ckpt_dir.mkdir(parents=True, exist_ok=True)
+        _ckpt_tmp = _ckpt_dir / f"backtest_complete_{_ckpt_key}_tmp.pkl"
+        try:
+            with open(_ckpt_tmp, "wb") as _f:
+                pickle.dump({
+                    "sample_idx":              sample_idx,
+                    "metrics":                 metrics,
+                    "ground_truth_corrs_list": ground_truth_corrs_list,
+                    "vol_pred_list":           vol_pred_list,
+                    "vol_true_list":           vol_true_list,
+                    "timing":                  timing,
+                    "online_returns_buffer":   online_returns_buffer,
+                }, _f, protocol=4)
+            _ckpt_tmp.replace(_ckpt_complete_path)
+            logger.info(f"Complete backtest results cached: {_ckpt_complete_path}")
+            if _ckpt_partial_path.exists():
+                _ckpt_partial_path.unlink()
+        except Exception as _exc:
+            logger.warning(f"Failed to save complete backtest cache: {_exc}")
 
     n_test_samples = sample_idx
     logger.info(f"Processed {n_test_samples} test samples.")
@@ -2646,6 +2818,20 @@ if __name__ == "__main__":
         type=int,
         default=200,
         help="Number of test batches to use for each interpretability module",
+    )
+
+    # =========================================================================
+    # Backtest Checkpointing
+    # =========================================================================
+    parser.add_argument(
+        "--backtest_checkpoint_interval",
+        type=int,
+        default=50,
+        help=(
+            "Save a partial backtest checkpoint every N completed samples so an interrupted "
+            "run can resume without restarting from scratch. "
+            "0 = only save a final complete cache at the end; -1 = disable all checkpointing."
+        ),
     )
 
     args = parser.parse_args()
