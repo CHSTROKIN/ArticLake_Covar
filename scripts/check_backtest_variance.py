@@ -89,7 +89,7 @@ def main(args):
 
     logger.info("Iterating test_loader...")
     sample_idx = 0
-    for batch_x, batch_y, batch_v, batch_ps, batch_pe in tqdm(test_loader):
+    for batch_x, batch_y, batch_v, batch_ps, batch_pe, batch_t in tqdm(test_loader):
         for i in range(batch_x.shape[0]):
             y_i = batch_y[i].numpy()   # (n_assets, n_assets) HY correlation
             v_i = batch_v[i].numpy()   # (n_assets,) HY vol

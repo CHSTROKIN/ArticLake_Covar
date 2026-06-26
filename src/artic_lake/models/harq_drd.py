@@ -43,7 +43,7 @@ class HARQDRDBaseline(HARDRDBaseline):
 
     def fit(self, returns: np.ndarray) -> "HARQDRDBaseline":
         T, n_assets = returns.shape
-        logger.info(f"Fitting HARQ-DRD on {T} observations, {n_assets} assets.")
+        # logger.info(f"Fitting HARQ-DRD on {T} observations, {n_assets} assets.")
 
         self.R_bar = self._compute_realized_corr(returns)
 

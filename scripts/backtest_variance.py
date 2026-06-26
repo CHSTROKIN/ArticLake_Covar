@@ -263,7 +263,7 @@ def main(args):
     truths      = {m: [] for m in active_modes}
 
     logger.info("Running variance backtest over test set...")
-    for batch_x, batch_y, batch_v, batch_ps, batch_pe in tqdm(test_loader):
+    for batch_x, batch_y, batch_v, batch_ps, batch_pe, batch_t in tqdm(test_loader):
         for i in range(batch_x.shape[0]):
             x_i     = batch_x[i].unsqueeze(0).to(device)
             true_vol = batch_v[i].cpu().numpy()

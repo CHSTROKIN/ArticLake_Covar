@@ -55,7 +55,8 @@ class StreamingCorrelationDataset(IterableDataset):
                            torch.tensor(y, dtype=torch.float32),
                            torch.tensor(v, dtype=torch.float32),
                            torch.tensor(ps, dtype=torch.float32),
-                           torch.tensor(pe, dtype=torch.float32))
+                           torch.tensor(pe, dtype=torch.float32),
+                           torch.tensor(t_ts.value, dtype=torch.int64))
                     last_yielded_time = t_ts
                     yielded_count += 1
                 else:

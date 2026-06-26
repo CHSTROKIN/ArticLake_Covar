@@ -3,8 +3,11 @@ DEFAULT_ARROW_PATH = "/rds/general/user/hq122/ephemeral/dataset_4/*.arrow" #/rds
 DEFAULT_ARROW_PATH_2 = "dataset/*.arrow"
 
 
-BACKTEST_ARROW_PATH = "/rds/general/user/hq122/ephemeral/dataset_4/*.arrow"
-BACKTEST_TEST_ARROW_PATH = "/rds/general/user/hq122/ephemeral/dataset_3/*.arrow"
+# BACKTEST_ARROW_PATH = "/rds/general/user/hq122/ephemeral/dataset_4/*.arrow"
+# BACKTEST_TEST_ARROW_PATH = "/rds/general/user/hq122/ephemeral/dataset_3/*.arrow"
+
+BACKTEST_ARROW_PATH = "dataset/*.arrow"
+BACKTEST_TEST_ARROW_PATH = "dataset/*.arrow"
 
 DEFAULT_BAR_SIZE_TRAIN = "5min"
 DEFAULT_BAR_SIZE_BACKTEST = "5min"
@@ -27,18 +30,18 @@ DEFAULT_N_LEVEL = 10
 # TRAIN_TEST_END = "2022-12-31"
 
 # Training Date Defaults 2021
-TRAIN_START = "2021-01-01"
-TRAIN_END = "2021-11-01"
-TRAIN_TEST_START = "2021-11-02"
-TRAIN_TEST_END = "2021-12-31"
+# TRAIN_START = "2021-01-01"
+# TRAIN_END = "2021-11-01"
+# TRAIN_TEST_START = "2021-11-02"
+# TRAIN_TEST_END = "2021-12-31"
 
 #############################
 
 # Backtest Date Defaults 2025
-# BACKTEST_TRAIN_START = "2025-09-01"
-# BACKTEST_TRAIN_END = "2025-12-01"
-# BACKTEST_TEST_START = "2025-12-02"
-# BACKTEST_TEST_END = "2026-03-01"
+BACKTEST_TRAIN_START = "2025-09-01"
+BACKTEST_TRAIN_END = "2025-12-01"
+BACKTEST_TEST_START = "2025-12-02"
+BACKTEST_TEST_END = "2026-03-01"
 
 # Backtest Date Defaults 2022
 # BACKTEST_TRAIN_START = "2022-02-01"
@@ -47,15 +50,19 @@ TRAIN_TEST_END = "2021-12-31"
 # BACKTEST_TEST_END = "2022-12-31"
 
 # Backtest Date Defaults total
-BACKTEST_TRAIN_START = "2021-01-01"
-BACKTEST_TRAIN_END = "2021-11-01"
-BACKTEST_TEST_START = "2022-02-01"
-BACKTEST_TEST_END = "2022-10-01"
+# BACKTEST_TRAIN_START = "2021-01-01"
+# BACKTEST_TRAIN_END = "2021-11-01"
+# BACKTEST_TEST_START = "2022-02-01"
+# BACKTEST_TEST_END = "2022-10-01"
+
+# Nickel crisis analysis window (LME nickel trading suspended 2022-03-08..03-16)
+NICKEL_CRISIS_START = "2022-03-01"
+NICKEL_CRISIS_END = "2022-03-25"
 
 
 # Model Defaults
 DEFAULT_MODEL = "GraphTransformerJoint" # GraphTransformerJointNoAxial, GraphTransformerJointAblationAverage "SimpleNN", "Transformer", "GraphTransformer", "GraphFactorTransformer","GraphTransformerAbalation", "GraphTransformerAbalationAverage", "GraphAblationTransformerAxial", "GraphTransformerDual"
-DEFAULT_HEATMAP_MODEL = ["HAR-DRD"] # PairwiseAxialTransformers
+DEFAULT_HEATMAP_MODEL = [] # PairwiseAxialTransformers
 DEFAULT_N_METALS = 5
 DEFAULT_N_TENORS = 4
 DEFAULT_N_SPLITS = 10
@@ -88,7 +95,7 @@ DEFAULT_USE_GRAPH_TRANSFORMER_DUAL = False
 DEFAULT_USE_TRANSFORMER = True
 DEFAULT_USE_SIMPLE_NN = False
 DEFAULT_USE_NEURAL_COV = False
-DEFAULT_VOL_MODE = "historical" #joint_variance_predictor, variance_predictor, oracle, historical
+DEFAULT_VOL_MODE = "joint_variance_predictor" #joint_variance_predictor, variance_predictor, oracle, historical
 
 # =========================================================================
 # Backtest: Classical Baseline Flags (all default False)
@@ -120,9 +127,9 @@ DEFAULT_USE_QIS_HY       = False
 # New HAR-Q and Semi-HAR family
 DEFAULT_USE_VHARQ        = True
 DEFAULT_USE_HARQ_DRD     = True
-DEFAULT_USE_SEMI_HAR     = True
-DEFAULT_USE_SEMI_VHAR    = True
-DEFAULT_USE_MHEAVY       = True
+DEFAULT_USE_SEMI_HAR     = False
+DEFAULT_USE_SEMI_VHAR    = False
+DEFAULT_USE_MHEAVY       = False
 DEFAULT_USE_CHOL_MF      = False
 DEFAULT_USE_HAR_DRD_MF   = True
 
@@ -147,10 +154,17 @@ DEFAULT_CHECKPOINT_NEURAL_COV = "model_weights/neural_cov.pt"
 DEFAULT_HAR_SHORT_WIN = 102
 DEFAULT_HAR_MED_WIN = 510 * 2
 DEFAULT_HAR_LONG_WIN = 2040 * 4
+# DEFAULT_HAR_SHORT_WIN = 216
+# DEFAULT_HAR_MED_WIN = 1080
+# DEFAULT_HAR_LONG_WIN = 2040 * 4
 
 DEFAULT_VHAR_SHORT_WIN = 102
 DEFAULT_VHAR_MED_WIN = 510 
 DEFAULT_VHAR_LONG_WIN = 2040 * 4
+
+# DEFAULT_VHAR_SHORT_WIN = 216
+# DEFAULT_VHAR_MED_WIN = 1080
+# DEFAULT_VHAR_LONG_WIN = 2040 * 4
 
 DEFAULT_EWMA_ALPHA = 0.5
 
@@ -170,8 +184,8 @@ DEFAULT_CHECKPOINT_EIGEN_SHRINKAGE = "model_weights/eigen_shrinkage_mlp.pt"
 # Backtest: GraphTransformerJoint (joint correlation + variance model)
 # =========================================================================
 DEFAULT_USE_GRAPH_TRANSFORMER_JOINT        = True
-DEFAULT_CHECKPOINT_GRAPH_TRANSFORMER_JOINT  = "/rds/general/user/hq122/home/ArticLake_Covar/model_weights/GraphTransformerJoint_w2040_t102_s102_bar5min_m5t4_FullCovGMVx50.0+FisherZHuberx10.0+EigenvalueBarrierx10.0+VolQLikex1.0+LogHuberLossx5.0_20260606_150146_best.pt"
-# DEFAULT_CHECKPOINT_GRAPH_TRANSFORMER_JOINT = "/rds/general/user/hq122/home/ArticLake_Covar/model_weights/GraphTransformerJoint_w2040_t102_s102_bar5min_m5t4_FullCovGMVx50.0+FisherZHuberx10.0+EigenvalueBarrierx10.0+VolQLikex1.0+LogHuberLossx1.0_20260530_234216_best.pt"
+DEFAULT_CHECKPOINT_GRAPH_TRANSFORMER_JOINT = "/rds/general/user/hq122/home/ArticLake_Covar/model_weights/GraphTransformerJoint_w2040_t102_s102_bar5min_m5t4_FullCovGMVx50.0+FisherZHuberx10.0+EigenvalueBarrierx10.0+VolQLikex1.0+LogHuberLossx1.0_20260530_234216_best.pt" # the 2025 best parameter
+# DEFAULT_CHECKPOINT_GRAPH_TRANSFORMER_JOINT = "/rds/general/user/hq122/home/ArticLake_Covar/model_weights/GraphTransformerJoint_w2040_t102_s102_bar5min_m5t4_FullCovGMVx50.0+FisherZHuberx10.0+EigenvalueBarrierx10.0+VolQLikex1.0+LogHuberLossx1.0_20260611_195648_last.pt" # the 2021 best parameter
 
 DEFAULT_USE_GRAPH_TRANSFORMER_JOINT_ABLATION_AVERAGE        = True
 DEFAULT_CHECKPOINT_GRAPH_TRANSFORMER_JOINT_ABLATION_AVERAGE = "/rds/general/user/hq122/home/ArticLake_Covar/model_weights/GraphTransformerJointAblationAverage_w2040_t102_s102_bar5min_m5t4_FullCovGMVx50.0+FisherZHuberx10.0+EigenvalueBarrierx10.0+VolQLikex1.0+LogHuberLossx5.0_20260531_224758_last.pt"
@@ -189,5 +203,5 @@ DEFAULT_CHECKPOINT_JOINT_VARIANCE_PREDICTOR = DEFAULT_CHECKPOINT_GRAPH_TRANSFORM
 # =========================================================================
 # Backtest: Portfolio Weight Mode
 # =========================================================================
-DEFAULT_WEIGHT_MODE = "long_short" # "long_only", "short_only", "long_short", "unlimited"
+DEFAULT_WEIGHT_MODE = "long_only" # "long_only", "short_only", "long_short", "unlimited"
 DEFAULT_MAX_LEVERAGE = 5.0

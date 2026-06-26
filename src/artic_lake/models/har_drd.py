@@ -56,7 +56,7 @@ class HARDRDBaseline:
             self (for chaining).
         """
         T, n_assets = returns.shape
-        logger.info(f"Fitting HAR-DRD on {T} observations, {n_assets} assets.")
+        # logger.info(f"Fitting HAR-DRD on {T} observations, {n_assets} assets.")
         
         # Compute unconditional correlation (R_bar) safely
         self.R_bar = self._compute_realized_corr(returns)

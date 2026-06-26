@@ -291,7 +291,7 @@ class GraphTransformerJoint(BaseModel):
         std_mat = torch.bmm(std.unsqueeze(2), std.unsqueeze(1))
 
         corr = cov / std_mat.clamp(min=1e-8)
-        corr = torch.clamp(corr, min=-0.999, max=0.999)
+        # corr = torch.clamp(corr, min=-0.999, max=0.999)
         corr = corr * (1 - self.diag_mask) + self.diag_mask
 
         return corr, std

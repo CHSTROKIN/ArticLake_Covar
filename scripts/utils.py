@@ -434,7 +434,7 @@ def _make_strategy_colors(strategies):
     return _make_strategy_styles(strategies)[0]
 
 
-def plot_returns_and_variance(metrics, active_models, out_dir, args, n_test_samples):
+def plot_returns_and_variance(metrics, active_models, out_dir, args, n_test_samples, timestamps=None):
     import matplotlib.pyplot as plt
     if not args.plot_returns:
         return
@@ -450,27 +450,36 @@ def plot_returns_and_variance(metrics, active_models, out_dir, args, n_test_samp
 
     fig, axes = plt.subplots(2, 1, figsize=(12, 10))
 
+    use_dates = timestamps is not None and len(timestamps) > 0
+
     for strategy in valid_strategies:
         rets = np.array(metrics[strategy]["rets"])
         # rets are per-step portfolio returns in bps; accumulate additively so
         # the curve stays in bps (geometric cumprod would treat 5 bps as +500%).
         cum_rets = np.cumsum(rets)
-        axes[0].plot(cum_rets, label=strategy, color=colors[strategy],
+        x = timestamps if use_dates else range(len(cum_rets))
+        axes[0].plot(x, cum_rets, label=strategy, color=colors[strategy],
                      linestyle=styles[strategy])
 
     axes[0].set_title("Cumulative Portfolio P&L Out-of-Sample")
     axes[0].set_ylabel("Cumulative Return (bps)")
-    axes[0].set_xlabel("Test Steps")
+    axes[0].set_xlabel("Date" if use_dates else "Test Steps")
     axes[0].grid(True, alpha=0.3)
 
     for strategy in valid_strategies:
-        axes[1].plot(metrics[strategy]["vars"], label=strategy,
+        x = timestamps if use_dates else range(len(metrics[strategy]["vars"]))
+        axes[1].plot(x, metrics[strategy]["vars"], label=strategy,
                      color=colors[strategy], linestyle=styles[strategy], alpha=0.7)
 
     axes[1].set_title("Portfolio Variance (Risk) Out-of-Sample")
     axes[1].set_ylabel("Variance (bps²)")
-    axes[1].set_xlabel("Test Steps")
+    axes[1].set_xlabel("Date" if use_dates else "Test Steps")
     axes[1].grid(True, alpha=0.3)
+
+    if use_dates:
+        for ax in axes:
+            ax.xaxis.set_major_formatter(mdates.DateFormatter("%Y-%m-%d"))
+        fig.autofmt_xdate()
 
     # Pin both legends to the same explicit, out-of-axes location so the two
     # panels stay visually consistent. The default loc="best" let matplotlib
@@ -755,7 +764,7 @@ def diagnose_prediction_dynamics(predicted_corrs):
     print("="*60 + "\n")
 
 
-def plot_variance_diagnostics(vp, vt, available_assets, out_dir, args):
+def plot_variance_diagnostics(vp, vt, available_assets, out_dir, args, timestamps=None):
     """Diagnostic plots for VariancePredictor quality.
 
     Produces three files in out_dir:
@@ -776,6 +785,8 @@ def plot_variance_diagnostics(vp, vt, available_assets, out_dir, args):
     n_assets = len(available_assets)
     per_asset_rmse = np.sqrt(np.nanmean((vp - vt) ** 2, axis=0))
 
+    use_dates = timestamps is not None and len(timestamps) == len(vt)
+
     # ── File 1: variance_timeseries.png ──────────────────────────────────────
     n_cols = math.ceil(math.sqrt(n_assets))
     n_rows = math.ceil(n_assets / n_cols)
@@ -784,20 +795,25 @@ def plot_variance_diagnostics(vp, vt, available_assets, out_dir, args):
         figsize=(n_cols * 4, min(n_rows * 2.5, 60)),
         squeeze=False,
     )
+    x = timestamps if use_dates else range(len(vt))
     for j in range(n_assets):
         row, col = divmod(j, n_cols)
         ax = axes[row][col]
-        ax.plot(vt[:, j], color="steelblue", linewidth=0.8, label="true")
-        ax.plot(vp[:, j], color="darkorange", linewidth=0.8, label="pred")
+        ax.plot(x, vt[:, j], color="steelblue", linewidth=0.8, label="true")
+        ax.plot(x, vp[:, j], color="darkorange", linewidth=0.8, label="pred")
         ax.set_title(f"{available_assets[j]}\nRMSE={per_asset_rmse[j]:.3e}", fontsize=7, pad=2)
         ax.tick_params(labelsize=6)
         ax.grid(True, alpha=0.3, linestyle="--")
+        if use_dates:
+            ax.xaxis.set_major_formatter(mdates.DateFormatter("%Y-%m-%d"))
     for j in range(n_assets, n_rows * n_cols):
         row, col = divmod(j, n_cols)
         axes[row][col].set_visible(False)
     handles, labels = axes[0][0].get_legend_handles_labels()
     fig.legend(handles, labels, loc="upper right", fontsize=8, framealpha=0.9)
     fig.suptitle("Variance Predictor: True vs Predicted Vol Over Time", fontsize=10, y=1.005)
+    if use_dates:
+        fig.autofmt_xdate()
     plt.tight_layout()
     plt.savefig(out_dir / "variance_timeseries.png", dpi=100, bbox_inches="tight")
     plt.close(fig)
@@ -850,16 +866,19 @@ def plot_variance_diagnostics(vp, vt, available_assets, out_dir, args):
     rel_err = np.where(mask_t, (vp - vt) / vt, np.nan)
     mean_rel = np.nanmean(rel_err, axis=1)
     std_rel = np.nanstd(rel_err, axis=1)
-    steps = np.arange(len(mean_rel))
+    steps = timestamps if (use_dates and len(timestamps) == len(mean_rel)) else np.arange(len(mean_rel))
     axes[0].plot(steps, mean_rel, color="steelblue", linewidth=1.0, label="Mean rel error")
     axes[0].fill_between(steps, mean_rel - std_rel, mean_rel + std_rel,
                          alpha=0.25, color="steelblue", label="±1 std")
     axes[0].axhline(0, color="red", linewidth=0.8, linestyle="--")
     axes[0].set_title("Relative Error Over Time: (pred - true) / true", fontsize=10)
-    axes[0].set_xlabel("Test Step")
+    axes[0].set_xlabel("Date" if use_dates else "Test Step")
     axes[0].set_ylabel("Relative Error")
     axes[0].legend(fontsize=8)
     axes[0].grid(True, alpha=0.3, linestyle="--")
+    if use_dates and len(timestamps) == len(mean_rel):
+        axes[0].xaxis.set_major_formatter(mdates.DateFormatter("%Y-%m-%d"))
+        fig.autofmt_xdate()
 
     sort_idx = np.argsort(per_asset_rmse)[::-1]
     sorted_names = [available_assets[i] for i in sort_idx]

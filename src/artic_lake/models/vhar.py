@@ -283,7 +283,7 @@ class VHARQBaseline(VHARBaseline):
 
     def fit(self, returns: np.ndarray) -> "VHARQBaseline":
         T, N = returns.shape
-        logger.info(f"Fitting VHARQ on {T} obs, {N} assets.")
+        # logger.info(f"Fitting VHARQ on {T} obs, {N} assets.")
 
         H = self.short_win
         if T < self.long_win + H + 10:

@@ -659,7 +659,7 @@ if __name__ == "__main__":
                              "EigenvalueBarrier FullCovGMV VolQLike VolLogMSE VolRMSE VolMAE LogHuberLoss."
                              "VolQLike/VolLogMSE/VolRMSE/VolMAE require GraphTransformerJoint (or JointAblationAverage). "
                              "Use with --loss_weights. Takes precedence over --loss.")
-    parser.add_argument("--loss_weights", type=float, nargs="+", default=[50.0, 10.0, 10.0, 1.0, 5.0],
+    parser.add_argument("--loss_weights", type=float, nargs="+", default=[50.0, 10.0, 10.0, 1.0, 1.0],
                         metavar="W",
                         help="Space-separated weights for each loss in --losses (same order). Defaults to 1.0 for each.")
 

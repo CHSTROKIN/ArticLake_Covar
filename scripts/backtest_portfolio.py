@@ -168,6 +168,9 @@ from artic_lake.config.constants import (
     DEFAULT_USE_MHEAVY,
     DEFAULT_USE_CHOL_MF,
     DEFAULT_USE_HAR_DRD_MF,
+    DEFAULT_CACHE_DIR,
+    NICKEL_CRISIS_START,
+    NICKEL_CRISIS_END,
 )
 from artic_lake.data.reconstruction import build_reconstruction_matrix
 from artic_lake.data.constants import (
@@ -995,6 +998,27 @@ def build_or_load_hy_rcov_series(
     return rcovs_arr
 
 
+def compute_cvar(values, alpha: float = 0.05, tail: str = "left") -> float:
+    """Conditional Value-at-Risk (expected shortfall) at level alpha.
+
+    tail="left":  mean of the worst alpha fraction (lowest values) — use for returns.
+    tail="right": mean of the worst alpha fraction (highest values) — use for variance.
+    NaNs are ignored (consistent with the np.nanmean used elsewhere in the tables).
+    Returns np.nan if there are no finite values.
+    """
+    vals = np.asarray(values, dtype=np.float64)
+    vals = vals[np.isfinite(vals)]
+    if vals.size == 0:
+        return np.nan
+    if tail == "left":
+        q = np.percentile(vals, 100.0 * alpha)
+        return float(vals[vals <= q].mean())
+    elif tail == "right":
+        q = np.percentile(vals, 100.0 * (1.0 - alpha))
+        return float(vals[vals >= q].mean())
+    raise ValueError(f"tail must be 'left' or 'right', got {tail!r}")
+
+
 def main(args):
     set_seed(args.seed)
     device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -1028,7 +1052,12 @@ def main(args):
         target_horizon=args.target_size,
         n_levels=args.n_levels,
     )
-    cache_manager = CacheManager(cache_enabled=True) # Instantiate CacheManager
+    # Dataloader (Arrow-fetcher) cache: defaults to train.py's cache dir so
+    # backtest reuses the chunks already populated during training.
+    dataloader_cache_manager = CacheManager(cache_dir=args.cache_dir, cache_enabled=True)
+    # All other caches (HY rcov series, train_returns, backtest checkpoint)
+    # keep the original cwd-local ./.cache behavior.
+    cache_manager = CacheManager(cache_enabled=True)
     
 
     outright_assets = list(OUTRIGHT_ASSETS)
@@ -1041,7 +1070,7 @@ def main(args):
     train_loader, _, _ = create_time_split_dataloaders(
         fetcher=fetcher,
         processor=processor,
-        cache_manager=cache_manager,
+        cache_manager=dataloader_cache_manager,
         mixed_assets=mixed_assets,
         outright_assets=outright_assets,
         train_start=args.train_start,
@@ -1055,11 +1084,11 @@ def main(args):
     _, _, test_loader = create_time_split_dataloaders(
         fetcher=test_fetcher,
         processor=processor,
-        cache_manager=cache_manager,
+        cache_manager=dataloader_cache_manager,
         mixed_assets=mixed_assets,
         outright_assets=outright_assets,
-        train_start=args.train_start,
-        train_end=args.train_end,
+        train_start=args.test_start,
+        train_end=args.test_end,
         test_start=args.test_start,
         test_end=args.test_end,
         n_splits=1,
@@ -1403,6 +1432,7 @@ def main(args):
     ground_truth_corrs_list = []  # For paired heatmaps
     vol_pred_list = []   # Collected when vol_mode uses a predictor model
     vol_true_list = []
+    sample_timestamps = []  # Per-sample "as-of" timestamp (end of target window)
     logger.info("Starting backtest loop over test_loader...")
 
     # Initialize metrics for all models
@@ -1482,7 +1512,14 @@ def main(args):
         weight_mode=args.weight_mode,
         vol_mode=args.vol_mode,
         models=",".join(sorted(models.keys())),
-        version="backtest_ckpt_v1",
+        # Model weights affect every prediction: include all checkpoint paths so
+        # swapping a .pt file invalidates the cached results.
+        ckpts=",".join(
+            f"{k}={getattr(args, k)}"
+            for k in sorted(vars(args))
+            if k.startswith("checkpoint_") and getattr(args, k)
+        ),
+        version="backtest_ckpt_v2",
     )
     _ckpt_dir = Path(cache_manager.cache_dir)
     _ckpt_complete_path = _ckpt_dir / f"backtest_complete_{_ckpt_key}.pkl"
@@ -1501,6 +1538,7 @@ def main(args):
             vol_pred_list           = _ckpt_data["vol_pred_list"]
             vol_true_list           = _ckpt_data["vol_true_list"]
             timing                  = _ckpt_data["timing"]
+            sample_timestamps       = _ckpt_data.get("sample_timestamps", [])
             sample_idx              = _ckpt_data["sample_idx"]
             _backtest_complete = True
             logger.info(
@@ -1520,6 +1558,7 @@ def main(args):
             vol_pred_list           = _ckpt_data["vol_pred_list"]
             vol_true_list           = _ckpt_data["vol_true_list"]
             timing                  = _ckpt_data["timing"]
+            sample_timestamps       = _ckpt_data.get("sample_timestamps", [])
             online_returns_buffer   = _ckpt_data.get("online_returns_buffer", online_returns_buffer)
             _resume_from            = _ckpt_data["sample_idx"]
             logger.info(f"Resuming backtest from sample {_resume_from}: {_ckpt_partial_path}")
@@ -1532,7 +1571,7 @@ def main(args):
             logger.warning(f"Partial backtest checkpoint corrupt ({_exc}); restarting from scratch.")
             _resume_from = 0
 
-    for batch_x, batch_y, batch_v, batch_ps, batch_pe in ([] if _backtest_complete else tqdm(test_loader)):
+    for batch_x, batch_y, batch_v, batch_ps, batch_pe, batch_t in ([] if _backtest_complete else tqdm(test_loader)):
         # batch_x: (B, window, n_assets) or (B, window, n_assets, n_features)
         # batch_y: (B, n_assets, n_assets) - HY correlation from target period
         # batch_v: (B, n_assets) - log-return / semi-elasticity vol from target period
@@ -1546,6 +1585,7 @@ def main(args):
                 for _m in models.values():
                     if hasattr(_m, "update"):
                         _m.update(_skip_corr)
+                sample_timestamps.append(pd.Timestamp(int(batch_t[i])))
                 sample_idx += 1
                 continue
 
@@ -1826,7 +1866,7 @@ def main(args):
                     metrics[model_name]["cov_frob_err"].append(get_frob_err(pred_cov_ret, true_cov_ret))
                     metrics[model_name]["cov_rmse_err"].append(get_rmse_err(pred_cov_ret, true_cov_ret))
                     metrics[model_name]["cov_mae_err"].append(get_mae_err(pred_cov_ret, true_cov_ret))
-                    metrics[model_name]["cov_qlike"].append(get_qlike(pred_cov_ret, true_cov_ret))
+                    # metrics[model_name]["cov_qlike"].append(get_qlike(pred_cov_ret, true_cov_ret))
 
                     # Save predictions for any model requested via --heatmap_models
                     if model_name in heatmap_model_set:
@@ -1873,6 +1913,7 @@ def main(args):
                             "vol_pred_list":           vol_pred_list,
                             "vol_true_list":           vol_true_list,
                             "timing":                  timing,
+                            "sample_timestamps":       sample_timestamps,
                             "online_returns_buffer":   online_returns_buffer,
                         }, _f, protocol=4)
                     _ckpt_tmp.replace(_ckpt_partial_path)
@@ -1880,6 +1921,7 @@ def main(args):
                 except Exception as _exc:
                     logger.warning(f"Failed to save backtest checkpoint: {_exc}")
 
+            sample_timestamps.append(pd.Timestamp(int(batch_t[i])))
             sample_idx += 1
 
     # Save complete backtest results so the next identical run skips the loop entirely.
@@ -1895,6 +1937,7 @@ def main(args):
                     "vol_pred_list":           vol_pred_list,
                     "vol_true_list":           vol_true_list,
                     "timing":                  timing,
+                    "sample_timestamps":       sample_timestamps,
                     "online_returns_buffer":   online_returns_buffer,
                 }, _f, protocol=4)
             _ckpt_tmp.replace(_ckpt_complete_path)
@@ -1932,15 +1975,16 @@ def main(args):
     all_strategies = ["ground_truth"] + sorted(list(models.keys())) + ["equal_weight"]
 
     # ── Table 1: Portfolio metrics + covariance-space errors ─────────────────
-    print("\n" + "=" * 150)
+    print("\n" + "=" * 190)
     print("BACKTEST RESULTS — Table 1: Portfolio Metrics & Covariance-Space Errors")
-    print("=" * 150)
+    print("=" * 190)
     print(
-        f"{'Strategy':<24} | {'Mean Var (Risk)':<20} | {'Mean Return':<20} "
+        f"{'Strategy':<24} | {'Mean Var':<12} | {'Std Var':<12} | {'CVaR5% Var':<12} "
+        f"| {'Mean Return':<12} | {'Std Return':<12} | {'CVaR5% Ret':<12} "
         f"| {'Avg Cov Frob':<14} | {'Avg Cov RMSE':<14} | {'Avg Cov MAE':<14} "
         f"| {'Avg Cov QLIKE':<14} | {'Output Type':<12}"
     )
-    print("-" * 150)
+    print("-" * 190)
 
     for strategy in all_strategies:
         if strategy not in metrics:
@@ -1948,6 +1992,10 @@ def main(args):
 
         mean_var = np.nanmean(metrics[strategy]["vars"])
         mean_ret = np.nanmean(metrics[strategy]["rets"])
+        std_var = np.nanstd(metrics[strategy]["vars"])
+        std_ret = np.nanstd(metrics[strategy]["rets"])
+        cvar_var = compute_cvar(metrics[strategy]["vars"], alpha=0.05, tail="right")
+        cvar_ret = compute_cvar(metrics[strategy]["rets"], alpha=0.05, tail="left")
 
         frob_str = (
             f"{np.nanmean(metrics[strategy]['cov_frob_err']):.6f}"
@@ -1976,12 +2024,13 @@ def main(args):
             label = f"{strategy} (legal baseline)"
 
         print(
-            f"{label:<24} | {mean_var:<20.6e} | {mean_ret:<20.6e} "
+            f"{label:<24} | {mean_var:<12.4e} | {std_var:<12.4e} | {cvar_var:<12.4e} "
+            f"| {mean_ret:<12.4e} | {std_ret:<12.4e} | {cvar_ret:<12.4e} "
             f"| {frob_str:<14} | {rmse_str:<14} | {mae_str:<14} "
             f"| {qlike_str:<14} | {out_type:<12}"
         )
 
-    print("=" * 150)
+    print("=" * 190)
 
     # ── Table 2: Correlation-space errors ────────────────────────────────────
     print("\n" + "=" * 90)
@@ -2046,11 +2095,84 @@ def main(args):
 
     active_model_keys = list(models.keys())
     plot_error_metrics(metrics, active_model_keys, out_dir, args)
-    plot_returns_and_variance(metrics, active_model_keys, out_dir, args, n_test_samples)
+    plot_returns_and_variance(metrics, active_model_keys, out_dir, args, n_test_samples, timestamps=sample_timestamps)
     plot_portfolio_weights(metrics, active_model_keys, out_dir, args, n_test_samples, available_assets, n_assets)
     plot_extra_analytics(metrics, active_model_keys, out_dir, args, n_test_samples)
     if vp is not None:
-        plot_variance_diagnostics(vp, vt, available_assets, out_dir, args)
+        plot_variance_diagnostics(vp, vt, available_assets, out_dir, args, timestamps=sample_timestamps)
+
+    # ── Crisis-window analysis (e.g. nickel crisis, 2022-03) ──────────────────
+    if getattr(args, "plot_crisis", True) and sample_timestamps:
+        crisis_start_ts = pd.Timestamp(args.crisis_start)
+        crisis_end_ts = pd.Timestamp(args.crisis_end)
+        crisis_mask = np.array([
+            crisis_start_ts <= ts <= crisis_end_ts for ts in sample_timestamps
+        ])
+        n_crisis = int(crisis_mask.sum())
+        logger.info(
+            f"Backtest samples span {sample_timestamps[0]} .. {sample_timestamps[-1]} "
+            f"({len(sample_timestamps)} samples); crisis window "
+            f"[{args.crisis_start}, {args.crisis_end}] -> {n_crisis} samples."
+        )
+        if n_crisis == 0:
+            logger.warning(
+                "Crisis window has 0 samples — try an earlier --test_start so the "
+                "window_size lookback buffer fills before --crisis_start."
+            )
+        else:
+            crisis_timestamps = [ts for ts, m in zip(sample_timestamps, crisis_mask) if m]
+            crisis_out_dir = out_dir / "crisis_analysis"
+            crisis_out_dir.mkdir(parents=True, exist_ok=True)
+
+            metrics_crisis = {}
+            for strategy, strat_metrics in metrics.items():
+                sliced = dict(strat_metrics)
+                for field, values in strat_metrics.items():
+                    if isinstance(values, list) and len(values) == len(sample_timestamps):
+                        sliced[field] = [v for v, m in zip(values, crisis_mask) if m]
+                metrics_crisis[strategy] = sliced
+
+            plot_returns_and_variance(
+                metrics_crisis, active_model_keys, crisis_out_dir, args,
+                n_test_samples=n_crisis, timestamps=crisis_timestamps,
+            )
+
+            if vp is not None and len(vp) == len(sample_timestamps):
+                vp_crisis = vp[crisis_mask]
+                vt_crisis = vt[crisis_mask]
+                plot_variance_diagnostics(
+                    vp_crisis, vt_crisis, available_assets, crisis_out_dir, args,
+                    timestamps=crisis_timestamps,
+                )
+
+            # Full-period vs. crisis-window summary table
+            print("\n" + "=" * 100)
+            print(f"BACKTEST RESULTS — Crisis Window Summary [{args.crisis_start} .. {args.crisis_end}]")
+            print("=" * 100)
+            print(
+                f"{'Strategy':<24} | {'Frob Err (full)':<16} | {'Frob Err (crisis)':<18} "
+                f"| {'RMSE Err (full)':<16} | {'RMSE Err (crisis)':<18} "
+                f"| {'QLIKE (full)':<14} | {'QLIKE (crisis)':<16} "
+                f"| {'Var (full)':<14} | {'Var (crisis)':<14}"
+            )
+            print("-" * 100)
+            for strategy in all_strategies:
+                if strategy not in metrics:
+                    continue
+                full_m = metrics[strategy]
+                crisis_m = metrics_crisis[strategy]
+
+                def _fmt(d, key):
+                    vals = d.get(key)
+                    return f"{np.nanmean(vals):.6f}" if vals else "N/A"
+
+                print(
+                    f"{strategy:<24} | {_fmt(full_m, 'frob_err'):<16} | {_fmt(crisis_m, 'frob_err'):<18} "
+                    f"| {_fmt(full_m, 'rmse_err'):<16} | {_fmt(crisis_m, 'rmse_err'):<18} "
+                    f"| {_fmt(full_m, 'cov_qlike'):<14} | {_fmt(crisis_m, 'cov_qlike'):<16} "
+                    f"| {_fmt(full_m, 'vars'):<14} | {_fmt(crisis_m, 'vars'):<14}"
+                )
+            print("=" * 100)
 
     for heatmap_key in heatmap_model_set:
         predicted_corrs = metrics.get(heatmap_key, {}).get("predicted_corrs", [])
@@ -2211,6 +2333,14 @@ if __name__ == "__main__":
     parser.add_argument("--target_size", type=int, default=DEFAULT_TARGET_HORIZON)
     parser.add_argument("--stride", type=int, default=DEFAULT_STRIDE)
     parser.add_argument("--batch_size", type=int, default=DEFAULT_BATCH_SIZE_BACKTEST)
+    parser.add_argument(
+        "--cache_dir",
+        type=str,
+        default='./.cache',
+        help="Directory for the dataloader/HY/return-series .npz caches. "
+             f"Use '{DEFAULT_CACHE_DIR}' to reuse the cache populated by train.py (default), "
+             "or './.cache' for a backtest-local cache (the old default before this flag existed).",
+    )
     # parser.add_argument(
     #     "--checkpoint_path",
     #     type=str,
@@ -2219,6 +2349,12 @@ if __name__ == "__main__":
     # )
     parser.add_argument("--epochs", type=int, default=10)
     parser.add_argument("--seed", type=int, default=DEFAULT_SEED)
+    parser.add_argument("--crisis_start", type=str, default=NICKEL_CRISIS_START,
+                         help="Start date of crisis sub-window for dedicated analysis/plots.")
+    parser.add_argument("--crisis_end", type=str, default=NICKEL_CRISIS_END,
+                         help="End date of crisis sub-window for dedicated analysis/plots.")
+    parser.add_argument("--plot_crisis", action="store_true", default=False,
+                         help="Generate crisis-window plots/summary if the test range overlaps [crisis_start, crisis_end].")
     parser.add_argument(
         "--n_splits", type=int, default=DEFAULT_N_SPLITS, help="Number of K-fold splits within the train window"
     )
@@ -2826,11 +2962,12 @@ if __name__ == "__main__":
     parser.add_argument(
         "--backtest_checkpoint_interval",
         type=int,
-        default=50,
+        default=-1,
         help=(
             "Save a partial backtest checkpoint every N completed samples so an interrupted "
             "run can resume without restarting from scratch. "
-            "0 = only save a final complete cache at the end; -1 = disable all checkpointing."
+            "0 = only save a final complete cache at the end; -1 = disable all checkpointing (default: "
+            "results are always recomputed so model/weight changes are never masked by stale caches)."
         ),
     )
 
