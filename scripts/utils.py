@@ -8,7 +8,6 @@ import os
 import matplotlib.dates as mdates
 from pathlib import Path
 import logging
-import cvxpy as cp
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -25,125 +24,32 @@ def set_seed(seed: int = 42):
 
 
 def compute_portfolio_variance(weights: np.ndarray, cov_matrix: np.ndarray) -> float:
-    return float(weights.T @ cov_matrix @ weights)
+    from artic_lake.evaluation.benchmark import portfolio_variance
+
+    return portfolio_variance(weights, cov_matrix)
 
 
 def compute_portfolio_return(weights: np.ndarray, mean_returns: np.ndarray) -> float:
     return float(weights.T @ mean_returns)
 
 
-# def get_min_variance_weights(cov_matrix: np.ndarray) -> np.ndarray:
-#     """Computes the weights for the Global Minimum Variance Portfolio.
-
-#     Uses the analytical solution w = Σ⁻¹1 / (1ᵀΣ⁻¹1) with pinv for
-#     numerical stability. If the resulting weights are extreme (>5x
-#     leverage on any asset), falls back to a ridge-regularised solution.
-#     """
-#     n = cov_matrix.shape[0]
-#     if np.any(np.isnan(cov_matrix)) or np.any(np.isinf(cov_matrix)):
-#         return np.ones(n) / n
-
-#     def _solve(mat: np.ndarray) -> np.ndarray:
-#         inv = np.linalg.pinv(mat)
-#         ones = np.ones(n)
-#         w = inv @ ones
-#         w_sum = ones.T @ inv @ ones
-#         if w_sum == 0 or np.isnan(w_sum):
-#             return np.ones(n) / n
-#         return w / w_sum
-
-#     try:
-#         weights = _solve(cov_matrix)
-#     except np.linalg.LinAlgError:
-#         return np.ones(n) / n
-
-#     # Post-hoc guard: if weights are extreme, fall back to ridge
-#     if np.max(np.abs(weights)) > 5.0:
-#         ridge = (np.trace(cov_matrix) / n) * 1e-4
-#         try:
-#             weights = _solve(cov_matrix + np.eye(n) * max(ridge, 1e-12))
-#         except np.linalg.LinAlgError:
-#             return np.ones(n) / n
-
-#     return weights
 def get_min_variance_weights(
     cov_matrix: np.ndarray,
     vol_threshold: float = 1e-5,
     mode: str = "long_only",
     max_leverage: float = 10.0,
 ) -> np.ndarray:
-    """Global minimum variance weights with selectable constraint mode.
+    """Global minimum variance weights (delegates to PyPortfolioOpt).
 
-    Solved as a convex QP via CVXPY (Clarabel). The covariance is symmetrised
-    and ridge-regularised before being wrapped in cp.psd_wrap so the solver
-    treats it as exactly PSD even when numerical noise pushes it slightly
-    indefinite.
-
-    Modes:
-        long_only   – bounds [0, 1], sum = 1
-        short_only  – bounds [-1, 0], sum = -1
-        long_short  – bounds [-max_leverage, max_leverage], sum = 1,
-                      gross exposure ≤ max_leverage
-        unlimited   – analytical solution w ∝ Σ⁻¹1, no bounds
+    Kept for backward compatibility; see
+    ``artic_lake.evaluation.benchmark.min_variance_weights``.
     """
-    n = cov_matrix.shape[0]
-    weights = np.zeros(n)
+    from artic_lake.evaluation.benchmark import min_variance_weights
 
-    variances = np.diag(cov_matrix)
-    live_assets = variances > vol_threshold
+    return min_variance_weights(
+        cov_matrix, mode=mode, max_leverage=max_leverage, vol_threshold=vol_threshold
+    )
 
-    if not np.any(live_assets):
-        return np.ones(n) / n
-
-    sub_cov = cov_matrix[np.ix_(live_assets, live_assets)]
-    m = sub_cov.shape[0]
-
-    if mode == "unlimited":
-        ones = np.ones(m)
-        try:
-            inv_cov = np.linalg.pinv(sub_cov)
-            w_raw = inv_cov @ ones
-            denom = ones @ w_raw
-            sub_weights = w_raw / denom if abs(denom) > 1e-12 else ones / m
-        except np.linalg.LinAlgError:
-            sub_weights = ones / m
-        weights[live_assets] = sub_weights
-        return weights
-
-    sub_cov_sym = 0.5 * (sub_cov + sub_cov.T)
-    ridge = max(np.trace(sub_cov_sym) / m, 1e-12) * 1e-10
-    sub_cov_sym = sub_cov_sym + np.eye(m) * ridge
-    Sigma = cp.psd_wrap(sub_cov_sym)
-
-    w = cp.Variable(m)
-    objective = cp.Minimize(cp.quad_form(w, Sigma))
-
-    if mode == "short_only":
-        constraints = [w >= -1.0, w <= 0.0, cp.sum(w) == -1.0]
-        fallback = -np.ones(m) / m
-        post = lambda x: np.minimum(x, 0.0)
-    elif mode == "long_short":
-        constraints = [
-            w >= -max_leverage,
-            w <= max_leverage,
-            cp.sum(w) == 1.0,
-            cp.norm1(w) <= max_leverage,
-        ]
-        fallback = np.ones(m) / m
-        post = lambda x: x
-    else:  # long_only (default)
-        constraints = [w >= 0.0, w <= 1.0, cp.sum(w) == 1.0]
-        fallback = np.ones(m) / m
-        post = lambda x: np.maximum(x, 0.0)
-
-    try:
-        cp.Problem(objective, constraints).solve(solver=cp.CLARABEL)
-        sub_weights = post(w.value) if w.value is not None else fallback
-    except (cp.error.SolverError, cp.error.DCPError):
-        sub_weights = fallback
-
-    weights[live_assets] = sub_weights
-    return weights
 
 def get_equal_weights(n: int) -> np.ndarray:
     """Computes equal weights wrapper."""
