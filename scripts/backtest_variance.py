@@ -13,6 +13,7 @@ import numpy as np
 import torch
 from pathlib import Path
 from tqdm import tqdm
+from artic_lake.evaluation.volatility import forecast_volatility, outright_returns
 from artic_lake.data.reconstruction import build_reconstruction_matrix
 from utils import set_seed, plot_variance_diagnostics, plot_variance_diagnostics_all_modes
 
@@ -20,7 +21,6 @@ from artic_lake.data.cache_manager import CacheManager
 from artic_lake.data import ArrowDataFetcher, DataProcessor, create_time_split_dataloaders, OUTRIGHT_ASSETS, MIXED_ASSETS
 from artic_lake.models.variance_predictor import VariancePredictor
 from artic_lake.models.graph_transformer_joint import GraphTransformerJoint
-from artic_lake.data.constants import FEATURE_RETURN_SCALE
 from artic_lake.config.constants import (
     DEFAULT_ARROW_PATH,
     DEFAULT_BAR_SIZE_BACKTEST,
@@ -40,9 +40,6 @@ from artic_lake.config.constants import (
     DEFAULT_USE_JOINT_VARIANCE_PREDICTOR,
     DEFAULT_CHECKPOINT_JOINT_VARIANCE_PREDICTOR,
 )
-from artic_lake.data.constants import (
-    CH0_INPUT_SCALE
-)
 from artic_lake.data import (
     ArrowDataFetcher,
     DataProcessor,
@@ -59,51 +56,6 @@ logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
 ALL_MODES = ["historical", "oracle", "variance_predictor", "joint_variance_predictor"]
-# With bps-scaled returns, dead-water spreads have per-bar std ~0.01-0.1 bps.
-# 1e-4 bps is extremely conservative; adjust if false positives appear.
-DEAD_THRESHOLD = 1e-4
-
-
-def _compute_pred_vol(
-    mode: str,
-    x_i: torch.Tensor,
-    true_vol: np.ndarray,
-    target_size: int,
-    variance_predictor,
-    joint_variance_predictor,
-) -> np.ndarray:
-    """Return predicted vol array (n_assets,) for the given mode."""
-    if mode == "oracle":
-        return np.clip(true_vol.copy(), 1e-8, None)
-
-    if mode == "historical":
-        # process_data 里 x[...,0] 除过 CH0_INPUT_SCALE，先乘回去还原成 bps 收益
-        rw = x_i[0, :, :, 0].cpu().numpy() * CH0_INPUT_SCALE        # (window, n_mixed), bps
-        cov_mixed = np.cov(rw, rowvar=False)                        # per-bar 样本协方差 (mixed 空间)
-        cov_out   = M @ cov_mixed @ M.T                            # lift 到 outright 腿
-        hist_vol  = np.sqrt(np.clip(np.diag(cov_out), 1e-16, None)) # per-bar bps vol —— 已与 target V 同尺度
-        # 不要 * sqrt(target_size)：target V 已经是 per-bar（process_data 除过 target_horizon）
-        return np.clip(hist_vol, 1e-8, None)
-
-    if mode == "variance_predictor":
-        with torch.no_grad():
-            pred_vol = variance_predictor.predict(x_i).numpy()[0]
-        if x_i.dim() == 4:
-            returns_window = x_i[0, :, :, 0].cpu().numpy() / FEATURE_RETURN_SCALE
-        else:
-            returns_window = x_i[0].cpu().numpy() / FEATURE_RETURN_SCALE
-        hist_vol = np.nanstd(returns_window, axis=0)
-        is_dead = hist_vol < DEAD_THRESHOLD
-        pred_vol = np.where(is_dead, np.maximum(hist_vol, 1e-8), pred_vol)
-        return np.clip(pred_vol, 1e-8, None)
-
-    if mode == "joint_variance_predictor":
-        with torch.no_grad():
-            joint_variance_predictor.predict(x_i)
-            pred_vol = joint_variance_predictor.last_pred_var.cpu().numpy()[0]
-        return np.clip(pred_vol, 1e-8, None)
-
-    raise ValueError(f"Unknown vol mode: {mode}")
 
 
 def _print_per_asset_table(mode: str, vp: np.ndarray, vt: np.ndarray, asset_names: list):
@@ -269,9 +221,10 @@ def main(args):
             true_vol = batch_v[i].cpu().numpy()
             true_vol = np.clip(true_vol, 1e-8, None)
 
+            returns = outright_returns(x_i, M)
             for mode in active_modes:
-                pred_vol = _compute_pred_vol(
-                    mode, x_i, true_vol, args.target_size,
+                pred_vol = forecast_volatility(
+                    mode, x_i, returns, true_vol,
                     variance_predictor, joint_variance_predictor,
                 )
                 predictions[mode].append(pred_vol)

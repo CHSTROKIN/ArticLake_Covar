@@ -1,23 +1,11 @@
-# ArticLake: Base Metal Correlation Estimator
+# ArticLake Covar
 
-ArticLake is a deep learning framework designed to estimate and predict correlation matrices for base metals. It leverages advanced architectures like Graph Transformers to capture the inherent structural relationships between different metals and their tenors, while handling asynchronous data using the Hayashi-Yoshida estimator.
+Forecast base-metal correlation and covariance matrices from LME Arrow ticks.
+The pipeline reconstructs outright legs from liquid spreads, computes
+Hayashi–Yoshida targets and compares graph models with econometric baselines
+using minimum-variance portfolios.
 
-## 🚀 Key Features
-
-- **Advanced Deep Learning Models**:
-    - **Graph Transformer**: A structure-aware model that explicitly encodes metal-tenor relationships using graph attention and hierarchical masks.
-    - **Time-Series Transformer**: Standard attention-based architecture for capturing temporal dependencies.
-    - **Simple NN**: Robust feedforward baseline for quick experimentation.
-- **Financial Estimators**:
-    - **Hayashi-Yoshida (HY) Estimator**: Handles asynchronous high-frequency data for unbiased correlation estimation.
-    - **EWMA Baseline**: Classic Exponentially Weighted Moving Average for performance benchmarking.
-- **Robust Pipeline**:
-    - Automatic data fetching from Yahoo Finance.
-    - Preprocessing with sliding windows and Cholesky-based decoders to ensure positive semi-definite (PSD) correlation matrices.
-    - Full visualization suite for price history and correlation heatmaps.
-- **Experiment Tracking**: Integrated with **Weights & Biases (W&B)** for monitoring training progress and comparing model versions.
-
-## 🛠 Installation
+## Environment
 
 ### Prerequisites
 - Python 3.10 or higher
@@ -36,75 +24,54 @@ ArticLake is a deep learning framework designed to estimate and predict correlat
    conda create -n artic_lake_env -c conda-forge python=3.11 pip r-base r-forecast r-sandwich r-lmtest
    conda activate artic_lake_env
    Rscript -e 'install.packages("MCS", repos="https://cloud.r-project.org")'
-   python -m pip install -e .
+   python -m pip install -e ".[dev]"
    ```
+
+Run `python -m pytest -q` from the repository root. R and MCS are needed
+for the default statistical backend. Python-only runs can omit the R packages.
+
+## Training
+
+Supply local Arrow files. The repository does not include the market dataset.
+Use dates covered by your data. These examples use the final walk-forward fold.
+
+```bash
+conda activate artic_lake_env
+python scripts/train.py --arrow_path 'dataset/*.arrow' --model GraphTransformer \
+  --train_start 2025-04-01 --train_end 2025-12-01 \
+  --test_start 2025-12-02 --test_end 2026-03-01 \
+  --n_splits 10 --fold_idx -1 --no-wandb
+python scripts/train_variance.py --arrow_path 'dataset/*.arrow' \
+  --n_splits 10 --fold_idx -1 --no-wandb
+```
+
+Both trainers select by validation loss and restore the selected weights before
+reporting test metrics. Each invocation trains one fold. Keep the test interval
+independent of model and hyperparameter choices. Omit `--no-wandb` to log runs.
 
 ### Portfolio backtests
 
-Run `python scripts/backtest_portfolio.py --help` for dataset and checkpoint options.
-The default uses R for Diebold-Mariano and Model Confidence Set tests (MCS 0.2.1
-or newer, Tmax). Python handles portfolio optimization, SPA and performance
-summaries. The default summary compares strategies on shared samples.
+Run `python scripts/backtest_portfolio.py --help` for model flags and checkpoint
+paths. Use `python scripts/backtest_variance.py --help` for volatility comparisons.
+Match the asset universe, window, horizon, bar size and feature depth of the
+checkpoint. Historical volatility is the default. Oracle volatility uses future
+data and is only an upper-bound reference.
 
-Pass `--stat_backend python` to use the original CVXPY weights, NumPy losses
-and per-strategy means, with statsmodels and arch for DM and MCS. This mode
-requires only the Python dependencies. Add `--skip_stat_tests` to skip the
-statistical evaluation. Both backends use aligned observations for each test.
-Use separate `--stat_out_dir` directories to compare runs.
+R handles Diebold–Mariano and Model Confidence Set tests by default. Use
+`--stat_backend python` for CVXPY weights, NumPy losses and Python tests, or
+`--skip_stat_tests` to skip statistical evaluation. Both backends use common
+successful samples for summary tables and statistical comparisons.
 
-## 📈 Usage
+## Repository guide
 
-### 1. Data Fetching & Analysis
-Fetch high-frequency data and compute the initial Hayashi-Yoshida correlation matrix:
-```bash
-python scripts/fetch_data.py --interval 5m --period 1mo --output_dir data_metals --plot
-```
+- `src/artic_lake/data/` reads Arrow data, reconstructs assets and caches windows.
+- `src/artic_lake/models/` contains graph, volatility and econometric models.
+- `src/artic_lake/training/` contains the correlation trainer and losses.
+- `src/artic_lake/evaluation/` provides portfolio, volatility and statistical tools.
+- `scripts/` contains runnable training, backtest and diagnostic commands.
+- `tests/` covers forecast alignment, selection and benchmark calculations.
+- `notebook/` and `design/` contain exploratory work and architecture notes.
 
-### 2. Training Models
-Train the Graph Transformer (or other models) on the fetched data:
-```bash
-python scripts/train.py --model GraphTransformer --window_size 100 --batch_size 32
-```
-
-**Available Models**: `SimpleNN`, `TimeSeriesTransformer`, `GraphTransformer`.
-
-## 🏗 Architecture
-
-### Graph Transformer
-The core innovation is the Graph Transformer, which encodes the prior knowledge that:
-- Same metal, different tenors -> High correlation.
-- Same tenor, different metals -> Medium correlation.
-- Different metal and tenor -> Lower correlation.
-
-It uses an LSTM time encoder per asset, followed by learnable metal/tenor embeddings and a graph attention layer with structure-aware masking.
-
-### Cholesky Decoder
-To guarantee that predicted correlation matrices are valid (Positive Semi-Definite), the models output the lower triangular elements of a Cholesky factor $L$, forming the matrix as $C = LL^T$ (with normalization).
-
-## 📁 Project Structure
-
-```
-.
-├── artic_lake/             # Main package
-│   ├── config/             # Pydantic settings and configurations
-│   ├── scripts/            # Executable scripts (train, fetch)
-│   ├── src/                # Source code
-│   │   ├── data/           # Fetchers, processors, HY estimators
-│   │   ├── models/         # NN architectures (GraphTransformer, etc.)
-│   │   ├── training/       # Trainer logic and evaluation
-│   │   └── visualization/  # Plotting utilities
-│   └── tests/              # Unit tests
-├── data_metals/            # Generated data and plots
-├── notebooks/              # Research and exploration notebooks
-└── README.md               # Project documentation
-```
-
-## 📊 Experiment Tracking
-ArticLake uses Weights & Biases for experiment tracking. To enable, log in to your account:
-```bash
-wandb login
-```
-Logs include training/test loss, correlation heatmaps, and model comparisons against the EWMA baseline.
-
-## 📄 License
-This project is licensed under the MIT License - see the `LICENSE` file for details (if available).
+See [pipeline and backtest notes](docs/pipeline_and_backtest.md) for units,
+cache migration and the experiment protocol. Rebuild forecasts and retrain
+before comparing against results produced with the old target boundaries.

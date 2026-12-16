@@ -8,7 +8,7 @@ from numba import njit, prange
 
 from artic_lake.data.constants import (
     SYMBOL_MAP,
-    FEATURE_RETURN_SCALE,
+    CH0_INPUT_SCALE,
     FEATURE_SIZE_SCALE,
     RETURN_BPS_SCALE,
     FEATURE_SPREAD_SCALE,
@@ -354,6 +354,8 @@ class DataProcessor:
     """[TRANSFORMER] Handles pandas logic: pivoting, resampling, and HY correlation math."""
     
     def __init__(self, bar_size: str = "1s", window_size: int = 100, stride: int = 10, fill_method: str = "ffill", target_horizon: int = 60, n_levels: int = 1):
+        if target_horizon < 1:
+            raise ValueError("target_horizon must be positive")
         self.bar_size = bar_size
         self.window_size = window_size
         self.stride = stride
@@ -655,12 +657,13 @@ class DataProcessor:
                 get_arr(f"offer_size_{k}"),
             ))
 
-        tick_times = raw_tick_df.index.values.astype(np.int64)
+        tick_times = raw_tick_df.index.to_numpy(dtype="datetime64[ns]").astype(np.int64)
         tick_assets = raw_tick_df["asset_name"].values
         tick_prices = raw_tick_df["mid_price"].values
 
-        bar_times_int = filled_prices.index.values.astype(np.int64)
-        bar_times_pd = filled_prices.index
+        # Bars are labelled by their opening time and store the last quote.
+        closes = filled_prices.index + pd.Timedelta(self.bar_size)
+        close_ns = closes.to_numpy(dtype="datetime64[ns]").astype(np.int64)
 
         mid_mixed_arr = filled_prices["mid_price"][mixed_assets].values
         mid_outright_arr = reconstruct_outright_prices(mid_mixed_arr, mixed_assets, outright_assets)
@@ -672,7 +675,7 @@ class DataProcessor:
             start_x = t - self.window_size
             n_feat = 6 + 4 * len(level_arrs)
             x_window = np.zeros((self.window_size, len(mixed_assets), n_feat), dtype=np.float32)
-            x_window[:, :, 0] = arr_mid[start_x:t] / (FEATURE_RETURN_SCALE * 100)# 以后要改 
+            x_window[:, :, 0] = arr_mid[start_x:t] / CH0_INPUT_SCALE
             x_window[:, :, 1] = arr_bid[start_x:t] / FEATURE_SIZE_SCALE
             x_window[:, :, 2] = arr_off[start_x:t] / FEATURE_SIZE_SCALE
             x_window[:, :, 3] = arr_ofi[start_x:t]                       # already in [-1, 1]
@@ -685,18 +688,19 @@ class DataProcessor:
                 x_window[:, :, base + 2] = arr_bs[start_x:t] / FEATURE_SIZE_SCALE
                 x_window[:, :, base + 3] = arr_os[start_x:t] / FEATURE_SIZE_SCALE
 
-            target_start_time_int = bar_times_int[t]
-            target_end_time_int = bar_times_int[t + self.target_horizon - 1]
-
-            start_idx = np.searchsorted(tick_times, target_start_time_int, side='left')
-            end_idx = np.searchsorted(tick_times, target_end_time_int, side='right')
+            # Hold from the last input close through exactly H future bars.
+            first, last = t - 1, t + self.target_horizon - 1
+            start_idx, end_idx = np.searchsorted(tick_times, close_ns[[first, last]])
 
             if start_idx >= end_idx:
                 continue
 
-            window_times = tick_times[start_idx:end_idx]
-            window_assets = tick_assets[start_idx:end_idx]
-            window_prices = tick_prices[start_idx:end_idx]
+            # Include the move from the entry quote to the first trade.
+            # A tick exactly on the boundary belongs to the new bar.
+            entry = np.full(len(mixed_assets), close_ns[first] - 1, dtype=np.int64)
+            window_times = np.concatenate((entry, tick_times[start_idx:end_idx]))
+            window_assets = np.concatenate((mixed_assets, tick_assets[start_idx:end_idx]))
+            window_prices = np.concatenate((mid_mixed_arr[first], tick_prices[start_idx:end_idx]))
 
             cov_mix = HayashiYoshidaEstimator.compute_covariance(
                 window_times, window_assets, window_prices,
@@ -711,9 +715,7 @@ class DataProcessor:
             # the *same* matrix. Otherwise D_ret @ Y @ D_ret (used downstream
             # to reconstruct the covariance) is a re-scaled, non-PSD-preserving
             # version of cov_out, which breaks GMV optimisation.
-            # clip_lw: clip + Ledoit-Wolf shrinkage. Bare clip pins κ at 1e8 and
-            # makes the GMV inverse load onto floored null directions (≈19x
-            # leverage); clip_lw drops κ to ~1e2 and leverage to ~1.1x.
+            # Clip negative eigenvalues without imposing a shrinkage prior.
             cov_out = HayashiYoshidaEstimator.make_psd(cov_out, method="clip")
             target_vol = np.sqrt(np.maximum(np.diag(cov_out), 1e-12))
             hy_corr = HayashiYoshidaEstimator.covariance_to_correlation(cov_out)
@@ -721,9 +723,9 @@ class DataProcessor:
             X_data.append(x_window)
             Y_data.append(hy_corr)
             V_data.append(target_vol)
-            P_start_data.append(mid_outright_arr[t])
-            P_end_data.append(mid_outright_arr[t + self.target_horizon - 1])
-            timestamps.append(bar_times_pd[t + self.target_horizon - 1])
+            P_start_data.append(mid_outright_arr[first])
+            P_end_data.append(mid_outright_arr[last])
+            timestamps.append(closes[last])
 
         return (np.array(X_data, dtype=np.float32), np.array(Y_data, dtype=np.float32),
                 np.array(V_data, dtype=np.float32), np.array(P_start_data, dtype=np.float32),
@@ -765,7 +767,7 @@ class DataProcessor:
                 if len(T_chunk) > 0:
                     yield X_chunk, Y_chunk, V_chunk, P_start_chunk, P_end_chunk, T_chunk
                 
-                L = len(combined_price)
+                L = len(filled_prices)
 
                 last_t = None
                 for t in range(self.window_size, L, self.stride):

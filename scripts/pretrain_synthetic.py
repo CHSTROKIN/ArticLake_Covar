@@ -116,7 +116,7 @@ def main(args):
     trainer = Trainer(
         model=model,
         train_loader=train_loader,
-        test_loader=val_loader,
+        val_loader=val_loader,
         n_assets=n_assets,
         config=train_config,
         model_params=model_params,

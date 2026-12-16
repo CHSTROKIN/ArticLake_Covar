@@ -203,6 +203,20 @@ def correlation_losses(pred_corr: np.ndarray, true_corr: np.ndarray) -> dict:
 # ---------------------------------------------------------------------------
 # Portfolio performance (skfolio)
 # ---------------------------------------------------------------------------
+def aligned_records(records: pd.DataFrame) -> pd.DataFrame:
+    """Compare every strategy on the same successful forecast dates."""
+    panel = records.pivot(index="sample_idx", columns="strategy", values="port_var")
+    failed = panel.isna().sum()
+    if failed.any():
+        logging.getLogger(__name__).warning(
+            "Failed forecasts by strategy: %s", failed[failed > 0].to_dict()
+        )
+    common = panel.dropna().index
+    if common.empty:
+        raise ValueError("No common successful backtest samples")
+    return records[records["sample_idx"].isin(common)]
+
+
 def performance_summary(returns_bps: pd.DataFrame) -> pd.DataFrame:
     """Per-strategy out-of-sample performance using ``skfolio.measures``.
 

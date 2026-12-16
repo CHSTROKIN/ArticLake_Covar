@@ -180,7 +180,7 @@ class CorrelationPlotter:
         """Plot training history (loss curves).
 
         Args:
-            history: List of dicts with 'train_loss', 'test_loss', 'off_diag_rmse'
+            history: List of dicts with 'train_loss', 'val_loss', 'off_diag_rmse'
             save_path: Path to save figure
 
         Returns:
@@ -190,20 +190,20 @@ class CorrelationPlotter:
 
         epochs = [h["epoch"] for h in history]
         train_loss = [h["train_loss"] for h in history]
-        test_loss = [h.get("test_loss", [h["train_loss"]] * len(epochs)) for h in history]
+        val_loss = [h["val_loss"] for h in history]
 
         # Loss plot
         axes[0].plot(epochs, train_loss, label="Train Loss")
-        axes[0].plot(epochs, test_loss, label="Test Loss")
+        axes[0].plot(epochs, val_loss, label="Validation Loss")
         axes[0].set_xlabel("Epoch")
         axes[0].set_ylabel("Loss")
-        axes[0].set_title("Training & Test Loss", fontsize=12, fontweight="bold")
+        axes[0].set_title("Training & Validation Loss", fontsize=12, fontweight="bold")
         axes[0].legend()
         axes[0].grid(True, alpha=0.3)
 
         # RMSE plot
-        if "off_diag_rmse" in history[0]:
-            rmse = [h["off_diag_rmse"] for h in history]
+        if "val_off_diag_rmse" in history[0]:
+            rmse = [h["val_off_diag_rmse"] for h in history]
             axes[1].plot(epochs, rmse, color="green")
             axes[1].set_xlabel("Epoch")
             axes[1].set_ylabel("Off-diagonal RMSE")
