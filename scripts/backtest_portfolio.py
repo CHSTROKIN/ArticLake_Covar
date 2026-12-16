@@ -11,9 +11,7 @@ import os
 from pathlib import Path
 from utils import (
     set_seed,
-    compute_portfolio_variance,
     compute_portfolio_return,
-    get_min_variance_weights,
     get_equal_weights,
     plot_error_metrics,
     plot_returns_and_variance,
@@ -29,6 +27,11 @@ from utils import (
 from tqdm import tqdm
 
 from artic_lake.visualization.plotter import CorrelationPlotter
+from artic_lake.evaluation import (
+    StatConfig,
+    format_report,
+    run_statistical_evaluation,
+)
 from artic_lake.data.cache_manager import CacheManager
 
 from artic_lake.data import (
@@ -773,6 +776,15 @@ def build_active_models(args, n_assets, n_metals, n_tenors, window_size, device)
     return models
 
 def main(args):
+    if args.stat_backend == "python":
+        from legacy_losses import correlation_losses, covariance_losses
+        from utils import compute_portfolio_variance, get_min_variance_weights
+    else:
+        from artic_lake.evaluation import (
+            correlation_losses, covariance_losses,
+            min_variance_weights as get_min_variance_weights,
+            portfolio_variance as compute_portfolio_variance,
+        )
     set_seed(args.seed)
     device = "cuda" if torch.cuda.is_available() else "cpu"
     logger.info(f"Using device: {device}")
@@ -1110,45 +1122,10 @@ def main(args):
 
     timing = {model_name: [] for model_name in models.keys()}
 
-    def get_frob_err(pred_c, true_c):
-        # Frobenius norm of the prediction error vs. the target matrix.
-        return np.linalg.norm(pred_c - true_c, ord="fro")
-
-    def get_rmse_err(pred_c, true_c):
-        mask = ~np.eye(pred_c.shape[0], dtype=bool)
-        return np.sqrt(np.mean((pred_c[mask] - true_c[mask]) ** 2))
-
-    def get_mae_err(pred_c, true_c):
-        # Mean Absolute Error over off-diagonal entries vs. the target.
-        # Uses the same off-diagonal mask as get_rmse_err so the two are
-        # directly comparable (guaranteeing RMSE >= MAE on the same elements).
-        mask = ~np.eye(pred_c.shape[0], dtype=bool)
-        return np.mean(np.abs(pred_c[mask] - true_c[mask]))
-
-    def get_qlike(pred_c, true_c):
-        """Multivariate QLIKE (Quasi-Likelihood) loss.
-
-        L(H, Sigma) = tr(H^-1 Sigma) - log|H^-1 Sigma| - N, where H is the
-        forecast (pred_c) and Sigma the realized target (true_c). It is >= 0 and
-        equals 0 iff H == Sigma. Both matrices are symmetrized and regularized
-        with a trace-scaled jitter so near-singular realized covariances do not
-        blow the loss up to +/-inf.
-        """
-        n = pred_c.shape[0]
-        H = 0.5 * (pred_c + pred_c.T)
-        S = 0.5 * (true_c + true_c.T)
-        jitter_h = 1e-10 * (np.trace(H) / n + 1e-16)
-        jitter_s = 1e-10 * (np.trace(S) / n + 1e-16)
-        H = H + jitter_h * np.eye(n)
-        S = S + jitter_s * np.eye(n)
-        try:
-            X = np.linalg.solve(H, S)              # H^-1 Sigma
-            trace_term = np.trace(X)
-            _, logdet_h = np.linalg.slogdet(H)
-            _, logdet_s = np.linalg.slogdet(S)
-            return float(trace_term - (logdet_s - logdet_h) - n)
-        except np.linalg.LinAlgError:
-            return np.nan
+    # Per-sample, per-strategy long-format records. Every strategy gets a row
+    # for every sample (NaN on failure) so that all statistical comparisons are
+    # made on exactly the same, aligned set of test samples.
+    records = []
 
     sample_idx = 0
 
@@ -1413,15 +1390,14 @@ def main(args):
                         pred_corr_for_err = np.clip(pred_cov_ret / np.outer(_std, _std), -1.0, 1.0)
                         np.fill_diagonal(pred_corr_for_err, 1.0)
 
-                    # Correlation-space errors (comparable across all models)
-                    metrics[model_name]["frob_err"].append(get_frob_err(pred_corr_for_err, true_corr_mat))
-                    metrics[model_name]["rmse_err"].append(get_rmse_err(pred_corr_for_err, true_corr_mat))
-                    metrics[model_name]["mae_err"].append(get_mae_err(pred_corr_for_err, true_corr_mat))
-                    # # Covariance-space errors (Frobenius + off-diagonal RMSE + MAE + QLIKE)
-                    metrics[model_name]["cov_frob_err"].append(get_frob_err(pred_cov_ret, true_cov_ret))
-                    metrics[model_name]["cov_rmse_err"].append(get_rmse_err(pred_cov_ret, true_cov_ret))
-                    metrics[model_name]["cov_mae_err"].append(get_mae_err(pred_cov_ret, true_cov_ret))
-                    metrics[model_name]["cov_qlike"].append(get_qlike(pred_cov_ret, true_cov_ret))
+                    # Correlation-space errors (comparable across all models) and
+                    # covariance-space errors (Frobenius, off-diag RMSE/MAE, QLIKE).
+                    sample_losses = {
+                        **correlation_losses(pred_corr_for_err, true_corr_mat),
+                        **covariance_losses(pred_cov_ret, true_cov_ret),
+                    }
+                    for _k, _v in sample_losses.items():
+                        metrics[model_name][_k].append(_v)
 
                     # Save predictions for any model requested via --heatmap_models
                     if model_name in heatmap_model_set:
@@ -1433,8 +1409,14 @@ def main(args):
                     vars_res[model_name] = compute_portfolio_variance(w_model, true_cov_ret)
                     rets_res[model_name] = compute_portfolio_return(w_model, actual_return)
                     weights_res[model_name] = w_model
+                    records.append({
+                        "sample_idx": sample_idx, "strategy": model_name, **sample_losses,
+                        "port_var": vars_res[model_name], "port_ret": rets_res[model_name],
+                        "port_sq_ret": rets_res[model_name] ** 2,
+                    })
                 except Exception as e:
                     logger.error(f"Error running inference for {model_name} on sample {sample_idx}: {e}")
+                    records.append({"sample_idx": sample_idx, "strategy": model_name})
                     continue
 
             # Advance stateful baselines (e.g. PrevDayHY) with the true correlation
@@ -1447,6 +1429,12 @@ def main(args):
             vars_res["equal_weight"] = compute_portfolio_variance(w_eq, true_cov_ret)
             rets_res["equal_weight"] = compute_portfolio_return(w_eq, actual_return)
             weights_res["equal_weight"] = w_eq
+            for _strat in ("ground_truth", "equal_weight"):
+                records.append({
+                    "sample_idx": sample_idx, "strategy": _strat,
+                    "port_var": vars_res[_strat], "port_ret": rets_res[_strat],
+                    "port_sq_ret": rets_res[_strat] ** 2,
+                })
 
             # Update metrics for all strategies
             for strategy in vars_res.keys():
@@ -1483,86 +1471,70 @@ def main(args):
 
     # Determine all strategies (ground truth, all models, equal weight)
     all_strategies = ["ground_truth"] + sorted(list(models.keys())) + ["equal_weight"]
+    records_df = pd.DataFrame(records)
 
-    # ── Table 1: Portfolio metrics + covariance-space errors ─────────────────
-    print("\n" + "=" * 150)
-    print("BACKTEST RESULTS — Table 1: Portfolio Metrics & Covariance-Space Errors")
-    print("=" * 150)
-    print(
-        f"{'Strategy':<24} | {'Mean Var (Risk)':<20} | {'Mean Return':<20} "
-        f"| {'Avg Cov Frob':<14} | {'Avg Cov RMSE':<14} | {'Avg Cov MAE':<14} "
-        f"| {'Avg Cov QLIKE':<14} | {'Output Type':<12}"
-    )
-    print("-" * 150)
-
-    for strategy in all_strategies:
-        if strategy not in metrics:
-            continue
-
-        mean_var = np.nanmean(metrics[strategy]["vars"])
-        mean_ret = np.nanmean(metrics[strategy]["rets"])
-
-        frob_str = (
-            f"{np.nanmean(metrics[strategy]['cov_frob_err']):.6f}"
-            if metrics[strategy].get("cov_frob_err") else "N/A"
-        )
-        rmse_str = (
-            f"{np.nanmean(metrics[strategy]['cov_rmse_err']):.6f}"
-            if metrics[strategy].get("cov_rmse_err") else "N/A"
-        )
-        mae_str = (
-            f"{np.nanmean(metrics[strategy]['cov_mae_err']):.6f}"
-            if metrics[strategy].get("cov_mae_err") else "N/A"
-        )
-        qlike_str = (
-            f"{np.nanmean(metrics[strategy]['cov_qlike']):.6f}"
-            if metrics[strategy].get("cov_qlike") else "N/A"
-        )
-
-        model_obj = models.get(strategy)
-        out_type = getattr(model_obj, "output_type", "correlation") if model_obj else "—"
-
-        label = strategy
+    def _label(strategy):
         if strategy == "OracleAvg":
-            label = f"{strategy} (upper bound)"
-        elif strategy in ("HistAvgHY", "HistAvgBasic"):
-            label = f"{strategy} (legal baseline)"
+            return f"{strategy} (upper bound)"
+        if strategy in ("HistAvgHY", "HistAvgBasic"):
+            return f"{strategy} (legal baseline)"
+        return strategy
 
-        print(
-            f"{label:<24} | {mean_var:<20.6e} | {mean_ret:<20.6e} "
-            f"| {frob_str:<14} | {rmse_str:<14} | {mae_str:<14} "
-            f"| {qlike_str:<14} | {out_type:<12}"
+    if records_df.empty:
+        logger.warning("No test samples to evaluate.")
+        return
+    _model_keys = sorted(models.keys())
+    if args.stat_backend == "python":
+        # Preserve the original per-strategy means when a forecast fails.
+        aligned_df = records_df
+        sample_description = "mean over available samples per strategy"
+    else:
+        # A model row has port_var only if its forecast succeeded on that sample.
+        _ok = records_df.pivot(index="sample_idx", columns="strategy", values="port_var").notna().all(axis=1)
+        common_samples = _ok[_ok].index
+        n_dropped = n_test_samples - len(common_samples)
+        if n_dropped:
+            logger.warning(f"{n_dropped}/{n_test_samples} samples have a failed forecast for at least one "
+                           "model and are excluded from the summary tables.")
+        aligned_df = records_df[records_df["sample_idx"].isin(common_samples)]
+        sample_description = f"mean over {len(common_samples)} aligned samples"
+    summary = aligned_df.groupby("strategy").mean(numeric_only=True).drop(columns="sample_idx")
+    summary = summary.reindex([s for s in all_strategies if s in summary.index])
+    summary["output_type"] = [
+        getattr(models.get(s), "output_type", "correlation") if s in models else "—"
+        for s in summary.index
+    ]
+    summary.index = [_label(s) for s in summary.index]
+
+    with pd.option_context("display.width", 200, "display.max_columns", None):
+        print("\n" + "=" * 150)
+        print(f"BACKTEST RESULTS — Table 1: Portfolio Metrics & Covariance-Space Errors "
+              f"({sample_description})")
+        print("=" * 150)
+        t1_cols = [c for c in ["port_var", "port_ret", "cov_frob_err", "cov_rmse_err",
+                               "cov_mae_err", "cov_qlike", "output_type"] if c in summary]
+        print(summary[t1_cols].to_string(float_format=lambda x: f"{x:.6e}", na_rep="N/A"))
+
+        t2_cols = [c for c in ["frob_err", "rmse_err", "mae_err"] if c in summary]
+        if t2_cols:
+            print("\n" + "=" * 90)
+            print("BACKTEST RESULTS — Table 2: Correlation-Space Errors (off-diagonal RMSE/MAE)")
+            print("=" * 90)
+            print(summary[t2_cols].dropna(how="all").to_string(float_format=lambda x: f"{x:.6f}"))
+
+    # ── Statistical significance (MCS, SPA, DM) ────
+    if not args.skip_stat_tests and not records_df.empty:
+        stat_cfg = StatConfig(
+            mcs_size=args.mcs_size, reps=args.bootstrap_reps,
+            block_size=args.bootstrap_block_size, seed=args.seed,
         )
-
-    print("=" * 150)
-
-    # ── Table 2: Correlation-space errors ────────────────────────────────────
-    print("\n" + "=" * 90)
-    print("BACKTEST RESULTS — Table 2: Correlation-Space Errors")
-    print("=" * 90)
-    print(
-        f"{'Strategy':<24} | {'Avg Frob Err':<14} | {'Avg RMSE Err (off-diag)':<24} "
-        f"| {'Avg MAE Err':<14}"
-    )
-    print("-" * 90)
-
-    for strategy in all_strategies:
-        if strategy not in metrics or not metrics[strategy].get("frob_err"):
-            continue
-
-        frob_str = f"{np.nanmean(metrics[strategy]['frob_err']):.6f}"
-        rmse_str = f"{np.nanmean(metrics[strategy]['rmse_err']):.6f}"
-        mae_str = f"{np.nanmean(metrics[strategy]['mae_err']):.6f}"
-
-        label = strategy
-        if strategy == "OracleAvg":
-            label = f"{strategy} (upper bound)"
-        elif strategy in ("HistAvgHY", "HistAvgBasic"):
-            label = f"{strategy} (legal baseline)"
-
-        print(f"{label:<24} | {frob_str:<14} | {rmse_str:<24} | {mae_str:<14}")
-
-    print("=" * 90)
+        stat_dir = Path(args.stat_out_dir)
+        stat_results = run_statistical_evaluation(
+            records_df, _model_keys, stat_dir, cfg=stat_cfg, dm_reference=args.dm_reference,
+            backend=args.stat_backend,
+        )
+        print("\n" + format_report(stat_results, stat_cfg.mcs_size))
+        logger.info("Saved %s benchmark results to %s", args.stat_backend, stat_dir)
 
     # ── Table 3: Variance Predictor Evaluation ───────────────────────────────
     vp = vt = None  # set inside if-block; used again after out_dir is defined
@@ -2146,6 +2118,23 @@ if __name__ == "__main__":
         default="PairwiseAxialTransformers",
         help="Name (models-dict key) of the model whose predicted covariance gets eigen-shrinkage post-processing.",
     )
+    # =========================================================================
+    # Statistical evaluation (Model Confidence Set / SPA / Diebold-Mariano)
+    # =========================================================================
+    parser.add_argument("--stat_backend", "--stat-backend", choices=("r", "python"), default="r",
+                        help="Use R for DM/MCS (default), or Python with the original weights and losses")
+    parser.add_argument("--skip_stat_tests", action="store_true",
+                        help="Skip MCS / SPA / Diebold-Mariano evaluation")
+    parser.add_argument("--mcs_size", type=float, default=0.10,
+                        help="MCS significance level alpha (Hansen et al. 2011 use 0.10 / 0.25)")
+    parser.add_argument("--bootstrap_reps", type=int, default=1000,
+                        help="Bootstrap replications for MCS and SPA")
+    parser.add_argument("--bootstrap_block_size", type=int, default=None,
+                        help="Bootstrap block length (default: selected by each library)")
+    parser.add_argument("--dm_reference", type=str, default=None,
+                        help="Reference model for Diebold-Mariano tests (default: lowest mean loss)")
+    parser.add_argument("--stat_out_dir", type=str, default="data_metals/benchmark_stats",
+                        help="Directory for per-sample losses and test-result CSVs")
     parser.add_argument(
         "--weight_mode",
         type=str,

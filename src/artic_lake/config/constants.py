@@ -156,3 +156,15 @@ DEFAULT_CHECKPOINT_JOINT_VARIANCE_PREDICTOR = DEFAULT_CHECKPOINT_GRAPH_TRANSFORM
 # =========================================================================
 DEFAULT_WEIGHT_MODE = "long_only" # "long_only", "short_only", "long_short", "unlimited"
 DEFAULT_MAX_LEVERAGE = 5.0
+
+# Optional backtest models stay disabled until explicitly requested.
+BACKTEST_ARROW_PATH = DEFAULT_ARROW_PATH
+DEFAULT_USE_GRAPH_TRANSFORMER_JOINT_NO_AXIAL = False
+DEFAULT_CHECKPOINT_GRAPH_TRANSFORMER_JOINT_NO_AXIAL = ""
+DEFAULT_USE_VHARQ = False
+DEFAULT_USE_HARQ_DRD = False
+DEFAULT_USE_SEMI_HAR = False
+DEFAULT_USE_SEMI_VHAR = False
+DEFAULT_USE_MHEAVY = False
+DEFAULT_USE_CHOL_MF = False
+DEFAULT_USE_HAR_DRD_MF = False

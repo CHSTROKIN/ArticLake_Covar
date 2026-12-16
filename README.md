@@ -30,14 +30,27 @@ ArticLake is a deep learning framework designed to estimate and predict correlat
    cd ArticLake_Covar
    ```
 
-2. Install dependencies:
+2. Set up the backtest environment with Miniconda.
+
    ```bash
-   pip install -e artic_lake/
+   conda create -n artic_lake_env -c conda-forge python=3.11 pip r-base r-forecast r-sandwich r-lmtest
+   conda activate artic_lake_env
+   Rscript -e 'install.packages("MCS", repos="https://cloud.r-project.org")'
+   python -m pip install -e .
    ```
-   Or using requirements:
-   ```bash
-   pip install -r artic_lake/requirements.txt
-   ```
+
+### Portfolio backtests
+
+Run `python scripts/backtest_portfolio.py --help` for dataset and checkpoint options.
+The default uses R for Diebold-Mariano and Model Confidence Set tests (MCS 0.2.1
+or newer, Tmax). Python handles portfolio optimization, SPA and performance
+summaries. The default summary compares strategies on shared samples.
+
+Pass `--stat_backend python` to use the original CVXPY weights, NumPy losses
+and per-strategy means, with statsmodels and arch for DM and MCS. This mode
+requires only the Python dependencies. Add `--skip_stat_tests` to skip the
+statistical evaluation. Both backends use aligned observations for each test.
+Use separate `--stat_out_dir` directories to compare runs.
 
 ## 📈 Usage
 
