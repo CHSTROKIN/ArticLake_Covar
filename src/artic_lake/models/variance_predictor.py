@@ -4,32 +4,20 @@ import math
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-import numpy as np
 
-from artic_lake.data import (
-    ArrowDataFetcher,
-    DataProcessor,
-    create_time_split_dataloaders,
-    resolve_asset_map,
-    OUTRIGHT_ASSETS,
-    MIXED_ASSETS,
-)
+from artic_lake.data import MIXED_ASSETS, OUTRIGHT_ASSETS
+from artic_lake.data.constants import CH0_INPUT_SCALE
 from artic_lake.data.reconstruction import build_reconstruction_matrix
-outright_assets = list(OUTRIGHT_ASSETS)
-mixed_assets = list(MIXED_ASSETS)
-M = build_reconstruction_matrix(mixed_assets, outright_assets)  
-
 from artic_lake.models.base import BaseModel
-# 【修复 1】：引入 FEATURE_RETURN_SCALE 以还原数据真实尺度
-from artic_lake.data.constants import FEATURE_RETURN_SCALE
+
+M = build_reconstruction_matrix(list(MIXED_ASSETS), list(OUTRIGHT_ASSETS))
 
 
 class VariancePredictor(nn.Module):
     """Predicts per-asset realized volatility from a lookback window.
 
     Architecture:
-      - Two-path normalization: hist_std is computed on TRUE native returns 
-        (divided by FEATURE_RETURN_SCALE) and scaled by sqrt(target_size).
+      - Historical volatility uses outright returns in bps per bar.
       - Lead-Lag Cross-Asset Attention captures volatility spillovers.
       - Log-space affine head: pred_var = hist_var · exp(log_scale) + shift.
     """
@@ -57,6 +45,7 @@ class VariancePredictor(nn.Module):
         self.d_model = d_model
         self.n_features = n_features
         self.device = device
+        self.register_buffer("reconstruction", torch.tensor(M, dtype=torch.float32), persistent=False)
 
         # Internally derived parameters
         self.n_head = 4
@@ -117,32 +106,11 @@ class VariancePredictor(nn.Module):
         # TWO-PATH NORMALIZATION
         # ---------------------------------------------------------------
         
-        # 【核心修复 3】：还原到真实尺度并计算 Baseline Volatility
-        true_returns = x[..., 0] * (FEATURE_RETURN_SCALE * 100)
-        b, t_win, n = true_returns.shape
-        
-        # 2. Compute batched covariance natively in PyTorch (keeps computation on GPU)
-        # Center the returns along the time dimension (dim=1)
-        returns_centered = true_returns - true_returns.mean(dim=1, keepdim=True)
-        # Batched matrix multiplication: (b, n, t) @ (b, t, n) -> (b, n, n)
-        cov_mixed = torch.bmm(returns_centered.transpose(1, 2), returns_centered) / (t_win - 1)
+        mixed = x[..., 0] * CH0_INPUT_SCALE
+        outright = mixed @ self.reconstruction.T
+        hist_std = outright.std(dim=1).clamp(self.HIST_STD_MIN, self.HIST_STD_MAX)
+        hist_var = hist_std.square()
 
-        # 3. Cast the global static mapping matrix M to a tensor on the same device
-        M_tensor = torch.as_tensor(M, dtype=true_returns.dtype, device=true_returns.device)
-
-        # 4. Lift to outright space via batched matrix projection: (n_out, n_mix) @ (b, n_mix, n_mix) @ (n_mix, n_out)
-        cov_out = M_tensor @ cov_mixed @ M_tensor.T 
-
-        # 5. Extract Baseline Volatility (Square root of the variance diagonal)
-        # Note: Extracted the diagonal to get historical variance per asset, rather than std of the matrix rows
-        hist_var_raw = torch.diagonal(cov_out, dim1=-2, dim2=-1)
-        
-        hist_std = torch.sqrt(
-            hist_var_raw.clamp(min=self.HIST_STD_MIN**2, max=self.HIST_STD_MAX**2)
-        )
-        hist_var = hist_std ** 2
-
-        # LSTM 依然接收归一化后的友好特征
         x_scaled = BaseModel._normalize_features(x)
         b, t_win, n, f = x_scaled.shape
 

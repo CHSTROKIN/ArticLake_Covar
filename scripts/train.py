@@ -178,8 +178,8 @@ def main(args):
             train_end=args.train_end,
             test_start=args.test_start,
             test_end=args.test_end,
-            n_splits=1,
-            fold_idx=-1,
+            n_splits=args.n_splits,
+            fold_idx=args.fold_idx,
             batch_size=args.batch_size,
         )
     else:
@@ -200,8 +200,8 @@ def main(args):
     try:
         first_batch_x, *_ = next(iter(train_loader))
         n_features = first_batch_x.shape[-1] if first_batch_x.dim() == 4 else 1
-    except StopIteration:
-        n_features = 1
+    except StopIteration as exc:
+        raise ValueError("No training samples. Check dates and window sizes.") from exc
 
     if args.model == "SimpleNN":
         model = SimpleNN(
@@ -475,6 +475,8 @@ def main(args):
         "bar_size": args.bar_size,
         "target_size": args.target_size,
         "loss": loss_name,
+        "n_splits": args.n_splits,
+        "fold_idx": args.fold_idx,
         "train_start": args.train_start,
         "train_end": args.train_end,
         "test_start": args.test_start,
@@ -485,7 +487,7 @@ def main(args):
     trainer = Trainer(
         model=model,
         train_loader=train_loader,
-        test_loader=test_loader,
+        val_loader=val_loader,
         n_assets=len(available_assets),
         config=train_config,
         model_params=model_params,
@@ -498,9 +500,9 @@ def main(args):
 
     # Train
     logger.info("Starting training...")
-    results = trainer.train(epochs=args.epochs)
+    results = trainer.train(epochs=args.epochs, test_loader=test_loader)
 
-    logger.info(f"Training complete. Best loss: {results['best_loss']:.4f}")
+    logger.info(f"Training complete. Best validation loss: {results['best_loss']:.4f}")
 
     # Save plots
     if args.plot:
@@ -679,7 +681,7 @@ if __name__ == "__main__":
                              "Only used with --model GraphFactorTransformer. 0 = disabled.")
 
     # Options
-    parser.add_argument("--wandb", action="store_true", default=True)
+    parser.add_argument("--wandb", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--plot", action="store_true", default=True)
     parser.add_argument("--checkpoint_dir", type=str, default=DEFAULT_CHECKPOINT_DIR)
     parser.add_argument(

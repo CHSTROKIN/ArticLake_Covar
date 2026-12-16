@@ -168,10 +168,9 @@ from artic_lake.config.constants import (
     DEFAULT_USE_CHOL_MF,
     DEFAULT_USE_HAR_DRD_MF,
 )
+from artic_lake.evaluation.benchmark import aligned_records
+from artic_lake.evaluation.volatility import forecast_volatility, outright_returns
 from artic_lake.data.reconstruction import build_reconstruction_matrix
-from artic_lake.data.constants import (
-    CH0_INPUT_SCALE
-)
 from artic_lake.data import (
     ArrowDataFetcher,
     DataProcessor,
@@ -797,15 +796,8 @@ def main(args):
         train_arrow_path = str(Path(train_arrow_path) / "*.arrow")
         logger.info(f"train_arrow_path resolved to: {train_arrow_path}")
 
-    test_arrow_path = train_arrow_path
-
     fetcher = ArrowDataFetcher(
         data_path=train_arrow_path, max_tenors=args.n_tenors, n_levels=args.n_levels
-    )
-    test_fetcher = (
-        ArrowDataFetcher(data_path=test_arrow_path, max_tenors=args.n_tenors, n_levels=args.n_levels)
-        if test_arrow_path != train_arrow_path
-        else fetcher
     )
     processor = DataProcessor(
         bar_size=args.bar_size,
@@ -824,22 +816,8 @@ def main(args):
     logger.info(f"Outright assets ({n_assets}): {available_assets}")
     logger.info(f"Mixed HY inputs ({len(mixed_assets)}): {mixed_assets}")
 
-    train_loader, _, _ = create_time_split_dataloaders(
+    train_loader, _, test_loader = create_time_split_dataloaders(
         fetcher=fetcher,
-        processor=processor,
-        cache_manager=cache_manager,
-        mixed_assets=mixed_assets,
-        outright_assets=outright_assets,
-        train_start=args.train_start,
-        train_end=args.train_end,
-        test_start=args.test_start,
-        test_end=args.test_end,
-        n_splits=1,
-        fold_idx=-1,
-        batch_size=args.batch_size,
-    )
-    _, _, test_loader = create_time_split_dataloaders(
-        fetcher=test_fetcher,
         processor=processor,
         cache_manager=cache_manager,
         mixed_assets=mixed_assets,
@@ -862,63 +840,56 @@ def main(args):
     # Build all active models based on --use_* flags
     models = build_active_models(args, n_assets, n_metals, n_tenors, args.window_size, device)
 
-    # Optionally load a VariancePredictor to replace true realized vol in pred_cov_ret
-    variance_predictor = None
-    if args.use_variance_predictor:
+    variance_predictor = joint_variance_predictor = None
+    if args.vol_mode == "variance_predictor":
         vp_path = args.checkpoint_variance_predictor
-        if vp_path and Path(vp_path).exists():
-            logger.info(f"Loading VariancePredictor from {vp_path}...")
-            vp_ckpt = torch.load(vp_path, map_location=device)
-            vp_state = vp_ckpt["model_state_dict"]
-            vp_params = vp_ckpt.get("model_params", {})
-            vp_n_features = vp_state["time_encoder.weight_ih_l0"].shape[1]
-            variance_predictor = VariancePredictor(
-                n_metals=n_metals,
-                n_tenors=n_tenors,
-                window_size=args.window_size,
-                d_model=vp_params.get("d_model", 64),
-                n_features=vp_n_features,
-                device=device,
+        if not args.use_variance_predictor or not vp_path or not Path(vp_path).is_file():
+            raise ValueError(
+                "--vol_mode variance_predictor requires --use_variance_predictor "
+                "and a valid --checkpoint_variance_predictor"
             )
-            variance_predictor.load_state_dict(vp_state)
-            variance_predictor.to(device).eval()
-            logger.info("VariancePredictor loaded successfully.")
-        else:
-            logger.warning(
-                f"VariancePredictor checkpoint not found at '{vp_path}', "
-                "falling back to true realized vol."
-            )
+        logger.info(f"Loading VariancePredictor from {vp_path}...")
+        vp_ckpt = torch.load(vp_path, map_location=device)
+        vp_state = vp_ckpt["model_state_dict"]
+        vp_params = vp_ckpt.get("model_params", {})
+        vp_n_features = vp_state["time_encoder.weight_ih_l0"].shape[1]
+        variance_predictor = VariancePredictor(
+            n_metals=n_metals,
+            n_tenors=n_tenors,
+            window_size=args.window_size,
+            d_model=vp_params.get("d_model", 64),
+            n_features=vp_n_features,
+            device=device,
+        )
+        variance_predictor.load_state_dict(vp_state)
+        variance_predictor.to(device).eval()
+        logger.info("VariancePredictor loaded successfully.")
 
-    joint_variance_predictor = None
-    if args.use_joint_variance_predictor:
+    if args.vol_mode == "joint_variance_predictor":
         jvp_path = args.checkpoint_joint_variance_predictor
-        if jvp_path and Path(jvp_path).exists():
-            logger.info(f"Loading GraphTransformerJoint as joint variance predictor from {jvp_path}...")
-            jvp_ckpt = torch.load(jvp_path, map_location=device)
-            jvp_state = jvp_ckpt["model_state_dict"]
-            jvp_n_features = jvp_state["time_encoder.weight_ih_l0"].shape[1]
-            # total_jvp_input = jvp_state["time_encoder.weight_ih_l0"].shape[1]
-            # patch_size = getattr(args, 'patch_size', 24) 
-            # jvp_n_features = total_jvp_input // patch_size
-            
-            joint_variance_predictor = GraphTransformerJoint(
-                n_metals=n_metals,
-                n_tenors=n_tenors,
-                window_size=args.window_size,
-                d_model=64,
-                n_head=4,
-                l_max=60,
-                n_features=jvp_n_features,
-                device=device,
+        if not args.use_joint_variance_predictor or not jvp_path or not Path(jvp_path).is_file():
+            raise ValueError(
+                "--vol_mode joint_variance_predictor requires --use_joint_variance_predictor "
+                "and a valid --checkpoint_joint_variance_predictor"
             )
-            joint_variance_predictor.load_state_dict(jvp_state)
-            joint_variance_predictor.to(device).eval()
-            logger.info("Joint variance predictor (GraphTransformerJoint) loaded successfully.")
-        else:
-            logger.warning(
-                f"Joint variance predictor checkpoint not found at '{jvp_path}', "
-                "falling back to true realized vol."
-            )
+        logger.info(f"Loading GraphTransformerJoint as joint variance predictor from {jvp_path}...")
+        jvp_ckpt = torch.load(jvp_path, map_location=device)
+        jvp_state = jvp_ckpt["model_state_dict"]
+        jvp_n_features = jvp_state["time_encoder.weight_ih_l0"].shape[1]
+
+        joint_variance_predictor = GraphTransformerJoint(
+            n_metals=n_metals,
+            n_tenors=n_tenors,
+            window_size=args.window_size,
+            d_model=64,
+            n_head=4,
+            l_max=60,
+            n_features=jvp_n_features,
+            device=device,
+        )
+        joint_variance_predictor.load_state_dict(jvp_state)
+        joint_variance_predictor.to(device).eval()
+        logger.info("Joint variance predictor (GraphTransformerJoint) loaded successfully.")
 
     # Optionally load a learned eigenvalue-shrinkage net to post-process one
     # model's predicted covariance (default target: GraphTransformerJoint).
@@ -954,10 +925,10 @@ def main(args):
         data=fetcher.data_path,
         start=args.train_start,
         end=args.train_end,
-        mixed=",".join(sorted(mixed_assets)),
-        outright=",".join(sorted(outright_assets)),
+        mixed=",".join(mixed_assets),
+        outright=",".join(outright_assets),
         bar=args.bar_size,
-        version="v5_spread_recon",
+        version="v6_ordered_returns",
     )
     _tr_cache_path = Path(cache_manager.cache_dir) / f"train_returns_{_tr_cache_key}.npz"
 
@@ -1154,64 +1125,12 @@ def main(args):
             if heatmap_model_set:
                 ground_truth_corrs_list.append(true_corr_mat)
 
-            # Prepare input for baselines (handle both 3D and 4D inputs)
-            x_for_baselines = x_i[..., 0] if x_i.dim() == 4 else x_i
-
-            # D_pred: diagonal vol matrix used to build predicted covariance.
-            # When a VariancePredictor is loaded, use its forecast; otherwise
-            # fall back to true realized vol (preserves existing behavior).
-            if args.vol_mode == "variance_predictor":
-                if variance_predictor is None:
-                    raise ValueError(...)
-                with torch.no_grad():
-                    pred_vol = variance_predictor.predict(x_i).numpy()[0]
-                
-                # Liquidity filter: if historical vol of asset is below dead-water threshold,
-                # the asset has no real risk in this period — override model output.
-                if x_i.dim() == 4:
-                    returns_window = x_i[0, :, :, 0].cpu().numpy() / FEATURE_RETURN_SCALE
-                else:
-                    returns_window = x_i[0].cpu().numpy() / FEATURE_RETURN_SCALE
-                hist_vol = np.nanstd(returns_window, axis=0)
-                
-                # Dead water: replace model prediction with historical (will be ~0)
-                DEAD_THRESHOLD = 1e-4
-                is_dead = hist_vol < DEAD_THRESHOLD
-                pred_vol = np.where(is_dead, np.maximum(hist_vol, 1e-8), pred_vol)
-                
-                pred_vol = np.clip(pred_vol, a_min=1e-8, a_max=None)
-                D_pred = np.diag(pred_vol)
-            elif args.vol_mode == "joint_variance_predictor":
-                if joint_variance_predictor is None:
-                    raise ValueError("--vol_mode joint_variance_predictor requires --use_joint_variance_predictor and a valid --checkpoint_joint_variance_predictor")
-                with torch.no_grad():
-                    joint_variance_predictor.predict(x_i)  # forward() caches last_pred_var
-                    pred_vol = joint_variance_predictor.last_pred_var.cpu().numpy()[0]  # (n_assets,)
-                pred_vol = np.clip(pred_vol, a_min=1e-8, a_max=None)
-                D_pred = np.diag(pred_vol)
-            elif args.vol_mode == "oracle":
-                D_pred = np.diag(target_vol)
-            else:  # "historical" — default, no oracle info
-                # std of log-returns over the input window; feature 0 scaled by FEATURE_RETURN_SCALE
-                if x_i.dim() == 4:
-                    returns_window = x_i[0, :, :, 0].cpu().numpy()   # (window, n_assets)
-                else:
-                    returns_window = x_i[0].cpu().numpy()              # (window, n_assets)
-                rw = x_i[0, :, :, 0].cpu().numpy() * CH0_INPUT_SCALE        # (window, n_mixed), bps
-                cov_mixed = np.cov(rw, rowvar=False)                        # per-bar 样本协方差 (mixed 空间)
-                cov_out   = M @ cov_mixed @ M.T                            # lift 到 outright 腿
-                hist_vol  = np.sqrt(np.clip(np.diag(cov_out), 1e-16, None)) # per-bar bps vol —— 已与 target V 同尺度
-                # # nanstd handles NaN entries from not-yet-traded futures contracts
-                # hist_vol = np.nanstd(returns_window, axis=0) * (FEATURE_RETURN_SCALE * 100)
-                # # Scale per-bar vol to target-period vol: σ_T = σ_bar * sqrt(T)
-                # hist_vol = hist_vol * np.sqrt(args.target_size)
-                # Assets with no window data (NaN or zero) get the max observed vol,
-                # so GMV assigns them near-zero weight instead of infinite weight
-                no_data_mask = ~np.isfinite(hist_vol) | (hist_vol < 1e-8)
-                if no_data_mask.any() and (~no_data_mask).any():
-                    hist_vol[no_data_mask] = hist_vol[~no_data_mask].max()
-                hist_vol = np.clip(hist_vol, a_min=1e-8, a_max=None)
-                D_pred = np.diag(hist_vol)
+            win_bps = outright_returns(x_i, M)
+            pred_vol = forecast_volatility(
+                args.vol_mode, x_i, win_bps, target_vol,
+                variance_predictor, joint_variance_predictor,
+            )
+            D_pred = np.diag(pred_vol)
 
             # Collect vol predictions for Table 3 / variance diagnostics plots (all modes).
             vol_pred_list.append(np.diag(D_pred).copy())
@@ -1273,25 +1192,21 @@ def main(args):
             actual_return[spread_mask] = (p_end[spread_mask] - p_start[spread_mask]) / anchor_p_start[spread_mask]
             actual_return *= RETURN_BPS_SCALE
 
-            # Return-space covariance in bps², consistent with actual_return.
-            # target_vol is the HY-realized bps vol over the target period,
-            # so D_ret @ corr @ D_ret has units bps² — same as actual_return
-            # squared, making variance and return comparable.
-            target_vol = np.clip(target_vol, a_min=1e-8, a_max=None)
+            # Forecast losses use per-bar covariance. Portfolio risk and
+            # realized returns both refer to the full holding period.
             D_ret = np.diag(target_vol)
             true_cov_ret = D_ret @ true_corr_mat @ D_ret
+            holding_cov = args.target_size * true_cov_ret
 
             # Initialize results dictionary for this sample
             _gt_w = get_min_variance_weights(true_cov_ret, mode=args.weight_mode, max_leverage=args.max_leverage)
-            vars_res = {"ground_truth": compute_portfolio_variance(_gt_w, true_cov_ret)}
+            vars_res = {"ground_truth": compute_portfolio_variance(_gt_w, holding_cov)}
             rets_res = {"ground_truth": compute_portfolio_return(_gt_w, actual_return)}
             weights_res = {"ground_truth": _gt_w}
 
             # --- Online re-fit: append new bars and re-fit statistical models ---
             if online_returns_buffer is not None:
-                # ch0 (x_for_baselines) is stored as bps_return / CH0_INPUT_SCALE;
-                # multiply by CH0_INPUT_SCALE to recover bps returns (train_returns units).
-                new_bars = x_for_baselines[0, -args.stride:, :].cpu().numpy() * CH0_INPUT_SCALE
+                new_bars = win_bps[-args.stride:]
                 online_returns_buffer = np.vstack([online_returns_buffer, new_bars])
 
                 if _has_online_har and sample_idx % args.online_refit_interval == 0:
@@ -1311,9 +1226,7 @@ def main(args):
                             except Exception as e:
                                 logger.warning(f"DCC online re-fit failed for {_mn} at step {sample_idx}: {e}")
 
-            # All econometric baselines are calibrated in bps (train_returns units);
-            # recover bps from ch0 (= bps / CH0_INPUT_SCALE) before feeding predict().
-            win_bps = (x_for_baselines[0] * CH0_INPUT_SCALE).cpu().numpy()  # (window, n_assets), bps
+            baseline_input = torch.as_tensor(win_bps[None], dtype=torch.float32)
 
             # Run inference for all active models
             for model_name, model in models.items():
@@ -1337,7 +1250,7 @@ def main(args):
                         input_x = torch.from_numpy(hist[None].astype(np.float32))
                     else:
                         # Window econometric (QIS/LS/MLE/EWMA/DCC/...): bps window.
-                        input_x = x_for_baselines * CH0_INPUT_SCALE
+                        input_x = baseline_input
                     with torch.no_grad():
                         _t0 = time.perf_counter()
                         pred_output = model.predict(input_x)
@@ -1396,8 +1309,8 @@ def main(args):
                         **correlation_losses(pred_corr_for_err, true_corr_mat),
                         **covariance_losses(pred_cov_ret, true_cov_ret),
                     }
-                    for _k, _v in sample_losses.items():
-                        metrics[model_name][_k].append(_v)
+                    if not np.isfinite(list(sample_losses.values())).all():
+                        raise ValueError("Non-finite forecast metrics")
 
                     # Save predictions for any model requested via --heatmap_models
                     if model_name in heatmap_model_set:
@@ -1406,9 +1319,15 @@ def main(args):
 
                     # Portfolio optimization with return-space covariance
                     w_model = get_min_variance_weights(pred_cov_ret, mode=args.weight_mode, max_leverage=args.max_leverage)
-                    vars_res[model_name] = compute_portfolio_variance(w_model, true_cov_ret)
-                    rets_res[model_name] = compute_portfolio_return(w_model, actual_return)
+                    risk = compute_portfolio_variance(w_model, holding_cov)
+                    realized = compute_portfolio_return(w_model, actual_return)
+                    if not np.isfinite([risk, realized]).all():
+                        raise ValueError("Non-finite portfolio result")
+                    vars_res[model_name] = risk
+                    rets_res[model_name] = realized
                     weights_res[model_name] = w_model
+                    for key, value in sample_losses.items():
+                        metrics[model_name][key].append(value)
                     records.append({
                         "sample_idx": sample_idx, "strategy": model_name, **sample_losses,
                         "port_var": vars_res[model_name], "port_ret": rets_res[model_name],
@@ -1426,7 +1345,7 @@ def main(args):
 
             # Equal weight strategy
             w_eq = get_equal_weights(n_assets)
-            vars_res["equal_weight"] = compute_portfolio_variance(w_eq, true_cov_ret)
+            vars_res["equal_weight"] = compute_portfolio_variance(w_eq, holding_cov)
             rets_res["equal_weight"] = compute_portfolio_return(w_eq, actual_return)
             weights_res["equal_weight"] = w_eq
             for _strat in ("ground_truth", "equal_weight"):
@@ -1481,23 +1400,10 @@ def main(args):
         return strategy
 
     if records_df.empty:
-        logger.warning("No test samples to evaluate.")
-        return
+        raise ValueError("No test samples. Check dates and window sizes.")
     _model_keys = sorted(models.keys())
-    if args.stat_backend == "python":
-        # Preserve the original per-strategy means when a forecast fails.
-        aligned_df = records_df
-        sample_description = "mean over available samples per strategy"
-    else:
-        # A model row has port_var only if its forecast succeeded on that sample.
-        _ok = records_df.pivot(index="sample_idx", columns="strategy", values="port_var").notna().all(axis=1)
-        common_samples = _ok[_ok].index
-        n_dropped = n_test_samples - len(common_samples)
-        if n_dropped:
-            logger.warning(f"{n_dropped}/{n_test_samples} samples have a failed forecast for at least one "
-                           "model and are excluded from the summary tables.")
-        aligned_df = records_df[records_df["sample_idx"].isin(common_samples)]
-        sample_description = f"mean over {len(common_samples)} aligned samples"
+    aligned_df = aligned_records(records_df)
+    sample_description = f"mean over {aligned_df.sample_idx.nunique()} aligned samples"
     summary = aligned_df.groupby("strategy").mean(numeric_only=True).drop(columns="sample_idx")
     summary = summary.reindex([s for s in all_strategies if s in summary.index])
     summary["output_type"] = [
@@ -1523,14 +1429,14 @@ def main(args):
             print(summary[t2_cols].dropna(how="all").to_string(float_format=lambda x: f"{x:.6f}"))
 
     # ── Statistical significance (MCS, SPA, DM) ────
-    if not args.skip_stat_tests and not records_df.empty:
+    if not args.skip_stat_tests:
         stat_cfg = StatConfig(
             mcs_size=args.mcs_size, reps=args.bootstrap_reps,
             block_size=args.bootstrap_block_size, seed=args.seed,
         )
         stat_dir = Path(args.stat_out_dir)
         stat_results = run_statistical_evaluation(
-            records_df, _model_keys, stat_dir, cfg=stat_cfg, dm_reference=args.dm_reference,
+            aligned_df, _model_keys, stat_dir, cfg=stat_cfg, dm_reference=args.dm_reference,
             backend=args.stat_backend,
         )
         print("\n" + format_report(stat_results, stat_cfg.mcs_size))

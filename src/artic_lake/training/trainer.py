@@ -23,6 +23,12 @@ from artic_lake.models.base import EWMABaseline
 
 logger = logging.getLogger(__name__)
 
+
+def snapshot_weights(model: nn.Module) -> Dict[str, torch.Tensor]:
+    """Keep the selected epoch independent of later optimizer updates."""
+    return {k: v.detach().to("cpu", copy=True) for k, v in model.state_dict().items()}
+
+
 def _warmup_numba(n_assets: int = 3):
     """JIT compile"""
     import numpy as np
@@ -49,7 +55,7 @@ class Trainer:
         self,
         model: nn.Module,
         train_loader: DataLoader,
-        test_loader: DataLoader,
+        val_loader: DataLoader,
         n_assets: int,
         config: Optional[Dict[str, Any]] = None,
         model_params: Optional[Dict[str, Any]] = None,
@@ -63,7 +69,7 @@ class Trainer:
     ):
         self.model = model.to(device)
         self.train_loader = train_loader
-        self.test_loader = test_loader
+        self.val_loader = val_loader
         self.device = device
 
         self.config = config or {
@@ -84,11 +90,8 @@ class Trainer:
             lr=self.config.get("learning_rate", 1e-3),
             weight_decay=self.config.get("weight_decay", 0.0),
         )
-        if criterion is None:
-            logger.info("We are using defualt criterion: OffDiagonalLoss")
-        else:
-            logger.info(f"We are using: {criterion} as loss")
         self.criterion = criterion if criterion is not None else OffDiagonalLoss()
+        logger.info("Training criterion: %s", self.criterion)
         self.model_regularizer = model_regularizer
         if model_regularizer is not None:
             logger.info(f"Model regularizer: {model_regularizer}")
@@ -162,163 +165,80 @@ class Trainer:
         )
 
     def train_epoch(self) -> Dict[str, float]:
-            self.model.train()
-            total_loss = 0.0
-            total_min_eigval = 0.0
-            total_max_eigval = 0.0
-            total_samples = 0
-            
-            # Track Sum of Squared Errors (SSE) for accurate RMSE
-            total_full_sse = 0.0
-            total_off_diag_sse = 0.0
+        return self._run_epoch(self.train_loader, "train")
 
-            pbar = tqdm(self.train_loader, desc="Training")
-            for X, Y, V, *_ in pbar:  # V = per-asset realized vol; passed to FullCovGMVLoss
-                X, Y = X.to(self.device), Y.to(self.device)
-                V = V.to(self.device)
-                if hasattr(self.criterion, "set_vol_target"):
-                    self.criterion.set_vol_target(V)
-                X_prepared = self._prepare_input(X)
-                
+    @torch.no_grad()
+    def evaluate(self, loader: DataLoader, split: str) -> Dict[str, float]:
+        return self._run_epoch(loader, split)
+
+    def _run_epoch(self, loader: DataLoader, split: str) -> Dict[str, float]:
+        training = split == "train"
+        self.model.train(training)
+        samples = 0
+        loss_sum = full_sse = off_diag_sse = 0.0
+        min_sum = max_sum = condition_sum = 0.0
+        batches = tqdm(loader, desc="Training") if training else loader
+
+        for x, y, vol, *_ in batches:
+            x, y = x.to(self.device), y.to(self.device)
+            if hasattr(self.criterion, "set_vol_target"):
+                self.criterion.set_vol_target(vol.to(self.device))
+            if training:
                 self.optimizer.zero_grad()
-                pred = self.model(X_prepared)
-                loss = self.criterion(pred, Y)
-                if self.model_regularizer is not None:
-                    reg_loss = self.model_regularizer(self.model)
-                    loss = loss + reg_loss
 
-                if torch.isnan(loss):
-                    logger.error("NaN loss detected! Saving debug state...")
-                    save_dir = self.checkpoint_dir if self.checkpoint_dir else Path(".")
-                    save_path = save_dir / f"nan_debug_state_{self.run_timestamp}.pt"
-                    debug_state = {
-                        "X_raw": X.cpu(),
-                        "X_prepared": X_prepared.cpu(),
-                        "Y": Y.cpu(),
-                        "pred": pred.detach().cpu(),
-                        "model_state_dict": self.model.state_dict(),
-                        "optimizer_state_dict": self.optimizer.state_dict(),
-                    }
-                    torch.save(debug_state, save_path)
-                    logger.error(f"Debug state successfully saved to: {save_path}")
-                    raise ValueError(f"Training aborted due to NaN loss. Debug state saved at {save_path}")
+            pred = self.model(self._prepare_input(x))
+            if not torch.isfinite(pred).all() or not torch.isfinite(y).all():
+                raise ValueError(f"Non-finite {split} prediction or target at sample {samples}")
+            loss = self.criterion(pred, y)
+            if self.model_regularizer is not None:
+                loss = loss + self.model_regularizer(self.model)
+            if not torch.isfinite(loss):
+                raise ValueError(f"Non-finite {split} loss at sample {samples}")
 
+            if training:
                 loss.backward()
                 torch.nn.utils.clip_grad_norm_(self.model.parameters(), max_norm=1.0)
                 self.optimizer.step()
 
-                # Weight by batch size
-                batch_size = X.size(0)
-                total_loss += loss.item() * batch_size
-                total_samples += batch_size
+            with torch.no_grad():
+                samples += len(x)
+                loss_sum += loss.item() * len(x)
+                squared = (pred - y).square()
+                full_sse += squared.sum().item()
+                off_diag_sse += squared[:, self.off_diag_mask].sum().item()
+                eigenvalues = torch.linalg.eigvalsh(pred)
+                min_sum += eigenvalues[:, 0].sum().item()
+                max_sum += eigenvalues[:, -1].sum().item()
+                # Symmetric matrices have singular values equal to |eigenvalues|.
+                values = eigenvalues.abs()
+                smallest = values.amin(dim=1)
+                condition = torch.where(smallest > 0, values.amax(dim=1) / smallest, torch.inf)
+                condition_sum += condition.sum().item()
 
-                with torch.no_grad():
-                    # Accumulate SSE
-                    total_full_sse += torch.sum((pred - Y) ** 2).item()
-                    off_diag_diff = pred[:, self.off_diag_mask] - Y[:, self.off_diag_mask]
-                    total_off_diag_sse += torch.sum(off_diag_diff ** 2).item()
-                    
-                    # Eigenvalue check
-                    if torch.isnan(pred).any():
-                        logger.warning("NaN detected in predictions, skipping eigenvalue computation")
-                        batch_min_eigval = float('nan')
-                        batch_max_eigval = float('nan')
-                    else:
-                        eigvals = torch.linalg.eigvalsh(pred)
-                        batch_min_eigval = eigvals.min(dim=-1)[0].mean().item()
-                        batch_max_eigval = eigvals.max(dim=-1)[0].mean().item()
-                        if not torch.isnan(torch.tensor(batch_min_eigval)):
-                            total_min_eigval += batch_min_eigval * batch_size
-                            total_max_eigval += batch_max_eigval * batch_size
-
-                # Compute running metrics for progress bar
-                num_off_diag_elements = self.off_diag_mask.sum().item()
-                num_total_elements = Y.shape[-1] * Y.shape[-2]
-                
-                pbar.set_postfix(
-                    avg_loss=f"{(total_loss / total_samples):.4f}",
-                    full_rmse=f"{((total_full_sse / (total_samples * num_total_elements)) ** 0.5):.4f}",
-                    off_diag_rmse=f"{((total_off_diag_sse / (total_samples * num_off_diag_elements)) ** 0.5):.4f}",
-                    min_eig=f"{batch_min_eigval:.4e}",
-                    max_eig=f"{batch_max_eigval:.4e}",
-                )
-
-
-            avg_min_eig = total_min_eigval / total_samples
-            avg_max_eig = total_max_eigval / total_samples
-            metrics = {
-                "train_loss": total_loss / total_samples,
-                "train_full_rmse": (total_full_sse / (total_samples * num_total_elements)) ** 0.5,
-                "train_off_diag_rmse": (total_off_diag_sse / (total_samples * num_off_diag_elements)) ** 0.5,
-                "train_min_eigval": avg_min_eig,
-                "train_max_eigval": avg_max_eig,
-                "train_condition_number": avg_max_eig / (avg_min_eig + 1e-8),
-            }
-            if hasattr(self.criterion, "get_loss_components"):
-                for k, v in self.criterion.get_loss_components().items():
-                    metrics[f"train_{k}"] = v
-            return metrics
-
-
-    @torch.no_grad()
-    def evaluate(self) -> Dict[str, float]:
-        self.model.eval()
-        
-        total_loss = 0.0
-        total_off_diag_sse = 0.0
-        total_samples = 0
-        total_min_eigval = 0.0
-        total_max_eigval = 0.0
-
-        for X, Y, V, *_ in self.test_loader:  # V = per-asset realized vol
-            X, Y = X.to(self.device), Y.to(self.device)
-            V = V.to(self.device)
-            if hasattr(self.criterion, "set_vol_target"):
-                self.criterion.set_vol_target(V)
-            X_prepared = self._prepare_input(X)
-            pred = self.model(X_prepared)
-
-            batch_size = X.size(0)
-            loss = self.criterion(pred, Y)
-            if self.model_regularizer is not None:
-                loss = loss + self.model_regularizer(self.model)
-
-            total_loss += loss.item() * batch_size
-            total_samples += batch_size
-
-            # Accumulate SSE for off-diagonal
-            off_diag_diff = pred[:, self.off_diag_mask] - Y[:, self.off_diag_mask]
-            total_off_diag_sse += torch.sum(off_diag_diff ** 2).item()
-            
-            # Monitor stability
-            if torch.isnan(pred).any():
-                logger.warning("NaN detected in evaluation predictions.")
-            else:
-                eigvals = torch.linalg.eigvalsh(pred)
-                total_min_eigval += eigvals.min(dim=-1)[0].sum().item()
-                total_max_eigval += eigvals.max(dim=-1)[0].sum().item()
-
-        num_off_diag_elements_per_matrix = self.off_diag_mask.sum().item()
-        total_off_diag_elements = total_samples * num_off_diag_elements_per_matrix
-
-        avg_min_eig = total_min_eigval / total_samples
-        avg_max_eig = total_max_eigval / total_samples
+        if not samples:
+            raise ValueError(f"No {split} samples. Check dates and window sizes.")
         metrics = {
-            "test_loss": total_loss / total_samples,
-            "test_off_diag_rmse": (total_off_diag_sse / total_off_diag_elements) ** 0.5,
-            "test_min_eigval": avg_min_eig,
-            "test_max_eigval": avg_max_eig,
-            "test_condition_number": avg_max_eig / (avg_min_eig + 1e-8),
+            "loss": loss_sum / samples,
+            "full_rmse": (full_sse / (samples * self.n_assets**2)) ** 0.5,
+            "off_diag_rmse": (off_diag_sse / (samples * self.off_diag_mask.sum().item())) ** 0.5,
+            "min_eigval": min_sum / samples,
+            "max_eigval": max_sum / samples,
+            "condition_number": condition_sum / samples,
         }
         if hasattr(self.criterion, "get_loss_components"):
-            for k, v in self.criterion.get_loss_components().items():
-                metrics[f"test_{k}"] = v
-        return metrics
+            metrics.update(self.criterion.get_loss_components())
+        return {f"{split}_{key}": value for key, value in metrics.items()}
 
-    def train(self, epochs: Optional[int] = None, early_stopping: bool = False) -> Dict[str, Any]:
-        epochs = epochs or self.config.get("epochs", 50)
+    def train(
+        self, epochs: Optional[int] = None, early_stopping: bool = False,
+        test_loader: Optional[DataLoader] = None,
+    ) -> Dict[str, Any]:
+        if epochs is None:
+            epochs = self.config.get("epochs", 50)
+        if epochs < 1:
+            raise ValueError("epochs must be positive")
         patience = self.config.get("patience", 1000)
-        # min_delta = self.config.get("min_delta", 1e-4)
+        best_state = None
 
         logger.info(f"Starting training for {epochs} epochs...")
 
@@ -326,7 +246,7 @@ class Trainer:
             for epoch in range(epochs):
                 self.epoch = epoch + 1
                 train_metrics = self.train_epoch()
-                eval_metrics = self.evaluate()
+                eval_metrics = self.evaluate(self.val_loader, "val")
 
                 # Combine all metrics for logging
                 all_metrics = {**train_metrics, **eval_metrics}
@@ -336,15 +256,16 @@ class Trainer:
                     wandb.log({"epoch": self.epoch, **all_metrics})
 
                 logger.info(
-                    f"Epoch {self.epoch}/{epochs} - Train: {train_loss:.4f}, Test: {eval_metrics['test_loss']:.4f}"
+                    f"Epoch {self.epoch}/{epochs} - Train: {train_loss:.4f}, Validation: {eval_metrics['val_loss']:.4f}"
                 )
 
                 self.loss_history.append(
                     {"epoch": self.epoch, **all_metrics}
                 )
 
-                if eval_metrics["test_loss"] < self.best_loss:
-                    self.best_loss = eval_metrics["test_loss"]
+                if eval_metrics["val_loss"] < self.best_loss:
+                    self.best_loss = eval_metrics["val_loss"]
+                    best_state = snapshot_weights(self.model)
                     self.patience_counter = 0
                     if self.checkpoint_dir:
                         self.save_checkpoint(self._checkpoint_filename("best"))
@@ -357,11 +278,18 @@ class Trainer:
                 if early_stopping and self.patience_counter >= patience:
                     logger.info(f"Early stopping at epoch {self.epoch}")
                     break
+            if best_state is not None:
+                self.model.load_state_dict(best_state)
+            final_metrics = {}
+            if test_loader is not None:
+                final_metrics = self.evaluate(test_loader, "test")
+                logger.info("Held-out test metrics: %s", final_metrics)
+                if self.use_wandb:
+                    wandb.log(final_metrics)
         finally:
             if self.use_wandb:
                 wandb.finish()
 
-        final_metrics = self.evaluate()
         return {
             "history": self.loss_history,
             "best_loss": self.best_loss,
