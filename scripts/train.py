@@ -9,6 +9,7 @@ import torch
 import sys
 from pathlib import Path
 
+from artic_lake.data.prepared import parse_cache_args
 from artic_lake.data import (
     DataProcessor,
     ArrowDataFetcher,
@@ -181,6 +182,7 @@ def main(args):
             n_splits=args.n_splits,
             fold_idx=args.fold_idx,
             batch_size=args.batch_size,
+            prepared_cache=args.prepared_cache,
         )
     else:
         raise ValueError(
@@ -682,7 +684,7 @@ if __name__ == "__main__":
 
     # Options
     parser.add_argument("--wandb", action=argparse.BooleanOptionalAction, default=True)
-    parser.add_argument("--plot", action="store_true", default=True)
+    parser.add_argument("--plot", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--checkpoint_dir", type=str, default=DEFAULT_CHECKPOINT_DIR)
     parser.add_argument(
         "--checkpoint_path",
@@ -691,5 +693,5 @@ if __name__ == "__main__":
         help="Path to pre-trained model weights to load before training.",
     )
 
-    args = parser.parse_args()
+    args = parse_cache_args(parser)
     main(args)

@@ -20,6 +20,7 @@ try:
 except ImportError:
     WANDB_AVAILABLE = False
 
+from artic_lake.data.prepared import parse_cache_args
 from artic_lake.data import (
     DataProcessor,
     ArrowDataFetcher,
@@ -169,6 +170,7 @@ def main(args):
         n_splits=args.n_splits,
         fold_idx=args.fold_idx,
         batch_size=args.batch_size,
+        prepared_cache=args.prepared_cache,
     )
 
     # ---- Model ---------------------------------------------------------------
@@ -413,5 +415,5 @@ if __name__ == "__main__":
                         help="Path to existing checkpoint to resume from")
     parser.add_argument("--wandb", action=argparse.BooleanOptionalAction, default=True)
 
-    args = parser.parse_args()
+    args = parse_cache_args(parser)
     main(args)

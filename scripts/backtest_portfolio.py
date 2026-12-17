@@ -26,6 +26,7 @@ from utils import (
 )
 from tqdm import tqdm
 
+from artic_lake.data.prepared import parse_cache_args
 from artic_lake.visualization.plotter import CorrelationPlotter
 from artic_lake.evaluation import (
     StatConfig,
@@ -826,9 +827,10 @@ def main(args):
         train_end=args.train_end,
         test_start=args.test_start,
         test_end=args.test_end,
-        n_splits=1,
-        fold_idx=-1,
+        n_splits=args.n_splits if args.prepared_cache else 1,
+        fold_idx=args.fold_idx if args.prepared_cache else -1,
         batch_size=args.batch_size,
+        prepared_cache=args.prepared_cache,
     )
 
     n_metals = args.n_metals
@@ -949,7 +951,10 @@ def main(args):
 
     train_returns = None
 
-    if needs_returns:
+    if needs_returns and args.prepared_cache:
+        # Match the neural fit interval, excluding the validation fold.
+        train_returns = args.prepared_cache.series("train", "returns").to_numpy()
+    elif needs_returns:
         loaded_from_cache = False
         if not args.no_cache_train_returns and _tr_cache_path.exists():
             logger.info(f"Loading train_returns from cache: {_tr_cache_path}")
@@ -1520,28 +1525,33 @@ def main(args):
             generate_gif_from_images(image_paths, str(gif_path), fps=args.gif_fps)
             logger.info(f"[{heatmap_key}] GIF saved to {gif_path}")
     if args.plot_bar_charts:
-        logger.info("Fetching raw price data to generate mid-price line charts for test set...")
+        logger.info("Loading test prices for line charts...")
         try:
-            from artic_lake.data.reconstruction import reconstruct_outright_prices
-            test_price_chunks = []
-            for raw_chunk in tqdm(fetcher.iter_raw_data(
-                start_date=args.test_start,
-                end_date=args.test_end
-            )):
-                ref_time = pd.Timestamp(raw_chunk["time"].iloc[0])
-                asset_map = resolve_asset_map(ref_time)
-                price_df, _ = processor._raw_to_bars_and_ticks(raw_chunk, mixed_assets, asset_map=asset_map)
-                if not price_df.empty:
-                    clean_df = processor.clean_data(price_df, mixed_assets)
-                    mid_prices = clean_df["mid_price"]
-                    test_price_chunks.append(mid_prices)
+            if args.prepared_cache:
+                full_test_prices = args.prepared_cache.series("test", "prices")
+            else:
+                full_test_prices = None
+                from artic_lake.data.reconstruction import reconstruct_outright_prices
+                test_price_chunks = []
+                for raw_chunk in tqdm(fetcher.iter_raw_data(
+                    start_date=args.test_start,
+                    end_date=args.test_end
+                )):
+                    ref_time = pd.Timestamp(raw_chunk["time"].iloc[0])
+                    asset_map = resolve_asset_map(ref_time)
+                    price_df, _ = processor._raw_to_bars_and_ticks(raw_chunk, mixed_assets, asset_map=asset_map)
+                    if not price_df.empty:
+                        clean_df = processor.clean_data(price_df, mixed_assets)
+                        mid_prices = clean_df["mid_price"]
+                        test_price_chunks.append(mid_prices)
 
-            if test_price_chunks:
-                mixed_test_prices = pd.concat(test_price_chunks)
-                mixed_test_prices = mixed_test_prices[~mixed_test_prices.index.duplicated()].sort_index()
-                mixed_arr = mixed_test_prices[mixed_assets].values
-                outright_arr = reconstruct_outright_prices(mixed_arr, mixed_assets, outright_assets)
-                full_test_prices = pd.DataFrame(outright_arr, index=mixed_test_prices.index, columns=outright_assets)
+                if test_price_chunks:
+                    mixed_test_prices = pd.concat(test_price_chunks)
+                    mixed_test_prices = mixed_test_prices[~mixed_test_prices.index.duplicated()].sort_index()
+                    mixed_arr = mixed_test_prices[mixed_assets].values
+                    outright_arr = reconstruct_outright_prices(mixed_arr, mixed_assets, outright_assets)
+                    full_test_prices = pd.DataFrame(outright_arr, index=mixed_test_prices.index, columns=outright_assets)
+            if full_test_prices is not None:
                 logger.info(f"Full test prices shape: {full_test_prices.shape}, columns: {list(full_test_prices.columns)}")
                 generate_price_line_charts(
                     df=full_test_prices,
@@ -2258,5 +2268,5 @@ if __name__ == "__main__":
         help="Number of test batches to use for each interpretability module",
     )
 
-    args = parser.parse_args()
+    args = parse_cache_args(parser)
     main(args)

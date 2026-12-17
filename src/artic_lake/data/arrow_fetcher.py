@@ -50,7 +50,7 @@ class ArrowDataFetcher:
         self._file_index_path = base_dir / f"file_index_{cache_key}_v2.json"
         return self._file_index_path
 
-    def _build_file_index(self, force_refresh: bool = False) -> list:
+    def _build_file_index(self, force_refresh: bool = False, *, strict=False) -> list:
         index_path = self._get_file_index_path()
 
         if not force_refresh and index_path.exists():
@@ -74,7 +74,7 @@ class ArrowDataFetcher:
         min_valid_time = min_valid_ts.to_datetime64()
         filter_expr = pc.field("time") >= min_valid_time
 
-        for fp in file_paths:
+        for fp in sorted(file_paths):
             try:
                 filename_date = self._extract_date_from_filename(fp)
 
@@ -84,7 +84,7 @@ class ArrowDataFetcher:
                 else:
                     single_ds = ds.dataset(fp, format="ipc")
                     if "time" not in single_ds.schema.names:
-                        continue
+                        raise ValueError(f"Missing time column in {fp}")
 
                     scanner = single_ds.scanner(columns=["time"], filter=filter_expr)
                     valid_times = []
@@ -102,10 +102,13 @@ class ArrowDataFetcher:
 
                 file_index.append({"path": str(fp), "min_time": min_ts.isoformat(), "max_time": max_ts.isoformat()})
             except Exception:
-                pass
+                if strict:
+                    raise
 
         file_index.sort(key=lambda x: x["min_time"])
         self._file_index = file_index
+        if strict:
+            return file_index
 
         try:
             with open(index_path, "w") as f:
@@ -137,12 +140,12 @@ class ArrowDataFetcher:
         logger.info(f"There are {len(self._file_index)} arrow file, {len(matched_files)} match the range between {range_start}, {range_end}")
         return matched_files
         
-    def iter_raw_data(self, start_date: str = None, end_date: str = None, use_file_index: bool = True) -> Iterator[pd.DataFrame]:
+    def iter_raw_data(self, start_date: str = None, end_date: str = None, use_file_index: bool = True, *, file_paths=None) -> Iterator[pd.DataFrame]:
         """Yields raw dataframes, ensuring timestamps are not split across chunks."""
-        if use_file_index and (start_date is not None or end_date is not None):
+        if file_paths is None and use_file_index and (start_date is not None or end_date is not None):
             file_paths = self._filter_files_by_date(start_date, end_date)
             if not file_paths: return
-        else:
+        elif file_paths is None:
             file_paths = glob.glob(self.data_path)
             if not file_paths: file_paths = [self.data_path] if Path(self.data_path).exists() else []
 
@@ -163,7 +166,8 @@ class ArrowDataFetcher:
         remainder = pd.DataFrame()
         max_remainder_rows = self.chunk_rows * 2
 
-        for batch in dataset.to_batches(columns=columns, batch_size=self.chunk_rows, filter=filter_expr):
+        for batch in dataset.to_batches(columns=columns, batch_size=self.chunk_rows, filter=filter_expr,
+                                       batch_readahead=1, fragment_readahead=1):
             df = batch.to_pandas()
             if df.empty: continue
 
