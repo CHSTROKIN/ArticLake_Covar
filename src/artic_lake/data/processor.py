@@ -621,73 +621,40 @@ class DataProcessor:
 
         return pd.concat(parts, axis=1)
 
-    def process_data(self, filled_prices: pd.DataFrame, raw_tick_df: pd.DataFrame, mixed_assets: List[str], outright_assets: List[str], M: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, List[pd.Timestamp]]:
-        """Compute X features, reconstructed outright HY correlation Y, and outright prices.
-
-        Inputs are indexed over `mixed_assets` (the HY-observable universe of
-        3M outrights + MAR-3M/DEC-3M spreads).  The HY covariance is computed
-        in mixed space and lifted to outright space via the linear map M so
-        that downstream targets and prices are expressed over `outright_assets`.
-        Per-metal positional alignment guarantees node i in the mixed feature
-        tensor corresponds to outright row i in the target correlation.
-        """
-        anchor_map = build_anchor_map(mixed_assets)
-        clean_returns = self.compute_price_diffs(filled_prices, anchor_map=anchor_map)
-
-        X_data, Y_data, V_data, P_start_data, P_end_data, timestamps = [], [], [], [], [], []
-        total_sampled = len(filled_prices)
-
-        def get_arr(feat):
-            if feat in clean_returns.columns.get_level_values(0).unique():
-                return clean_returns[feat][mixed_assets].values
-            return np.zeros((total_sampled, len(mixed_assets)), dtype=np.float32)
-
-        arr_mid = get_arr("mid_price")
-        arr_bid = get_arr("bestBidSize")
-        arr_off = get_arr("bestOfferSize")
-        arr_ofi = get_arr("ofi")
-        arr_spr = get_arr("rel_spread")
-        arr_micro = get_arr("micro_dev")
-        level_arrs = []
+    def bar_features(self, filled_prices, mixed_assets):
+        """Compute each mixed feature once per bar, before sliding-window slicing."""
+        frame = self.compute_price_diffs(filled_prices, anchor_map=build_anchor_map(mixed_assets))
+        channels = [
+            ("mid_price", CH0_INPUT_SCALE),
+            ("bestBidSize", FEATURE_SIZE_SCALE),
+            ("bestOfferSize", FEATURE_SIZE_SCALE),
+            ("ofi", 1.0),
+            ("rel_spread", FEATURE_SPREAD_SCALE),
+            ("micro_dev", FEATURE_MICRO_SCALE),
+        ]
         for k in range(2, self.n_levels + 1):
-            level_arrs.append((
-                get_arr(f"log_bid_depth_{k}"),
-                get_arr(f"log_offer_depth_{k}"),
-                get_arr(f"bid_size_{k}"),
-                get_arr(f"offer_size_{k}"),
-            ))
+            channels.extend([
+                (f"log_bid_depth_{k}", FEATURE_DEPTH_SCALE),
+                (f"log_offer_depth_{k}", FEATURE_DEPTH_SCALE),
+                (f"bid_size_{k}", FEATURE_SIZE_SCALE),
+                (f"offer_size_{k}", FEATURE_SIZE_SCALE),
+            ])
+        features = np.zeros((len(frame), len(mixed_assets), len(channels)), dtype=np.float32)
+        for i, (name, scale) in enumerate(channels):
+            if name in frame:
+                features[:, :, i] = frame[name][mixed_assets].to_numpy() / scale
+        return features
 
+    def iter_targets(self, filled_prices, raw_tick_df, mixed_assets, M, starts):
+        """Yield target start indices, correlations and per-bar volatility."""
+        anchor_map = build_anchor_map(mixed_assets)
+        mid_mixed_arr = filled_prices["mid_price"][mixed_assets].to_numpy()
         tick_times = raw_tick_df.index.to_numpy(dtype="datetime64[ns]").astype(np.int64)
-        tick_assets = raw_tick_df["asset_name"].values
-        tick_prices = raw_tick_df["mid_price"].values
-
-        # Bars are labelled by their opening time and store the last quote.
+        tick_assets = raw_tick_df["asset_name"].to_numpy()
+        tick_prices = raw_tick_df["mid_price"].to_numpy()
         closes = filled_prices.index + pd.Timedelta(self.bar_size)
         close_ns = closes.to_numpy(dtype="datetime64[ns]").astype(np.int64)
-
-        mid_mixed_arr = filled_prices["mid_price"][mixed_assets].values
-        mid_outright_arr = reconstruct_outright_prices(mid_mixed_arr, mixed_assets, outright_assets)
-
-        for t in range(self.window_size, total_sampled, self.stride):
-            if t + self.target_horizon - 1 >= total_sampled:
-                break
-
-            start_x = t - self.window_size
-            n_feat = 6 + 4 * len(level_arrs)
-            x_window = np.zeros((self.window_size, len(mixed_assets), n_feat), dtype=np.float32)
-            x_window[:, :, 0] = arr_mid[start_x:t] / CH0_INPUT_SCALE
-            x_window[:, :, 1] = arr_bid[start_x:t] / FEATURE_SIZE_SCALE
-            x_window[:, :, 2] = arr_off[start_x:t] / FEATURE_SIZE_SCALE
-            x_window[:, :, 3] = arr_ofi[start_x:t]                       # already in [-1, 1]
-            x_window[:, :, 4] = arr_spr[start_x:t] / FEATURE_SPREAD_SCALE
-            x_window[:, :, 5] = arr_micro[start_x:t] / FEATURE_MICRO_SCALE
-            for j, (arr_bd, arr_od, arr_bs, arr_os) in enumerate(level_arrs):
-                base = 6 + 4 * j
-                x_window[:, :, base + 0] = arr_bd[start_x:t] / FEATURE_DEPTH_SCALE
-                x_window[:, :, base + 1] = arr_od[start_x:t] / FEATURE_DEPTH_SCALE
-                x_window[:, :, base + 2] = arr_bs[start_x:t] / FEATURE_SIZE_SCALE
-                x_window[:, :, base + 3] = arr_os[start_x:t] / FEATURE_SIZE_SCALE
-
+        for t in starts:
             # Hold from the last input close through exactly H future bars.
             first, last = t - 1, t + self.target_horizon - 1
             start_idx, end_idx = np.searchsorted(tick_times, close_ns[[first, last]])
@@ -720,16 +687,28 @@ class DataProcessor:
             target_vol = np.sqrt(np.maximum(np.diag(cov_out), 1e-12))
             hy_corr = HayashiYoshidaEstimator.covariance_to_correlation(cov_out)
 
-            X_data.append(x_window)
-            Y_data.append(hy_corr)
-            V_data.append(target_vol)
-            P_start_data.append(mid_outright_arr[first])
-            P_end_data.append(mid_outright_arr[last])
+            yield t, hy_corr, target_vol
+
+    def process_data(self, filled_prices, raw_tick_df, mixed_assets, outright_assets, M):
+        """Materialize the original window format for callers without a prepared cache."""
+        features = self.bar_features(filled_prices, mixed_assets)
+        prices = reconstruct_outright_prices(
+            filled_prices["mid_price"][mixed_assets].to_numpy(), mixed_assets, outright_assets
+        )
+        closes = filled_prices.index + pd.Timedelta(self.bar_size)
+        starts = range(self.window_size, len(features) - self.target_horizon + 1, self.stride)
+        windows, targets, vols, entry, exit_prices, timestamps = [], [], [], [], [], []
+        for t, corr, vol in self.iter_targets(filled_prices, raw_tick_df, mixed_assets, M, starts):
+            last = t + self.target_horizon - 1
+            windows.append(features[t - self.window_size:t])
+            targets.append(corr)
+            vols.append(vol)
+            entry.append(prices[t - 1])
+            exit_prices.append(prices[last])
             timestamps.append(closes[last])
 
-        return (np.array(X_data, dtype=np.float32), np.array(Y_data, dtype=np.float32),
-                np.array(V_data, dtype=np.float32), np.array(P_start_data, dtype=np.float32),
-                np.array(P_end_data, dtype=np.float32), timestamps)
+        arrays = (windows, targets, vols, entry, exit_prices)
+        return (*[np.asarray(x, dtype=np.float32) for x in arrays], timestamps)
 
     def iter_process(self, raw_stream: Iterator[pd.DataFrame], mixed_assets: list, outright_assets: list, get_asset_map=None):
         """Stream chunks of (X, Y, V, P_start, P_end, T) windows.

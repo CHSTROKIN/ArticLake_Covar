@@ -70,25 +70,11 @@ class StreamingCorrelationDataset(IterableDataset):
             )
                     
 
-def create_time_split_dataloaders(
-    fetcher, # ArrowDataFetcher
-    processor, # DataProcessor
-    cache_manager, # CacheManager
-    mixed_assets: list,
-    outright_assets: list,
-    train_start: str, train_end: str,
-    test_start: str, test_end: str,
-    n_splits: int = 5, fold_idx: int = -1,
-    batch_size: int = 32, num_workers: int = 0
-) -> Tuple[DataLoader, DataLoader, DataLoader]:
-    
+def split_ranges(train_start, train_end, test_start, test_end, n_splits, fold_idx):
+    """Half-open isolated intervals shared by streaming and offline preprocessing."""
     t0, t1 = pd.Timestamp(train_start), pd.Timestamp(train_end)
     if not t0 < t1 <= pd.Timestamp(test_start) < pd.Timestamp(test_end):
         raise ValueError("Expected train_start < train_end <= test_start < test_end")
-    if num_workers:
-        logger.warning("Streaming data requires sequential access. Using num_workers=0.")
-        num_workers = 0
-
     if n_splits == 1 and fold_idx == -1:
         val_start = t0 + (t1 - t0) * 0.9
         val_end = t1
@@ -101,6 +87,32 @@ def create_time_split_dataloaders(
         val_start, val_end = boundaries[fold_idx:fold_idx + 2]
 
     logger.info("Training [%s, %s), validation [%s, %s)", t0, val_start, val_start, val_end)
+
+    return {
+        "train": (train_start, val_start.isoformat()),
+        "val": (val_start.isoformat(), val_end.isoformat()),
+        "test": (test_start, test_end),
+    }
+
+
+def create_time_split_dataloaders(
+    fetcher, # ArrowDataFetcher
+    processor, # DataProcessor
+    cache_manager, # CacheManager
+    mixed_assets: list,
+    outright_assets: list,
+    train_start: str, train_end: str,
+    test_start: str, test_end: str,
+    n_splits: int = 5, fold_idx: int = -1,
+    batch_size: int = 32, num_workers: int = 0, prepared_cache=None,
+) -> Tuple[DataLoader, DataLoader, DataLoader]:
+
+    ranges = split_ranges(train_start, train_end, test_start, test_end, n_splits, fold_idx)
+    if prepared_cache is not None:
+        return prepared_cache.loaders(processor, mixed_assets, outright_assets, ranges, batch_size)
+    if num_workers:
+        logger.warning("Streaming data requires sequential access. Using num_workers=0.")
+        num_workers = 0
 
     def build_pipeline(start: str, end: str):
         if start == end:
@@ -146,9 +158,7 @@ def create_time_split_dataloaders(
 
         return StreamingCorrelationDataset(stream_factory)
 
-    train_ds = build_pipeline(train_start, val_start.isoformat())
-    val_ds = build_pipeline(val_start.isoformat(), val_end.isoformat())
-    test_ds = build_pipeline(test_start, test_end)
+    train_ds, val_ds, test_ds = (build_pipeline(*interval) for interval in ranges.values())
 
     kw = dict(batch_size=batch_size, shuffle=False, num_workers=num_workers)
     return DataLoader(train_ds, **kw), DataLoader(val_ds, **kw), DataLoader(test_ds, **kw)

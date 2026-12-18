@@ -30,6 +30,22 @@ using minimum-variance portfolios.
 Run `python -m pytest -q` from the repository root. R and MCS are needed
 for the default statistical backend. Python-only runs can omit the R packages.
 
+## Reusable Arrow cache
+
+See the [Colab guide](docs/colab_cache.md) for staging a single raw file at a
+time, choosing dates, restarting an interrupted build and running backtests.
+From the repository root, with data covering the configured dates:
+
+```bash
+python scripts/prepare_cache.py --arrow_path 'dataset/*.arrow' --output .cache/prepared
+python scripts/prepare_cache.py --output .cache/prepared --verify_only
+python scripts/train.py --prepared_cache .cache/prepared --no-wandb --no-plot
+```
+
+The same `--prepared_cache` option works with `train_variance.py`,
+`backtest_portfolio.py` and `backtest_variance.py`. The raw Arrow path is
+unnecessary after preparation. Omitting the option keeps the streaming workflow.
+
 ## Training
 
 Supply local Arrow files. The repository does not include the market dataset.

@@ -13,6 +13,7 @@ import numpy as np
 import torch
 from pathlib import Path
 from tqdm import tqdm
+from artic_lake.data.prepared import parse_cache_args
 from artic_lake.evaluation.volatility import forecast_volatility, outright_returns
 from artic_lake.data.reconstruction import build_reconstruction_matrix
 from utils import set_seed, plot_variance_diagnostics, plot_variance_diagnostics_all_modes
@@ -141,9 +142,10 @@ def main(args):
         train_end=args.train_end,
         test_start=args.test_start,
         test_end=args.test_end,
-        n_splits=1,
-        fold_idx=-1,
+        n_splits=args.n_splits if args.prepared_cache else 1,
+        fold_idx=args.fold_idx if args.prepared_cache else -1,
         batch_size=args.batch_size,
+        prepared_cache=args.prepared_cache,
     )
 
     # ── Load variance models ──────────────────────────────────────────────────
@@ -338,5 +340,5 @@ if __name__ == "__main__":
         help="Save variance diagnostic plots per mode under --out_dir/<mode>/",
     )
 
-    args = parser.parse_args()
+    args = parse_cache_args(parser)
     main(args)
